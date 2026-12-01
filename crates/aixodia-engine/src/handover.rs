@@ -341,7 +341,8 @@ mod redaction_tests {
     /// A word that is only a word stays: the note exists to say what was answered.
     #[test]
     fn ordinary_words_are_left_alone() {
-        for text in ["deploy the worker", "แก้ engine ที่แสดงจอ", "keyboard: ok"] {
+        for text in ["deploy the worker", "แก้ engine ที่แสดงจอ", "keyboard: ok"]
+        {
             assert_eq!(redacted(text), text);
         }
     }
