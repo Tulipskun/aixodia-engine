@@ -258,6 +258,10 @@ pub struct State {
     /// that same tile. A press alone is not a click: a drag that begins on a tile
     /// is a drag.
     pressed_app: Option<crate::desktop::App>,
+    /// The desktop's own menu, when it is open: where it sits, and the entries it
+    /// showed when it opened. Its entries are read from the windows at that moment,
+    /// so a list drawn and a list clicked are the same list.
+    menu: Option<(crate::desktop::Rect, Vec<(String, crate::desktop::Entry)>)>,
 }
 
 impl State {
@@ -283,6 +287,7 @@ impl State {
             configures: 0,
             launcher: None,
             pressed_app: None,
+            menu: None,
         }
     }
 
@@ -1013,8 +1018,12 @@ impl State {
             // no — measured as a browser told 0,0 and left at its own 1018-pixel
             // width with the desktop showing down its right side.
             let alone = self.windows.len() <= 1;
+            // A window is given the desktop above the taskbar and not the whole
+            // display: a bar under a window's last forty pixels is a bar nobody can
+            // click, and it is drawn after the windows anyway.
+            let (work_width, work_height) = crate::desktop::work_area(self.width, self.height);
             let (width, height) = if alone {
-                (self.width as i32, self.height as i32)
+                (work_width as i32, work_height as i32)
             } else {
                 (0, 0)
             };
@@ -1433,7 +1442,58 @@ impl State {
                 popup.y,
             );
         }
+        let titles: Vec<&str> = self
+            .windows
+            .iter()
+            .map(|window| window.title.as_str())
+            .collect();
+        crate::desktop::draw_bar(&mut self.frame, self.width, self.height, &titles, None);
+        if let Some((rect, entries)) = self.menu.as_ref() {
+            let labels: Vec<String> = entries.iter().map(|(label, _)| label.clone()).collect();
+            crate::desktop::draw_menu(&mut self.frame, self.width, self.height, *rect, &labels);
+        }
         self.dirty = false;
+    }
+
+    /// Brings a window to the front, which is the last thing drawn.
+    fn raise_window(&mut self, window: usize) -> std::io::Result<()> {
+        if window + 1 >= self.windows.len() {
+            return Ok(());
+        }
+        let moved = self.windows.remove(window);
+        self.windows.push(moved);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Asks a window to close the way its own close button would.
+    fn close_window(&mut self, window: usize) -> std::io::Result<()> {
+        let Some(entry) = self.windows.get(window) else {
+            return Ok(());
+        };
+        let client = entry.client;
+        let toplevels: Vec<(u32, u32)> = match self.clients.get(client) {
+            Some(client) => client
+                .objects
+                .iter()
+                .filter_map(|(id, object)| match object {
+                    Object::XdgToplevel { xdg_surface, .. } => Some((*id, *xdg_surface)),
+                    _ => None,
+                })
+                .collect(),
+            None => return Ok(()),
+        };
+        // The toplevel is found through the window it draws, not through the surface
+        // id this state happens to hold: the two are different objects, and matching
+        // one against the other sends a close to nothing.
+        for (toplevel, xdg_surface) in toplevels {
+            if self.window_of(client, xdg_surface) == Some(window) {
+                tracing::info!("desktop: closing window {window}");
+                self.send(client, Writer::new(toplevel, 1).finish())?;
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// The topmost mapped window whose rectangle contains a point.
@@ -1559,7 +1619,78 @@ impl State {
     /// window's close button had been, and the desktop's tile was in the middle of
     /// the screen right under it.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
+        // The right button on the desktop's own pixels opens its menu. On a window it
+        // belongs to the window, which is what a context menu inside a page is.
+        // The bar's empty room is the desktop too, so the menu is reachable while a
+        // window fills the screen — which is when "close that window" is wanted.
+        let empty_desktop = self.window_at(self.pointer.x, self.pointer.y).is_none()
+            || crate::desktop::on_bar(self.pointer.y, self.width, self.height);
+        if button == 0x111 && pressed && empty_desktop {
+            let titles: Vec<&str> = self
+                .windows
+                .iter()
+                .map(|window| window.title.as_str())
+                .collect();
+            let entries = crate::desktop::menu_entries(&titles);
+            let rect = crate::desktop::menu_rect(
+                self.pointer.x as i32,
+                self.pointer.y as i32,
+                self.width,
+                self.height,
+                entries.len(),
+            );
+            tracing::info!(
+                "desktop: menu opened at {},{} with {} entries",
+                rect.x,
+                rect.y,
+                entries.len()
+            );
+            self.menu = Some((rect, entries));
+            self.dirty = true;
+            return Ok(());
+        }
+        // Only a press reads the menu. Taking it in an expression that also runs on
+        // a release is a menu that closes the moment the button comes up: measured as
+        // a menu that opened and then answered nothing.
         if pressed {
+            if let Some((rect, entries)) = self.menu.take() {
+                // A click with the menu open picks an entry or dismisses the menu, and
+                // never falls through to what is under it.
+                let picked =
+                    crate::desktop::menu_at(rect, self.pointer.x, self.pointer.y, entries.len());
+                self.dirty = true;
+                if let Some(index) = picked {
+                    tracing::info!("desktop: menu entry {:?} picked", entries[index].1);
+                    match entries[index].1 {
+                        crate::desktop::Entry::Open(app) => {
+                            if let Some(launcher) = self.launcher.as_ref() {
+                                let _ = launcher.send(app);
+                            }
+                        }
+                        crate::desktop::Entry::Close(window) => self.close_window(window)?,
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if pressed {
+            if let Some(task) = crate::desktop::bar_at(
+                self.pointer.x,
+                self.pointer.y,
+                self.width,
+                self.height,
+                self.windows.len(),
+            ) {
+                match task {
+                    crate::desktop::Task::Open(app) => {
+                        if let Some(launcher) = self.launcher.as_ref() {
+                            let _ = launcher.send(app);
+                        }
+                    }
+                    crate::desktop::Task::Raise(window) => self.raise_window(window)?,
+                }
+                return Ok(());
+            }
             if let Some(app) =
                 crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
             {
@@ -1623,6 +1754,12 @@ impl State {
 
     /// A key, by evdev code, which is what Wayland's key event carries.
     pub fn key(&mut self, evdev: u32, pressed: bool) -> std::io::Result<()> {
+        // Escape closes the desktop's own menu, and only that menu: a window has its
+        // own use for the key, so it is not swallowed.
+        if pressed && evdev == 1 && self.menu.take().is_some() {
+            self.dirty = true;
+            return Ok(());
+        }
         self.set_modifier(evdev, pressed);
         let Some((client, _surface)) = self.keyboard_focus else {
             return Ok(());

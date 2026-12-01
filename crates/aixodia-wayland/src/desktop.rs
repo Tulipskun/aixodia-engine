@@ -212,6 +212,265 @@ fn circle_inset(radius: i32, row: i32) -> i32 {
     (r - dx).ceil() as i32
 }
 
+// --- the taskbar -----------------------------------------------------------
+//
+// A bar across the bottom of the screen, outside the area a window is given, with
+// one button per app and one per open window. It is drawn over the desktop and
+// never under a window, so it is reachable with a browser filling the screen —
+// which is the whole point of a taskbar.
+
+/// The bar's height, taken out of the display before a window is sized.
+pub const TASKBAR: i32 = 40;
+
+/// The bar's face, its buttons and their labels.
+const BAR: u32 = 0xff16_2338;
+const BAR_EDGE: u32 = 0xff20_2f4a;
+const BUTTON: u32 = 0xff22_3049;
+const BUTTON_EDGE: u32 = 0xff33_4665;
+const BUTTON_NOW: u32 = 0xff2f_4568;
+
+/// The part of the display a window gets: everything above the bar.
+pub fn work_area(width: u32, height: u32) -> (u32, u32) {
+    (width, (height as i32 - TASKBAR).max(1) as u32)
+}
+
+/// What a click on the bar asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    /// Start this app (or show it, if it is already running).
+    Open(App),
+    /// Bring this open window to the front.
+    Raise(usize),
+}
+
+/// Where a button on the bar sits, in desktop coordinates.
+fn bar_button(index: usize, height: u32) -> (i32, i32, i32, i32) {
+    let top = height as i32 - TASKBAR + 6;
+    let size = TASKBAR - 12;
+    let x = 8 + index as i32 * (size + 6);
+    (x, top, size, size)
+}
+
+/// Where a window's button sits, after every app button.
+fn window_button(index: usize, apps: usize, height: u32) -> (i32, i32, i32, i32) {
+    let (ax, _, _, _) = bar_button(apps, height);
+    let x = ax + index as i32 * 172;
+    (x, height as i32 - TASKBAR + 6, 160, TASKBAR - 12)
+}
+
+/// Whether a point is on the bar at all.
+pub fn on_bar(y: f64, _width: u32, height: u32) -> bool {
+    y >= f64::from(height as i32 - TASKBAR)
+}
+
+/// What a click on the bar asks for, or None when the click is not on a button.
+pub fn bar_at(x: f64, y: f64, width: u32, height: u32, windows: usize) -> Option<Task> {
+    if !on_bar(y, width, height) {
+        return None;
+    }
+    for (index, app) in APPS.iter().enumerate() {
+        let (left, top, w, h) = bar_button(index, height);
+        if inside(x, y, left, top, w, h) {
+            return Some(Task::Open(*app));
+        }
+    }
+    for window in 0..windows.min(8) {
+        let (left, top, w, h) = window_button(window, APPS.len(), height);
+        if inside(x, y, left, top, w, h) {
+            return Some(Task::Raise(window));
+        }
+    }
+    None
+}
+
+fn inside(x: f64, y: f64, left: i32, top: i32, w: i32, h: i32) -> bool {
+    x >= f64::from(left) && x < f64::from(left + w) && y >= f64::from(top) && y < f64::from(top + h)
+}
+
+/// Draws the bar: its face, an app button each, and a button per open window.
+pub fn draw_bar(frame: &mut [u32], width: u32, height: u32, titles: &[&str], front: Option<usize>) {
+    // A display shorter than the bar has no room for a bar: drawing one would paint
+    // the whole screen with it.
+    if height as i32 <= TASKBAR {
+        return;
+    }
+    let top = height as i32 - TASKBAR;
+    rect(frame, width, 0, top, width as i32, TASKBAR, BAR);
+    rect(frame, width, 0, top, width as i32, 1, BAR_EDGE);
+    for (index, app) in APPS.iter().enumerate() {
+        let (left, btp, w, h) = bar_button(index, height);
+        rounded_rect(frame, width, left, btp, w, h, 6, BUTTON_EDGE);
+        rounded_rect(frame, width, left + 1, btp + 1, w - 2, h - 2, 5, BUTTON);
+        let glyph_width = text_width(app.name(), 1);
+        // The app's initial, because a 22-pixel button holds one letter and not
+        // eight: the name is under the tile on the desktop.
+        let _ = glyph_width;
+        let initial = app.name().chars().next().unwrap_or('?').to_string();
+        let initial_width = text_width(&initial, 1);
+        text(
+            frame,
+            width,
+            left + (w - initial_width) / 2,
+            btp + (h - GLYPH_HEIGHT) / 2,
+            &initial,
+            1,
+            GLYPH,
+        );
+    }
+    for (index, title) in titles.iter().take(8).enumerate() {
+        let (left, btp, w, h) = window_button(index, APPS.len(), height);
+        let face = if front == Some(index) {
+            BUTTON_NOW
+        } else {
+            BUTTON
+        };
+        rounded_rect(frame, width, left, btp, w, h, 6, BUTTON_EDGE);
+        rounded_rect(frame, width, left + 1, btp + 1, w - 2, h - 2, 5, face);
+        let label = short_title(title, w - 16);
+        text(
+            frame,
+            width,
+            left + 8,
+            btp + (h - GLYPH_HEIGHT) / 2,
+            &label,
+            1,
+            LABEL_COLOUR,
+        );
+    }
+}
+
+/// A window's title, cut to the letters a button can hold.
+fn short_title(title: &str, room: i32) -> String {
+    let keep = (room / (GLYPH_WIDTH + GLYPH_GAP)).max(1) as usize;
+    let mut out: String = title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+        .take(keep)
+        .collect();
+    if out.trim().is_empty() {
+        out = "WINDOW".into();
+    }
+    out
+}
+
+// --- the desktop's own menu ------------------------------------------------
+//
+// A right click on the desktop opens it. Its entries are the things a desktop can
+// do with nothing selected: start an app, or shut a window — the two actions the
+// compositor can carry out itself.
+
+/// A rectangle on the desktop, in desktop coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+const MENU_ITEM: i32 = 30;
+const MENU_PAD: i32 = 6;
+const MENU_WIDTH: i32 = 208;
+const MENU_FACE: u32 = 0xff1d_2a42;
+const MENU_EDGE: u32 = 0xff3a_4d70;
+const MENU_HOT: u32 = 0xff2c_3f63;
+
+/// An entry in the desktop's menu, and what it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    Open(App),
+    /// Send this window the close it would get from its own close button.
+    Close(usize),
+}
+
+/// The entries the menu offers with these windows open.
+pub fn menu_entries(windows: &[&str]) -> Vec<(String, Entry)> {
+    let mut entries = vec![("OPEN BROWSER".to_string(), Entry::Open(App::Browser))];
+    for (index, title) in windows.iter().enumerate() {
+        let label = format!("CLOSE {}", short_title(title, 120));
+        entries.push((label, Entry::Close(index)));
+    }
+    entries
+}
+
+/// Where the menu sits: at the pointer, kept on the screen.
+pub fn menu_rect(x: i32, y: i32, width: u32, height: u32, items: usize) -> Rect {
+    let h = MENU_PAD * 2 + items as i32 * MENU_ITEM;
+    let max_x = width as i32 - MENU_WIDTH - 4;
+    let max_y = height as i32 - TASKBAR - h - 4;
+    Rect {
+        x: x.clamp(4, max_x.max(4)),
+        y: y.clamp(4, max_y.max(4)),
+        width: MENU_WIDTH,
+        height: h,
+    }
+}
+
+/// The entry under a point, if the point is on the menu at all.
+pub fn menu_at(menu: Rect, x: f64, y: f64, items: usize) -> Option<usize> {
+    if !inside(x, y, menu.x, menu.y, menu.width, menu.height) {
+        return None;
+    }
+    let row = (y as i32 - menu.y - MENU_PAD) / MENU_ITEM;
+    if row < 0 || row as usize >= items {
+        return None;
+    }
+    Some(row as usize)
+}
+
+/// Draws the menu over whatever is there.
+pub fn draw_menu(frame: &mut [u32], width: u32, height: u32, menu: Rect, labels: &[String]) {
+    let _ = height;
+    rounded_rect(
+        frame,
+        width,
+        menu.x,
+        menu.y,
+        menu.width,
+        menu.height,
+        8,
+        MENU_EDGE,
+    );
+    rounded_rect(
+        frame,
+        width,
+        menu.x + 1,
+        menu.y + 1,
+        menu.width - 2,
+        menu.height - 2,
+        7,
+        MENU_FACE,
+    );
+    for (index, label) in labels.iter().enumerate() {
+        text(
+            frame,
+            width,
+            menu.x + 12,
+            menu.y + MENU_PAD + index as i32 * MENU_ITEM + (MENU_ITEM - GLYPH_HEIGHT) / 2,
+            label,
+            1,
+            LABEL_COLOUR,
+        );
+    }
+}
+
+/// The row under the pointer, for a hovering highlight.
+pub fn menu_highlight(frame: &mut [u32], width: u32, menu: Rect, row: usize) {
+    if row as i32 >= (menu.height - MENU_PAD * 2) / MENU_ITEM {
+        return;
+    }
+    rounded_rect(
+        frame,
+        width,
+        menu.x + 3,
+        menu.y + MENU_PAD + row as i32 * MENU_ITEM,
+        menu.width - 6,
+        MENU_ITEM,
+        5,
+        MENU_HOT,
+    );
+}
+
 // --- text -------------------------------------------------------------------
 //
 // Five columns of seven rows per glyph, one byte per column, bit 0 at the top.
@@ -403,6 +662,83 @@ mod tests {
             circle_inset(radius, radius - 1),
             0,
             "the row where the corner meets the side is not inset at all"
+        );
+    }
+
+    #[test]
+    fn the_bar_is_at_the_bottom_and_a_window_is_not() {
+        let (width, height) = (1280, 720);
+        let (work_width, work_height) = work_area(width, height);
+        assert_eq!(work_width, 1280);
+        assert_eq!(work_height, 720 - TASKBAR as u32);
+        assert!(on_bar(719.0, width, height), "the last row is the bar");
+        assert!(
+            on_bar(f64::from(work_height), width, height),
+            "the bar's top row"
+        );
+        assert!(
+            !on_bar(f64::from(work_height) - 1.0, width, height),
+            "above it"
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_bar_names_an_app_or_a_window() {
+        let (width, height) = (1280, 720);
+        let (left, top, w, h) = bar_button(0, height);
+        let x = f64::from(left + w / 2);
+        let y = f64::from(top + h / 2);
+        assert_eq!(
+            bar_at(x, y, width, height, 0),
+            Some(Task::Open(App::Browser))
+        );
+        // The same point with a window open is still the app's button.
+        assert_eq!(
+            bar_at(x, y, width, height, 1),
+            Some(Task::Open(App::Browser))
+        );
+        // A window's own button is to its right.
+        let (wx, wtop, ww, wh) = window_button(0, APPS.len(), height);
+        assert_eq!(
+            bar_at(
+                f64::from(wx + ww / 2),
+                f64::from(wtop + wh / 2),
+                width,
+                height,
+                1
+            ),
+            Some(Task::Raise(0))
+        );
+        assert_eq!(bar_at(640.0, 360.0, width, height, 1), None, "the desktop");
+    }
+
+    #[test]
+    fn the_menu_names_what_it_can_do_and_stays_on_the_screen() {
+        let (width, height) = (1280, 720);
+        let entries = menu_entries(&["weather at DuckDuckGo"]);
+        assert_eq!(entries.len(), 2, "an app and one window to close");
+        assert_eq!(entries[0].1, Entry::Open(App::Browser));
+        assert_eq!(entries[1].1, Entry::Close(0));
+        assert!(entries[1].0.starts_with("CLOSE "), "{}", entries[1].0);
+        // Opened at the bottom right corner it is moved in, not drawn off.
+        let rect = menu_rect(1270, 700, width, height, entries.len());
+        assert!(rect.x + rect.width <= width as i32);
+        assert!(rect.y + rect.height <= height as i32 - TASKBAR);
+        // Row two is the second entry, and the padding is not an entry.
+        let row = f64::from(rect.y + MENU_PAD + MENU_ITEM + 5);
+        assert_eq!(menu_at(rect, f64::from(rect.x + 20), row, 2), Some(1));
+        assert_eq!(menu_at(rect, 2.0, 2.0, 2), None, "outside the menu");
+    }
+
+    #[test]
+    fn a_title_is_cut_to_the_letters_a_button_holds() {
+        let label = short_title("weather at DuckDuckGo — ☁ 32°", 160);
+        assert!(label.len() <= 26, "{label}");
+        assert!(label.chars().all(|c| c.is_ascii() || c == ' '), "{label}");
+        assert_eq!(
+            short_title("", 160),
+            "WINDOW",
+            "an empty title is still a name"
         );
     }
 
