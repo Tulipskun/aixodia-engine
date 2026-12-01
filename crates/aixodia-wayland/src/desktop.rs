@@ -50,17 +50,20 @@ impl App {
 /// Every app the desktop offers, in the order they are drawn.
 pub const APPS: [App; 1] = [App::Browser];
 
-/// The size of an app tile: bigger than the corner tile it replaces, because it
-/// carries a name under it.
-const APP_TILE: i32 = 96;
-const APP_GAP: i32 = 28;
+/// The size of an app tile, and how far apart a column of them sits.
+///
+/// They are small and down the left edge, the way a desktop keeps its icons, and
+/// not in the middle of the screen: the middle of a desktop is where a stray tap
+/// lands, and a tap must not open anything.
+const APP_TILE: i32 = 64;
+const APP_GAP: i32 = 20;
+const APP_LABEL: i32 = 14;
+const APP_TOP: i32 = 76;
 
 /// Where a tile's top left corner sits, for a desktop of this size.
-pub fn tile_at(index: usize, width: u32, _height: u32) -> (i32, i32) {
-    let across = APPS.len().max(1) as i32;
-    let total = across * APP_TILE + (across - 1) * APP_GAP;
-    let left = (width as i32 - total) / 2 + index as i32 * (APP_TILE + APP_GAP);
-    let top = (_height as i32 - APP_TILE) / 2 - 20;
+pub fn tile_at(index: usize, _width: u32, _height: u32) -> (i32, i32) {
+    let left = MARGIN + 8;
+    let top = APP_TOP + index as i32 * (APP_TILE + APP_LABEL + APP_GAP);
     (left, top)
 }
 
@@ -137,20 +140,20 @@ pub fn draw(frame: &mut [u32], width: u32, height: u32) {
 
 /// An app window: a frame with a bar across its top, three dots on the bar.
 fn glyph(frame: &mut [u32], width: u32, left: i32, top: i32) {
-    let x = left + APP_TILE / 2 - 22;
-    let y = top + APP_TILE / 2 - 20;
-    let w = 44;
-    let h = 40;
-    let dot = 3;
+    let w = 32;
+    let h = 28;
+    let x = left + (APP_TILE - w) / 2;
+    let y = top + (APP_TILE - h) / 2;
+    let dot = 2;
     // The window's frame, two pixels of it.
     for t in 0..2 {
         rect(frame, width, x + t, y + t, w - 2 * t, h - 2 * t, GLYPH);
     }
     // The bar's lower edge, so the frame reads as a window and not a rectangle.
-    rect(frame, width, x + 2, y + 12, w - 4, 2, GLYPH);
+    rect(frame, width, x + 2, y + 9, w - 4, 2, GLYPH);
     // Three dots on the bar.
     for i in 0..3 {
-        rect(frame, width, x + 6 + i * 8, y + 4, dot, dot, GLYPH);
+        rect(frame, width, x + 5 + i * 6, y + 3, dot, dot, GLYPH);
     }
 }
 
@@ -319,6 +322,21 @@ mod tests {
         );
     }
 
+    /// The disease this layout answers: a tile in the middle of the screen opens an
+    /// app for any stray tap, and a tap on a closing window lands in the middle.
+    #[test]
+    fn the_middle_of_the_screen_opens_nothing() {
+        let (width, height) = (1280, 720);
+        for (x, y) in [
+            (640.0, 360.0),
+            (640.0, 240.0),
+            (900.0, 500.0),
+            (1200.0, 690.0),
+        ] {
+            assert_eq!(app_at(x, y, width, height), None, "tile under {x},{y}");
+        }
+    }
+
     #[test]
     fn a_click_on_a_tile_names_the_app() {
         let (width, height) = (1280, 720);
@@ -338,8 +356,8 @@ mod tests {
         assert_eq!(frame[0], BACKGROUND, "the top left corner is the desktop");
         let (left, top) = tile_at(0, width, height);
         // Inside the tile, clear of the glyph in its middle.
-        // Clear of the rounded corner and of the glyph in the tile's middle.
-        let face = ((top + 20) * width as i32 + left + 20) as usize;
+        // Clear of the rounded corner above and of the glyph below it.
+        let face = ((top + 8) * width as i32 + left + 30) as usize;
         assert_eq!(frame[face], FACE, "the tile's face is where it should be");
     }
 

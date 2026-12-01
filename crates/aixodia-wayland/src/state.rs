@@ -254,6 +254,10 @@ pub struct State {
     /// draws the tile; what it opens is not the compositor's to know — the pane
     /// that owns this display listens here and starts the program.
     pub launcher: Option<std::sync::mpsc::Sender<crate::desktop::App>>,
+    /// The app tile the button went down on, waiting for the button to come up on
+    /// that same tile. A press alone is not a click: a drag that begins on a tile
+    /// is a drag.
+    pressed_app: Option<crate::desktop::App>,
 }
 
 impl State {
@@ -278,6 +282,7 @@ impl State {
             started: std::time::Instant::now(),
             configures: 0,
             launcher: None,
+            pressed_app: None,
         }
     }
 
@@ -1545,19 +1550,32 @@ impl State {
 
     /// A button, at the pointer's position.
     ///
-    /// A press on one of the desktop's own tiles belongs to no client: it is
-    /// answered here, by telling whoever owns this display which app was asked
-    /// for. It is only the press that counts, so a click is one launch and not two.
+    /// A click on one of the desktop's own tiles belongs to no client: it is
+    /// answered here, by telling whoever owns this display which app was asked for.
+    ///
+    /// A click is a press and a release on the same tile, and nothing else is. The
+    /// press alone used to be enough, which measured as a browser reopening for a
+    /// tap that asked for nothing: closing a window left the pointer wherever the
+    /// window's close button had been, and the desktop's tile was in the middle of
+    /// the screen right under it.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
         if pressed {
             if let Some(app) =
                 crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
             {
+                self.pressed_app = Some(app);
+                return Ok(());
+            }
+        } else if let Some(app) = self.pressed_app.take() {
+            // The release is a click only where the press was.
+            if crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
+                == Some(app)
+            {
                 if let Some(launcher) = self.launcher.as_ref() {
                     let _ = launcher.send(app);
                 }
-                return Ok(());
             }
+            return Ok(());
         }
         let Some((client, _surface)) = self.pointer.over else {
             return Ok(());
