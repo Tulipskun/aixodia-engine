@@ -633,7 +633,7 @@ mod tests {
         assert!(
             globals
                 .iter()
-                .any(|name| name == "xdg_decoration_manager_v1"),
+                .any(|name| name == "zxdg_decoration_manager_v1"),
             "a browser must be able to ask who draws its frame"
         );
 
@@ -641,7 +641,7 @@ mod tests {
             &theirs,
             Writer::new(2, 0)
                 .uint(8)
-                .string(Some("xdg_decoration_manager_v1"))
+                .string(Some("zxdg_decoration_manager_v1"))
                 .uint(1)
                 .uint(40)
                 .finish(),

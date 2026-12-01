@@ -75,7 +75,7 @@ pub const GLOBALS: &[Global] = &[
     // taskbar that closes windows.
     Global {
         name: 8,
-        interface: "xdg_decoration_manager_v1",
+        interface: "zxdg_decoration_manager_v1",
         version: 1,
     },
 ];
@@ -138,8 +138,8 @@ impl Interface {
             Self::XdgPopup => "xdg_popup",
             Self::TextInputManager => "zwp_text_input_manager_v3",
             Self::TextInput => "zwp_text_input_v3",
-            Self::XdgDecorationManager => "xdg_decoration_manager_v1",
-            Self::XdgToplevelDecoration => "xdg_toplevel_decoration_v1",
+            Self::XdgDecorationManager => "zxdg_decoration_manager_v1",
+            Self::XdgToplevelDecoration => "zxdg_toplevel_decoration_v1",
         }
     }
 }

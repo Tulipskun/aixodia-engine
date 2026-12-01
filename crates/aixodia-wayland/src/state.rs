@@ -745,7 +745,7 @@ impl State {
             "wl_data_device_manager" => Object::DataDeviceManager,
             "xdg_wm_base" => Object::XdgWmBase,
             "zwp_text_input_manager_v3" => Object::TextInputManager,
-            "xdg_decoration_manager_v1" => Object::XdgDecorationManager,
+            "zxdg_decoration_manager_v1" => Object::XdgDecorationManager,
             other => {
                 tracing::warn!("wayland: bind of unknown global {other} ({name})");
                 return Ok(());
