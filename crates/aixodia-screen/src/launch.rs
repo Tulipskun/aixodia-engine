@@ -255,6 +255,14 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
                 // bubble are windows on a desktop nobody is sitting at.
                 "--no-first-run",
                 "--hide-crash-restore-bubble",
+                // A page that asks to use the microphone, the camera or the
+                // location is answered "no" without a bubble. Measured: the
+                // permission bubble is one of chromium's own popup windows, and
+                // on this compositor creating one kills the browser with
+                // SIGSEGV — DuckDuckGo's results page asks for the location for
+                // a weather search, so a search took the screen down with it.
+                // There is nobody at this screen to grant a prompt anyway.
+                "--deny-permission-prompts",
                 // An application window, not a browser window: the tab strip and the
                 // address bar are the two things on this desktop that do not work —
                 // measured, the browser dies with SIGSEGV the moment a key is typed
