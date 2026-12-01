@@ -80,6 +80,11 @@ pub enum Object {
         /// and `leave` are said once each and not once per commit.
         told: Option<u32>,
     },
+    XdgDecorationManager,
+    /// One toplevel's decoration, told to let the compositor own the frame.
+    XdgToplevelDecoration {
+        toplevel: u32,
+    },
 }
 
 impl Object {
@@ -109,6 +114,8 @@ impl Object {
             Self::XdgPopup { .. } => Interface::XdgPopup,
             Self::TextInputManager => Interface::TextInputManager,
             Self::TextInput { .. } => Interface::TextInput,
+            Self::XdgDecorationManager => Interface::XdgDecorationManager,
+            Self::XdgToplevelDecoration { .. } => Interface::XdgToplevelDecoration,
         }
     }
 }
@@ -683,6 +690,33 @@ impl State {
                 let device = Args::new(body).new_id();
                 self.insert(index, device, Object::DataDevice);
             }
+            // get_toplevel_decoration(id, toplevel). The answer is always the
+            // compositor's: a client drawing its own title bar puts browser
+            // chrome on this pane, and its chrome's popups crash chromium.
+            // mode 2 is server_side_decoration; this compositor draws no frame
+            // of its own, so the client fills the window with its page.
+            (Interface::XdgDecorationManager, 1) => {
+                let mut args = Args::new(body);
+                let decoration = args.new_id();
+                let toplevel = args.object();
+                self.insert(
+                    index,
+                    decoration,
+                    Object::XdgToplevelDecoration { toplevel },
+                );
+                self.send(index, Writer::new(decoration, 0).uint(2).finish())?;
+            }
+            (Interface::XdgDecorationManager, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            (Interface::XdgToplevelDecoration, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            // set_mode and unset_mode are wishes; the compositor's configure
+            // has the last word, as the protocol says it does.
+            (Interface::XdgToplevelDecoration, 1 | 2) => {
+                self.send(index, Writer::new(object, 0).uint(2).finish())?;
+            }
             // Everything else — a region's shape, a popup's grab, a data source's
             // offers, a keyboard release — is either not this compositor's
             // business or was answered when the object was created.
@@ -711,6 +745,7 @@ impl State {
             "wl_data_device_manager" => Object::DataDeviceManager,
             "xdg_wm_base" => Object::XdgWmBase,
             "zwp_text_input_manager_v3" => Object::TextInputManager,
+            "xdg_decoration_manager_v1" => Object::XdgDecorationManager,
             other => {
                 tracing::warn!("wayland: bind of unknown global {other} ({name})");
                 return Ok(());

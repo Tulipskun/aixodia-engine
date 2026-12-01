@@ -613,6 +613,48 @@ mod tests {
         );
     }
 
+    /// Chrome draws its own title bar when no decoration global is offered, and
+    /// the buttons on that bar open popups that kill it on this compositor. The
+    /// compositor takes the decoration instead — and draws no frame — so the
+    /// client fills the window with the page.
+    #[test]
+    fn a_toplevel_is_told_the_compositor_owns_its_decoration() {
+        let (mut compositor, theirs) = setup(64);
+        request(&theirs, Writer::new(1, 1).uint(2).finish());
+        settle(&mut compositor);
+        let mut globals = Vec::new();
+        for _ in 0..server::GLOBALS.len() {
+            let (object, opcode, body) = next_event(&theirs);
+            assert_eq!((object, opcode), (2, 0));
+            let mut args = Args::new(&body);
+            let _name = args.uint();
+            globals.push(args.string().unwrap_or_default());
+        }
+        assert!(
+            globals
+                .iter()
+                .any(|name| name == "xdg_decoration_manager_v1"),
+            "a browser must be able to ask who draws its frame"
+        );
+
+        request(
+            &theirs,
+            Writer::new(2, 0)
+                .uint(8)
+                .string(Some("xdg_decoration_manager_v1"))
+                .uint(1)
+                .uint(40)
+                .finish(),
+        );
+        // get_toplevel_decoration(id=41, toplevel=7) — opcode 1.
+        request(&theirs, Writer::new(40, 1).uint(41).object(7).finish());
+        settle(&mut compositor);
+
+        let (object, opcode, body) = next_event(&theirs);
+        assert_eq!((object, opcode), (41, 0), "the decoration was configured");
+        assert_eq!(Args::new(&body).uint(), 2, "server_side_decoration");
+    }
+
     #[test]
     fn shift_is_reported_as_the_modifier_the_keymap_binds() {
         let (mut compositor, theirs) = with_input(128);
