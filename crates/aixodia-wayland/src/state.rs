@@ -79,11 +79,13 @@ pub enum Object {
         /// The surface this input method was last told it was over, so `enter`
         /// and `leave` are said once each and not once per commit.
         told: Option<u32>,
-    },
-    XdgDecorationManager,
-    /// One toplevel's decoration, told to let the compositor own the frame.
-    XdgToplevelDecoration {
-        toplevel: u32,
+        /// Commits since this text input was created. `done` must carry this
+        /// count as its serial — the protocol says the serial is the number of
+        /// commits issued so far, not a compositor serial. A client that reads a
+        /// different number takes the state as stale and must resend it after
+        /// the matching `done`, which for a browser is a state that never
+        /// settles.
+        commits: u32,
     },
 }
 
@@ -114,8 +116,6 @@ impl Object {
             Self::XdgPopup { .. } => Interface::XdgPopup,
             Self::TextInputManager => Interface::TextInputManager,
             Self::TextInput { .. } => Interface::TextInput,
-            Self::XdgDecorationManager => Interface::XdgDecorationManager,
-            Self::XdgToplevelDecoration { .. } => Interface::XdgToplevelDecoration,
         }
     }
 }
@@ -186,6 +186,10 @@ pub struct Pointer {
     pub y: f64,
     /// The surface the pointer is over, and the client that owns it.
     pub over: Option<(usize, u32)>,
+    /// The `xdg_popup` that holds an explicit grab, if one does. A click
+    /// outside it dismisses the popup, which is the protocol's rule and the
+    /// browser's way of closing its address-bar suggestions.
+    pub grab: Option<u32>,
     /// The cursor the client under the pointer asked us to draw.
     pub cursor: Option<PointerCursor>,
 }
@@ -593,7 +597,17 @@ impl State {
             (Interface::XdgPopup, 0) => {
                 self.clients[index].objects.remove(&object);
                 self.popups.retain(|popup| popup.object != object);
+                if self.pointer.grab == Some(object) {
+                    self.pointer.grab = None;
+                }
                 self.dirty = true;
+            }
+            // grab(serial): the popup takes an explicit grab until the user
+            // dismisses it. A compositor that ignores this leaves a browser's
+            // omnibox dropdown believing it still owns the input, and the next
+            // keystroke is typed into a state that never settled.
+            (Interface::XdgPopup, 1) => {
+                self.pointer.grab = Some(object);
             }
             // Destroys. A table that keeps what the client has thrown away starts
             // sending events about objects that no longer exist, and the first
@@ -651,6 +665,7 @@ impl State {
                     Object::TextInput {
                         enabled: false,
                         told: None,
+                        commits: 0,
                     },
                 );
             }
@@ -663,22 +678,16 @@ impl State {
                     0 => {
                         self.clients[index].objects.remove(&object);
                     }
-                    // enable and disable
-                    1 | 2 => {
-                        let enabled = opcode == 1;
-                        if let Some(Object::TextInput { enabled: slot, .. }) =
-                            self.clients[index].objects.get_mut(&object)
-                        {
-                            *slot = enabled;
-                        }
-                        self.text_input_commit(index, object)?;
-                    }
+                    // enable and disable. Both commit the state the client sent
+                    // before them, which is why they go through the same path as
+                    // `commit` below rather than only flipping the flag.
+                    1 | 2 => self.text_input_commit(index, object, Some(opcode == 1))?,
                     // set_surrounding_text(string, uint, uint)
                     3 => {
                         let _text = args.string();
                     }
                     // commit: the point at which a client's wishes take effect.
-                    7 => self.text_input_commit(index, object)?,
+                    7 => self.text_input_commit(index, object, None)?,
                     _ => {}
                 }
             }
@@ -690,36 +699,9 @@ impl State {
                 let device = Args::new(body).new_id();
                 self.insert(index, device, Object::DataDevice);
             }
-            // get_toplevel_decoration(id, toplevel). The answer is always the
-            // compositor's: a client drawing its own title bar puts browser
-            // chrome on this pane, and its chrome's popups crash chromium.
-            // mode 2 is server_side_decoration; this compositor draws no frame
-            // of its own, so the client fills the window with its page.
-            (Interface::XdgDecorationManager, 1) => {
-                let mut args = Args::new(body);
-                let decoration = args.new_id();
-                let toplevel = args.object();
-                self.insert(
-                    index,
-                    decoration,
-                    Object::XdgToplevelDecoration { toplevel },
-                );
-                self.send(index, Writer::new(decoration, 0).uint(2).finish())?;
-            }
-            (Interface::XdgDecorationManager, 0) => {
-                self.clients[index].objects.remove(&object);
-            }
-            (Interface::XdgToplevelDecoration, 0) => {
-                self.clients[index].objects.remove(&object);
-            }
-            // set_mode and unset_mode are wishes; the compositor's configure
-            // has the last word, as the protocol says it does.
-            (Interface::XdgToplevelDecoration, 1 | 2) => {
-                self.send(index, Writer::new(object, 0).uint(2).finish())?;
-            }
-            // Everything else — a region's shape, a popup's grab, a data source's
-            // offers, a keyboard release — is either not this compositor's
-            // business or was answered when the object was created.
+            // Everything else — a region's shape, a data source's offers, a
+            // keyboard release — is either not this compositor's business or was
+            // answered when the object was created.
             (interface, opcode) => {
                 tracing::trace!("wayland: {} request {opcode} ignored", interface.name());
             }
@@ -745,7 +727,6 @@ impl State {
             "wl_data_device_manager" => Object::DataDeviceManager,
             "xdg_wm_base" => Object::XdgWmBase,
             "zwp_text_input_manager_v3" => Object::TextInputManager,
-            "zxdg_decoration_manager_v1" => Object::XdgDecorationManager,
             other => {
                 tracing::warn!("wayland: bind of unknown global {other} ({name})");
                 return Ok(());
@@ -812,6 +793,12 @@ impl State {
                 // else's pixels.
                 self.windows.retain(|window| window.surface != object);
                 self.popups.retain(|popup| popup.surface != object);
+                if let Some(grab) = self.pointer.grab {
+                    let grabbed = self.popups.iter().any(|popup| popup.object == grab);
+                    if !grabbed {
+                        self.pointer.grab = None;
+                    }
+                }
                 if let Some((client, surface)) = self.pointer.over {
                     if client == index && surface == object {
                         self.pointer.over = None;
@@ -1293,22 +1280,43 @@ impl State {
         }
     }
 
-    /// Tells an input method what it needs to know and nothing more.
+    /// Applies a text input's pending state, which `commit` and the enable
+    /// and disable requests all do.
+    ///
+    /// `enable` and `disable` are themselves committed state: the protocol says
+    /// the pending state is applied on the following `commit`, but also that a
+    /// committed enable or disable ends the previous state. Handling them here
+    /// rather than only flipping a flag means a client that enables and then
+    /// commits gets one `done` per commit, with the serial that commit count
+    /// earned.
     ///
     /// The protocol wants `enter` once when the text field gains focus and
-    /// `leave` once when it loses it, and a `done` with a serial for every
-    /// commit; a client waiting for `done` never shows its preedit or its caret.
-    /// Saying `enter` again on every commit is not the protocol, and measured on
-    /// chromium 158 it is fatal: the browser's own log said "Unknown surrounding
-    /// text update is found" and the next keystroke was a null pointer. Nothing
-    /// is committed back: characters arrive as keys.
-    fn text_input_commit(&mut self, index: usize, text_input: u32) -> std::io::Result<()> {
-        let Some(Object::TextInput { enabled, told }) =
-            self.clients[index].objects.get(&text_input)
+    /// `leave` once when it loses it, and a `done` whose serial is the number of
+    /// `commit` requests issued on this object. The serial was a compositor
+    /// serial before, which is never that number: measured on chromium 158, the
+    /// browser's log said "Unknown surrounding text update is found" and the
+    /// next keystroke was a null pointer.
+    fn text_input_commit(
+        &mut self,
+        index: usize,
+        text_input: u32,
+        enabled: Option<bool>,
+    ) -> std::io::Result<()> {
+        let Some(Object::TextInput {
+            enabled: was, told, ..
+        }) = self.clients[index].objects.get(&text_input)
         else {
             return Ok(());
         };
-        let (enabled, told) = (*enabled, *told);
+        let (was, told) = (*was, *told);
+        let now_enabled = enabled.unwrap_or(was);
+        if now_enabled != was {
+            if let Some(Object::TextInput { enabled: slot, .. }) =
+                self.clients[index].objects.get_mut(&text_input)
+            {
+                *slot = now_enabled;
+            }
+        }
         let focus = self
             .keyboard_focus
             .filter(|(client, _)| *client == index)
@@ -1317,7 +1325,7 @@ impl State {
         // one, unlike v1's. Measured by libwayland's own words, "message too short,
         // object (18), message leave(o)" — a client told with an empty event reads
         // the next message's bytes as a surface.
-        let wanted = if enabled { focus } else { None };
+        let wanted = if now_enabled { focus } else { None };
         if wanted != told {
             match (wanted, told) {
                 (Some(surface), _) => {
@@ -1334,7 +1342,26 @@ impl State {
                 *slot = wanted;
             }
         }
-        let serial = self.next_serial();
+        // The serial is this object's commit count, and it only moves on a
+        // commit — an enable or a disable is not one.
+        let serial = if enabled.is_none() {
+            let Some(Object::TextInput { commits, .. }) =
+                self.clients[index].objects.get_mut(&text_input)
+            else {
+                return Ok(());
+            };
+            *commits += 1;
+            *commits
+        } else {
+            self.clients[index]
+                .objects
+                .get(&text_input)
+                .and_then(|object| match object {
+                    Object::TextInput { commits, .. } => Some(*commits),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
         self.send(index, Writer::new(text_input, 5).uint(serial).finish())
     }
 
@@ -1654,6 +1681,40 @@ impl State {
     /// window's close button had been, and the desktop's tile was in the middle of
     /// the screen right under it.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
+        // A press outside the popup that holds the grab dismisses it, before
+        // anything else sees the click. The protocol says the compositor
+        // dismisses a grabbing popup when the user clicks outside it, and the
+        // browser reads `popup_done` as "the dropdown is gone". Ignoring the
+        // grab leaves the browser's address-bar suggestions believing they
+        // still own the input, and the next keystroke arrives in a state that
+        // never settled.
+        if pressed {
+            if let Some(grab) = self.pointer.grab {
+                let inside = self.popups.iter().any(|popup| {
+                    popup.object == grab
+                        && popup.mapped
+                        && self.pointer.x >= popup.x as f64
+                        && self.pointer.y >= popup.y as f64
+                        && self.pointer.x < (popup.x + popup.width as i32) as f64
+                        && self.pointer.y < (popup.y + popup.height as i32) as f64
+                });
+                if !inside {
+                    self.pointer.grab = None;
+                    let owner = self
+                        .popups
+                        .iter()
+                        .find(|popup| popup.object == grab)
+                        .map(|popup| popup.client);
+                    if let Some(owner) = owner {
+                        if let Some(Object::XdgPopup { .. }) =
+                            self.clients[owner].objects.get(&grab)
+                        {
+                            self.send(owner, Writer::new(grab, 1).finish())?;
+                        }
+                    }
+                }
+            }
+        }
         // The right button on the desktop's own pixels opens its menu. On a window it
         // belongs to the window, which is what a context menu inside a page is.
         // The bar's empty room is the desktop too, so the menu is reachable while a

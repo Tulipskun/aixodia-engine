@@ -69,15 +69,11 @@ pub const GLOBALS: &[Global] = &[
         version: 1,
     },
     // Chrome draws a title bar of its own when nobody says decorations belong
-    // to the compositor. That bar is the browser chrome on this pane, and its
-    // own buttons open popups that kill chromium here. Taking the decoration
-    // away answers both: the client draws the page, and the desktop owns the
-    // taskbar that closes windows.
-    Global {
-        name: 8,
-        interface: "zxdg_decoration_manager_v1",
-        version: 1,
-    },
+    // to the compositor, and that is the wanted answer: a browser window keeps
+    // the frame it draws itself. So no `zxdg_decoration_manager_v1` is offered.
+    // Offering it would mean answering `server_side_decoration`, and a client
+    // told that fills its window with its surface — which is how the browser's
+    // own tab strip and title bar went missing.
 ];
 
 /// The interface names Wayland gives its objects, for logging and dispatch.
@@ -107,8 +103,6 @@ pub enum Interface {
     XdgPopup,
     TextInputManager,
     TextInput,
-    XdgDecorationManager,
-    XdgToplevelDecoration,
 }
 
 impl Interface {
@@ -138,8 +132,6 @@ impl Interface {
             Self::XdgPopup => "xdg_popup",
             Self::TextInputManager => "zwp_text_input_manager_v3",
             Self::TextInput => "zwp_text_input_v3",
-            Self::XdgDecorationManager => "zxdg_decoration_manager_v1",
-            Self::XdgToplevelDecoration => "zxdg_toplevel_decoration_v1",
         }
     }
 }

@@ -613,12 +613,13 @@ mod tests {
         );
     }
 
-    /// Chrome draws its own title bar when no decoration global is offered, and
-    /// the buttons on that bar open popups that kill it on this compositor. The
-    /// compositor takes the decoration instead — and draws no frame — so the
-    /// client fills the window with the page.
+    /// A browser window keeps its own frame on this pane. Chrome draws its title
+    /// bar, its tab strip and its address bar when no decoration global is
+    /// offered; offering one would let the compositor answer
+    /// `server_side_decoration`, and a client told that fills its window with
+    /// its bare surface — which is how the browser's chrome went missing.
     #[test]
-    fn a_toplevel_is_told_the_compositor_owns_its_decoration() {
+    fn no_decoration_global_is_offered_so_the_browser_keeps_its_chrome() {
         let (mut compositor, theirs) = setup(64);
         request(&theirs, Writer::new(1, 1).uint(2).finish());
         settle(&mut compositor);
@@ -631,28 +632,91 @@ mod tests {
             globals.push(args.string().unwrap_or_default());
         }
         assert!(
-            globals
+            !globals
                 .iter()
                 .any(|name| name == "zxdg_decoration_manager_v1"),
-            "a browser must be able to ask who draws its frame"
+            "the decoration global must not be offered: a client bound to it is \
+             told the compositor owns the frame and stops drawing its own chrome"
         );
+    }
 
-        request(
-            &theirs,
-            Writer::new(2, 0)
-                .uint(8)
-                .string(Some("zxdg_decoration_manager_v1"))
-                .uint(1)
-                .uint(40)
-                .finish(),
-        );
-        // get_toplevel_decoration(id=41, toplevel=7) — opcode 1.
-        request(&theirs, Writer::new(40, 1).uint(41).object(7).finish());
+    #[test]
+    fn a_popup_grab_is_dismissed_by_a_press_outside_it() {
+        // The protocol's rule: a press outside a grabbing popup dismisses it, and
+        // the client is told with `popup_done`. A compositor that ignores the
+        // grab leaves a browser's address-bar suggestions believing they still
+        // own the input, so the next keystroke arrives in a state that never
+        // settled.
+        let (mut compositor, theirs) = with_input(128);
+        compositor.state.popups.push(state::Popup {
+            client: 0,
+            object: 40,
+            surface: 41,
+            xdg_surface: 42,
+            parent: 7,
+            positioner: 43,
+            x: 0,
+            y: 30,
+            width: 40,
+            height: 10,
+            mapped: true,
+        });
+        compositor.state.clients[0]
+            .objects
+            .insert(40, state::Object::XdgPopup { xdg_surface: 42 });
+        compositor.state.pointer.grab = Some(40);
+
+        // A press inside the popup is not a dismissal, and not a popup_done.
+        compositor.pointer_motion(10.0, 34.0).unwrap();
+        compositor.pointer_button(0x110, true).unwrap();
+        compositor.pointer_button(0x110, false).unwrap();
+        let mut done = false;
+        while let Some((object, opcode, _body)) = next_message(&theirs) {
+            if object == 40 && opcode == 1 {
+                done = true;
+            }
+        }
+        assert!(!done, "a press inside the popup must not dismiss it");
+        assert_eq!(compositor.state.pointer.grab, Some(40), "the grab is held");
+
+        // A press outside it dismisses the popup and clears the grab.
+        compositor.pointer_motion(100.0, 100.0).unwrap();
+        compositor.pointer_button(0x110, true).unwrap();
+        let mut done = false;
+        while let Some((object, opcode, _body)) = next_message(&theirs) {
+            if object == 40 && opcode == 1 {
+                done = true;
+            }
+        }
+        assert!(done, "the popup that lost its grab was told popup_done");
+        assert_eq!(compositor.state.pointer.grab, None, "the grab was cleared");
+    }
+
+    #[test]
+    fn a_text_input_s_done_serial_counts_its_commits() {
+        // The protocol says the `done` serial is the number of `commit` requests
+        // issued on that object — not a compositor serial. A client that reads a
+        // different number treats its state as stale, and on chromium that was a
+        // null pointer on the next keystroke.
+        let (mut compositor, theirs) = with_input(128);
+        compositor.state.clients[0]
+            .objects
+            .insert(50, state::Object::TextInputManager);
+        request(&theirs, Writer::new(50, 1).uint(51).object(3).finish());
         settle(&mut compositor);
 
-        let (object, opcode, body) = next_event(&theirs);
-        assert_eq!((object, opcode), (41, 0), "the decoration was configured");
-        assert_eq!(Args::new(&body).uint(), 2, "server_side_decoration");
+        for expected in 1..=2u32 {
+            // commit() — opcode 7.
+            request(&theirs, Writer::new(51, 7).finish());
+            settle(&mut compositor);
+            let mut serial = None;
+            while let Some((object, opcode, body)) = next_message(&theirs) {
+                if object == 51 && opcode == 5 {
+                    serial = Some(Args::new(&body).uint());
+                }
+            }
+            assert_eq!(serial, Some(expected), "done #{expected} carries its count");
+        }
     }
 
     #[test]

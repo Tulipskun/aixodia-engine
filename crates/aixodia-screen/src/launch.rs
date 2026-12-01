@@ -42,11 +42,11 @@ pub fn browser_running() -> bool {
 
 /// The page the pane's browser opens with.
 ///
-/// Typing into chromium's own address bar kills chromium on this compositor —
-/// measured twice, with the browser's own protocol log showing its autocomplete
-/// popup being built one millisecond before the fault — while typing into a
-/// page's input works. So the desktop's browser opens a page of ours with its
-/// own address field, focused, and a keystroke never has to reach the omnibox.
+/// A starting page of our own, rather than a blank tab: it gives the browser
+/// window a search field on its first screen so a link can be typed into the
+/// page and not only into the address bar. The address bar itself works too —
+/// typing into it opens an autocomplete popup, which the compositor places and
+/// configures.
 const START_PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>aixodia</title>
@@ -236,7 +236,6 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
         None
     };
     let start = start.as_deref().unwrap_or("about:blank");
-    let app_flag = format!("--app={start}");
     let (binary, args): (&str, Vec<&str>) = match program {
         "browser" => (
             "chromium",
@@ -263,15 +262,12 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
                 // a weather search, so a search took the screen down with it.
                 // There is nobody at this screen to grant a prompt anyway.
                 "--deny-permission-prompts",
-                // An application window, not a browser window: the tab strip and the
-                // address bar are the two things on this desktop that do not work —
-                // measured, the browser dies with SIGSEGV the moment a key is typed
-                // into that bar — and the page it opens has its own field and its own
-                // navigation. What is left is a window that only shows a page.
-                &app_flag,
-                // Without a page to open, chromium starts with no window at all:
-                // the pane then shows the desktop and nothing else, which looks
-                // exactly like a compositor that does not work.
+                // A browser window, with the browser's own tab strip and address
+                // bar: that is what "chrome" means on this pane, and taking the
+                // frame away — either by an --app window or by telling the client
+                // the compositor owns its decorations — leaves a window that is
+                // only a page. The tear-off menus those buttons open are popups,
+                // and `state::configure_popup` places and configures them.
                 start,
             ],
         ),
