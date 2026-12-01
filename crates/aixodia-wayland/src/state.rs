@@ -990,8 +990,6 @@ impl State {
     /// Tells a surface the size and state it has been given.
     fn send_configure(&mut self, index: usize, xdg_surface: u32) -> std::io::Result<()> {
         self.configures += 1;
-        let serial = self.next_serial();
-        self.send(index, Writer::new(xdg_surface, 0).uint(serial).finish())?;
         let toplevel = self.clients[index]
             .objects
             .iter()
@@ -1000,15 +998,44 @@ impl State {
             })
             .map(|(id, _)| *id);
         if let Some(toplevel) = toplevel {
-            // 0x0 is "you choose the size"; state 4 is "activated", which is what
-            // makes a client draw its window as focused.
-            let mut states = Writer::new(toplevel, 0).int(0).int(0);
-            states = states.uint(4).uint(1); // array of one uint: 4 = activated
-            for byte in [0u8, 0, 0, 0] {
-                states = states.uint(byte as u32);
+            // A lone window is given the display's size and told it is maximized, so
+            // a client that would otherwise pick its own default draws a window that
+            // fits. Any other window is left to choose, beside the first.
+            //
+            // The count is what decides, not the window this surface already holds:
+            // the first configure arrives before the window is recorded, and asking
+            // "is this the only window?" of a list that does not have it yet answers
+            // no — measured as a browser told 0,0 and left at its own 1018-pixel
+            // width with the desktop showing down its right side.
+            let alone = self.windows.len() <= 1;
+            let (width, height) = if alone {
+                (self.width as i32, self.height as i32)
+            } else {
+                (0, 0)
+            };
+            let mut states = Writer::new(toplevel, 0).int(width).int(height);
+            let flags: &[u32] = if alone {
+                &[4, 3] // activated, maximized
+            } else {
+                &[4] // activated
+            };
+            // A Wayland array is a byte count and then the bytes: writing the
+            // number of uints instead of four times it made a one-byte array that a
+            // client reads as a malformed state list, and the size beside it was
+            // then ignored — measured as a browser that kept its own default width.
+            states = states.uint(flags.len() as u32 * 4);
+            for flag in flags {
+                states = states.uint(*flag);
             }
             self.send(index, states.finish())?;
         }
+        // The size and the states come first, and the serial the client acks comes
+        // last: that is the order the protocol describes, and a client that is given
+        // the serial first has already acked by the time the size arrives, so it
+        // stores the size as pending and never commits it — measured as a browser
+        // told 1280x720 that kept drawing 1018x658.
+        let serial = self.next_serial();
+        self.send(index, Writer::new(xdg_surface, 0).uint(serial).finish())?;
         Ok(())
     }
 
@@ -1180,16 +1207,21 @@ impl State {
                         self.windows[window].app_id = app_id;
                     }
                     None => {
-                        // Placed a little off from the previous one, so two windows
-                        // are two windows and not one.
+                        // The first window is the display: nothing else is open, so
+                        // a window inset by 40 pixels and 1200 wide leaves a strip of
+                        // desktop down two sides of a 1280-wide screen, and what a
+                        // viewer sees is a browser with its right edge cut off.
+                        // A second window is placed a little off from the first, so
+                        // two windows are two windows and not one.
+                        let alone = self.windows.is_empty();
                         let offset = (self.windows.len() as i32 % 6) * 24;
                         self.windows.push(Window {
                             client: index,
                             surface,
-                            x: 40 + offset,
-                            y: 40 + offset,
-                            width: 800,
-                            height: 560,
+                            x: if alone { 0 } else { 40 + offset },
+                            y: if alone { 0 } else { 40 + offset },
+                            width: if alone { self.width } else { 800 },
+                            height: if alone { self.height } else { 560 },
                             title,
                             app_id,
                             mapped: false,

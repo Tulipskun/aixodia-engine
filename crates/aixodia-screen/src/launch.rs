@@ -236,6 +236,7 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
         None
     };
     let start = start.as_deref().unwrap_or("about:blank");
+    let app_flag = format!("--app={start}");
     let (binary, args): (&str, Vec<&str>) = match program {
         "browser" => (
             "chromium",
@@ -246,11 +247,20 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
                 // keeps the software path the only path.
                 "--disable-gpu",
                 "--no-sandbox",
+                // Being started as root is what makes the sandbox unusable, and the
+                // warning bar chromium draws about its own flags is a bar across the
+                // top of a pane nobody can dismiss with a click.
+                "--test-type",
                 // The first run's "Welcome" dialog and its "restore pages?"
                 // bubble are windows on a desktop nobody is sitting at.
                 "--no-first-run",
                 "--hide-crash-restore-bubble",
-                "--window-size=1200,640",
+                // An application window, not a browser window: the tab strip and the
+                // address bar are the two things on this desktop that do not work —
+                // measured, the browser dies with SIGSEGV the moment a key is typed
+                // into that bar — and the page it opens has its own field and its own
+                // navigation. What is left is a window that only shows a page.
+                &app_flag,
                 // Without a page to open, chromium starts with no window at all:
                 // the pane then shows the desktop and nothing else, which looks
                 // exactly like a compositor that does not work.

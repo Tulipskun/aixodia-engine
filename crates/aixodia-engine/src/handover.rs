@@ -116,7 +116,7 @@ pub async fn publish_handover(tunnel_url: &str) {
                 "handover:   {} seq {}: {}",
                 turn.session_id,
                 turn.seq,
-                turn.text
+                redacted(&turn.text)
             );
         }
     }
@@ -259,5 +259,90 @@ mod tests {
         // A missing store is reported, not fatal: a note is useful, not
         // load-bearing.
         publish_handover("https://handover.test").await;
+    }
+}
+
+/// What an unfinished turn may be quoted as, in a log anybody can read.
+///
+/// A turn is the person's own words and the assistant's own words, and either can
+/// contain what was pasted into them: a token, a key, a password. The log is a
+/// file that outlives the session — measured, a GitHub token sat in `engine.log`
+/// in the clear because a turn quoted it — so a credential-shaped run is replaced
+/// before the line is written.
+pub fn redacted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let trimmed = word.trim_end_matches(|c: char| c.is_whitespace());
+        let tail: &str = &word[trimmed.len()..];
+        if looks_like_a_secret(trimmed) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(trimmed);
+        }
+        out.push_str(tail);
+    }
+    out
+}
+
+/// Whether a word is a credential rather than a word.
+///
+/// The shapes are the ones that are recognisable on sight: a `ghp_`/`gho_`-style
+/// GitHub token, an `sk-` API key, an `AKIA` access key, a JWT, a long
+/// `xoxb-` Slack token, and a `name=value`/`bearer value` pair whose value is long
+/// and made of key characters. A word that is only letters is never redacted: the
+/// note exists to say what was being answered.
+fn looks_like_a_secret(word: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "AKIA", "xoxb-",
+    ];
+    if PREFIXES
+        .iter()
+        .any(|prefix| word.starts_with(prefix) && word.len() >= prefix.len() + 8)
+    {
+        return true;
+    }
+    if word.matches('.').count() == 2 && word.len() > 60 {
+        // A JWT: three base64url parts.
+        return true;
+    }
+    let lower = word.to_ascii_lowercase();
+    for marker in ["bearer=", "token=", "key=", "secret=", "password="] {
+        if let Some(at) = lower.find(marker) {
+            let value = &word[at + marker.len()..];
+            if value.len() >= 12 && value.chars().any(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::redacted;
+
+    /// A pasted token never reaches the log, and the sentence around it does.
+    #[test]
+    fn a_token_in_a_turn_is_redacted_and_the_words_are_kept() {
+        let line = redacted("login gh : ghp_Cmf2abcdEFGHijklMNOP1234 please");
+        assert!(line.starts_with("login gh : [redacted]"), "{line}");
+        assert!(line.ends_with(" please"), "{line}");
+        assert!(!line.contains("ghp_"));
+    }
+
+    /// The shapes that are credentials on sight.
+    #[test]
+    fn the_shapes_that_are_credentials_are_caught() {
+        assert_eq!(redacted("x sk-abcdefgh12345678"), "x [redacted]");
+        assert_eq!(redacted("x AKIAIOSFODNN7EXAMPLE"), "x [redacted]");
+        assert_eq!(redacted("x token=abcdef1234567890"), "x [redacted]");
+    }
+
+    /// A word that is only a word stays: the note exists to say what was answered.
+    #[test]
+    fn ordinary_words_are_left_alone() {
+        for text in ["deploy the worker", "แก้ engine ที่แสดงจอ", "keyboard: ok"] {
+            assert_eq!(redacted(text), text);
+        }
     }
 }

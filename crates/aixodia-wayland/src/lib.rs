@@ -459,19 +459,24 @@ mod tests {
         let window = &compositor.state.windows[0];
         assert!(window.mapped, "the window has a buffer and is mapped");
         assert_eq!((window.width, window.height), (8, 8));
-        // The window sits at (40, 40) by default, which is outside this 8x8
-        // output, so the frame is background — the window is real but off screen.
-        assert!(compositor
-            .state
-            .frame
-            .iter()
-            .all(|pixel| *pixel == 0xff10_1a2b));
-        // Move it into view and the pixels arrive.
-        compositor.state.windows[0].x = 0;
-        compositor.state.windows[0].y = 0;
-        compositor.state.dirty = true;
-        compositor.state.compose();
+        // A lone window is the display: it is placed at the origin and told the
+        // output's size, because a window inset by forty pixels leaves a strip of
+        // desktop down two sides of a small screen and a browser with its right
+        // edge cut off on a large one.
+        assert_eq!((window.x, window.y), (0, 0));
         assert_eq!(compositor.state.frame[0], 0xff00_ff00);
+
+        // A second window is placed off from the first, so two windows are two
+        // windows and not one, and it is the first one that owns the origin.
+        request(&theirs, Writer::new(3, 0).uint(12).finish());
+        request(&theirs, Writer::new(6, 2).uint(13).object(12).finish());
+        request(&theirs, Writer::new(13, 1).uint(14).finish());
+        request(&theirs, Writer::new(12, 6).finish());
+        settle(&mut compositor);
+        assert_eq!(compositor.state.windows.len(), 2);
+        let second = &compositor.state.windows[1];
+        // Forty from the edge, and one step of the twenty-four-pixel cascade.
+        assert_eq!((second.x, second.y), (64, 64));
     }
 
     /// A shared-memory pool with every pixel one colour.
