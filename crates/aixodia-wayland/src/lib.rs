@@ -693,6 +693,45 @@ mod tests {
     }
 
     #[test]
+    fn a_popup_never_takes_the_keyboard_from_its_window() {
+        // Keyboard focus belongs to a toplevel, never to a transient popup. A
+        // compositor that moved the keyboard onto a popup took the focus off the
+        // browser window the moment its address-bar suggestions appeared, and
+        // that is the state chromium was in when the next keystroke killed it.
+        let (mut compositor, theirs) = with_input(128);
+        compositor.state.popups.push(state::Popup {
+            client: 0,
+            object: 40,
+            surface: 41,
+            xdg_surface: 42,
+            parent: 7,
+            positioner: 43,
+            x: 0,
+            y: 30,
+            width: 40,
+            height: 10,
+            mapped: true,
+        });
+        // The pointer moves onto the popup, which is above the window.
+        compositor.pointer_motion(10.0, 34.0).unwrap();
+        let mut entered = Vec::new();
+        while let Some((object, opcode, body)) = next_message(&theirs) {
+            if object == 21 && opcode == 1 {
+                entered.push(Args::new(&body).object());
+            }
+        }
+        assert!(
+            !entered.contains(&41),
+            "the keyboard never entered the popup: it entered {entered:?}"
+        );
+        assert_eq!(
+            compositor.state.keyboard_focus,
+            Some((0, 7)),
+            "the keyboard focus is the window"
+        );
+    }
+
+    #[test]
     fn a_text_input_s_done_serial_counts_its_commits() {
         // The protocol says the `done` serial is the number of `commit` requests
         // issued on that object — not a compositor serial. A client that reads a

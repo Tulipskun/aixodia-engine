@@ -1573,6 +1573,17 @@ impl State {
                 return Some((popup.client, popup.surface));
             }
         }
+        self.window_under(x, y)
+    }
+
+    /// The window under a point, ignoring every popup above it.
+    ///
+    /// Keyboard focus is a window's, not a popup's: a `xdg_popup` is transient
+    /// and is dismissed by a press outside it, so it must never be the surface
+    /// the keyboard types into. Chrome's address-bar suggestions are popups, and
+    /// a compositor that gave one the keyboard took the focus off the omnibox's
+    /// own window while its dropdown was open.
+    pub fn window_under(&self, x: f64, y: f64) -> Option<(usize, u32)> {
         for index in (0..self.windows.len()).rev() {
             let window = &self.windows[index];
             if !window.mapped {
@@ -1621,6 +1632,12 @@ impl State {
         self.pointer.x = x.clamp(0.0, self.width.saturating_sub(1) as f64);
         self.pointer.y = y.clamp(0.0, self.height.saturating_sub(1) as f64);
         let over = self.window_at(self.pointer.x, self.pointer.y);
+        // The window under the pointer, ignoring popups: keyboard focus belongs
+        // to a toplevel, never to a transient popup. A compositor that moved the
+        // keyboard onto the popup took the focus off the browser's window the
+        // moment its address-bar suggestions appeared, and that is the state
+        // chromium was in when it died on the next keystroke.
+        let window_over = self.window_under(self.pointer.x, self.pointer.y);
         if over != self.pointer.over {
             if let Some((client, surface)) = self.pointer.over {
                 if let Some(pointer) = self.pointer_id(client) {
@@ -1654,7 +1671,10 @@ impl State {
             // The keyboard changes hands wherever the pointer goes, including
             // nowhere: leaving a window for the desktop is a leave for the
             // keyboard as well, or it types into a window nobody is looking at.
-            self.set_keyboard_focus(over)?;
+            // A popup does not take the keyboard: the focus follows the window
+            // under the pointer, so typing into a dropdown's parent keeps typing
+            // into that parent.
+            self.set_keyboard_focus(window_over)?;
         }
         if let Some((client, surface)) = over {
             if let Some(pointer) = self.pointer_id(client) {
