@@ -253,7 +253,7 @@ pub struct State {
     /// Where a click on the desktop's own launcher is announced. The compositor
     /// draws the tile; what it opens is not the compositor's to know — the pane
     /// that owns this display listens here and starts the program.
-    pub launcher: Option<std::sync::mpsc::Sender<()>>,
+    pub launcher: Option<std::sync::mpsc::Sender<crate::desktop::App>>,
 }
 
 impl State {
@@ -1545,17 +1545,19 @@ impl State {
 
     /// A button, at the pointer's position.
     ///
-    /// A press on the desktop's launcher belongs to no client: it is answered
-    /// here, by telling whoever owns this display to start a program. It is only
-    /// the press that counts, so a click is one launch and not two.
+    /// A press on one of the desktop's own tiles belongs to no client: it is
+    /// answered here, by telling whoever owns this display which app was asked
+    /// for. It is only the press that counts, so a click is one launch and not two.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
-        if pressed
-            && crate::desktop::contains(self.pointer.x, self.pointer.y, self.width, self.height)
-        {
-            if let Some(launcher) = self.launcher.as_ref() {
-                let _ = launcher.send(());
+        if pressed {
+            if let Some(app) =
+                crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
+            {
+                if let Some(launcher) = self.launcher.as_ref() {
+                    let _ = launcher.send(app);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let Some((client, _surface)) = self.pointer.over else {
             return Ok(());

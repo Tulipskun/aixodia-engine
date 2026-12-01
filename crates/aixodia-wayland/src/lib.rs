@@ -62,9 +62,10 @@ impl Compositor {
         self.server.path()
     }
 
-    /// Where a click on the desktop's launcher is announced. The tile is drawn
+    /// Where a click on one of the desktop's app tiles is announced, with the
+    /// app that was clicked. The tiles are drawn
     /// here; the program it opens is started by the pane that owns the display.
-    pub fn set_launcher(&mut self, launcher: std::sync::mpsc::Sender<()>) {
+    pub fn set_launcher(&mut self, launcher: std::sync::mpsc::Sender<crate::desktop::App>) {
         self.state.launcher = Some(launcher);
     }
 
