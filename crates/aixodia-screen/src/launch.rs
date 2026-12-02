@@ -188,8 +188,12 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
                 // bubble are windows on a desktop nobody is sitting at.
                 "--no-first-run",
                 "--hide-crash-restore-bubble",
+                // A fresh profile never crashes: the fault needs the history the
+                // omnibox draws its suggestions from. Chromium 158 dies in its
+                // own code when that dropdown is built on this compositor. The
+                // address bar stays usable without the suggestion list.
+                "--disable-features=OmniboxPopup",
                 // A page that asks to use the microphone, the camera or the
-                // location is answered "no" without a bubble. Measured: the
                 // permission bubble is one of chromium's own popup windows, and
                 // on this compositor creating one kills the browser with
                 // SIGSEGV — DuckDuckGo's results page asks for the location for
