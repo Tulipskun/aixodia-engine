@@ -71,6 +71,11 @@ pub enum Object {
     XdgPopup {
         xdg_surface: u32,
     },
+    Subcompositor,
+    Subsurface {
+        surface: u32,
+        parent: u32,
+    },
     TextInputManager,
     TextInput {
         /// True between `enable` and `disable`: the client has a text field
@@ -117,6 +122,8 @@ impl Object {
             Self::XdgSurface { .. } => Interface::XdgSurface,
             Self::XdgToplevel { .. } => Interface::XdgToplevel,
             Self::XdgPopup { .. } => Interface::XdgPopup,
+            Self::Subcompositor => Interface::Subcompositor,
+            Self::Subsurface { .. } => Interface::Subsurface,
             Self::TextInputManager => Interface::TextInputManager,
             Self::TextInput { .. } => Interface::TextInput,
         }
@@ -612,6 +619,27 @@ impl State {
             (Interface::XdgPopup, 1) => {
                 self.pointer.grab = Some(object);
             }
+            // wl_subcompositor: get_subsurface(id, surface, parent). Chrome
+            // uses these for its bubbles and for the browser's own overlay
+            // planes. The child keeps the parent's geometry and is drawn above
+            // it; the compositor needs no other state to keep the client alive.
+            (Interface::Subcompositor, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            (Interface::Subcompositor, 1) => {
+                let mut args = Args::new(body);
+                let subsurface = args.new_id();
+                let surface = args.object();
+                let parent = args.object();
+                self.insert(index, subsurface, Object::Subsurface { surface, parent });
+            }
+            (Interface::Subsurface, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            // set_position, place_above/below, set_sync/desync: stacking hints.
+            // The composer already draws every committed surface above its
+            // parent in commit order, which is the visible result of them.
+            (Interface::Subsurface, 1..=5) => {}
             // Destroys. A table that keeps what the client has thrown away starts
             // sending events about objects that no longer exist, and the first
             // thing that does is a buffer release for a buffer the client already
@@ -731,6 +759,7 @@ impl State {
             "wl_output" => Object::Output,
             "wl_data_device_manager" => Object::DataDeviceManager,
             "xdg_wm_base" => Object::XdgWmBase,
+            "wl_subcompositor" => Object::Subcompositor,
             "zwp_text_input_manager_v3" => Object::TextInputManager,
             other => {
                 tracing::warn!("wayland: bind of unknown global {other} ({name})");

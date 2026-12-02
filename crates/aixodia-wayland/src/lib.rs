@@ -641,6 +641,51 @@ mod tests {
     }
 
     #[test]
+    fn a_client_can_bind_a_subcompositor_and_create_a_subsurface() {
+        // Chrome creates its omnibox dropdown and its bubbles as subsurfaces
+        // of the browser window. Without the global the client cannot make
+        // them at all, and its surface creation path ends in a null pointer.
+        let (mut compositor, theirs) = setup(64);
+        request(&theirs, Writer::new(1, 1).uint(2).finish());
+        settle(&mut compositor);
+        let globals = {
+            let mut found = Vec::new();
+            for _ in 0..server::GLOBALS.len() {
+                let (_object, opcode, body) = next_event(&theirs);
+                assert_eq!(opcode, 0);
+                let mut args = Args::new(&body);
+                let name = args.uint();
+                found.push((name, args.string().unwrap_or_default()));
+            }
+            found
+        };
+        let (name, _) = globals
+            .iter()
+            .find(|(_, iface)| iface == "wl_subcompositor")
+            .expect("the compositor offers wl_subcompositor");
+        request(
+            &theirs,
+            Writer::new(2, 0)
+                .uint(*name)
+                .string(Some("wl_subcompositor"))
+                .uint(1)
+                .uint(40)
+                .finish(),
+        );
+        settle(&mut compositor);
+        // get_subsurface(new id=41, surface=17, parent=7).
+        request(
+            &theirs,
+            Writer::new(40, 1).uint(41).object(17).object(7).finish(),
+        );
+        settle(&mut compositor);
+        assert!(
+            compositor.state.clients[0].objects.contains_key(&41),
+            "the subsurface exists"
+        );
+    }
+
+    #[test]
     fn a_popup_grab_is_dismissed_by_a_press_outside_it() {
         // The protocol's rule: a press outside a grabbing popup dismisses it, and
         // the client is told with `popup_done`. A compositor that ignores the

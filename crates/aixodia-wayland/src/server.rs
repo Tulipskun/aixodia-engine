@@ -56,6 +56,16 @@ pub const GLOBALS: &[Global] = &[
         interface: "xdg_wm_base",
         version: 2,
     },
+    // Chrome draws the omnibox's dropdown and its other bubbles on
+    // subsurfaces: `WaylandSubsurface::CreateSubsurface` requires this
+    // global, and without it the client has no way to build the surface it
+    // creates on the first keystroke into an address bar. The compositor
+    // keeps the parent surface's geometry and stacks the child above it.
+    Global {
+        name: 8,
+        interface: "wl_subcompositor",
+        version: 1,
+    },
     // Input methods. A browser that finds no text-input protocol goes down a
     // fallback of its own, and measured here, chromium 144 took its first key
     // into an address bar as a null pointer: its own log said
@@ -101,6 +111,8 @@ pub enum Interface {
     XdgSurface,
     XdgToplevel,
     XdgPopup,
+    Subcompositor,
+    Subsurface,
     TextInputManager,
     TextInput,
 }
@@ -130,6 +142,8 @@ impl Interface {
             Self::XdgSurface => "xdg_surface",
             Self::XdgToplevel => "xdg_toplevel",
             Self::XdgPopup => "xdg_popup",
+            Self::Subcompositor => "wl_subcompositor",
+            Self::Subsurface => "wl_subsurface",
             Self::TextInputManager => "zwp_text_input_manager_v3",
             Self::TextInput => "zwp_text_input_v3",
         }
