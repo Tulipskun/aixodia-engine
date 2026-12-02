@@ -40,70 +40,6 @@ pub fn browser_running() -> bool {
     }
 }
 
-/// The page the pane's browser opens with.
-///
-/// A starting page of our own, rather than a blank tab: it gives the browser
-/// window a search field on its first screen so a link can be typed into the
-/// page and not only into the address bar. The address bar itself works too —
-/// typing into it opens an autocomplete popup, which the compositor places and
-/// configures.
-const START_PAGE: &str = r#"<!doctype html>
-<meta charset="utf-8">
-<title>aixodia</title>
-<style>
-  html, body { margin: 0; height: 100%; background: #101a2b; color: #c9d3e8;
-               font: 16px/1.5 system-ui, sans-serif; }
-  main { max-width: 760px; margin: 0 auto; padding: 18vh 24px 0; }
-  h1 { font-size: 22px; font-weight: 600; letter-spacing: .04em; color: #8fa4c9;
-       margin: 0 0 28px; }
-  input { width: 100%; box-sizing: border-box; padding: 18px 20px; font-size: 20px;
-          color: #eef2fa; background: #1a2740; border: 1px solid #33425f;
-          border-radius: 12px; outline: none; }
-  input:focus { border-color: #4c6da8; }
-  p { color: #6f829f; font-size: 13px; margin: 14px 0 0; }
-  ul { list-style: none; padding: 0; margin: 40px 0 0; display: flex; gap: 10px;
-       flex-wrap: wrap; }
-  a { color: #a8bde0; text-decoration: none; background: #1a2740;
-      border: 1px solid #2c3a56; border-radius: 10px; padding: 10px 14px; }
-</style>
-<main>
-  <h1>AXODIA</h1>
-  <input id="q" autofocus autocomplete="off" spellcheck="false"
-         placeholder="ที่อยู่เว็บ หรือคำค้นหา">
-  <p>กด Enter เพื่อไป &mdash; พิมพ์ในช่องนี้ ไม่ต้องแตะแถบที่อยู่ของเบราว์เซอร์</p>
-  <ul>
-    <li><a href="https://duckduckgo.com/">ค้นหา</a></li>
-    <li><a href="https://news.ycombinator.com/">ข่าว</a></li>
-    <li><a href="https://github.com/">github</a></li>
-    <li><a href="https://www.youtube.com/">youtube</a></li>
-  </ul>
-</main>
-<script>
-  const q = document.getElementById('q');
-  q.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter') return;
-    const text = q.value.trim();
-    if (!text) return;
-    const looks_like_a_site = /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(text)
-      || /^https?:\/\//i.test(text);
-    location.href = looks_like_a_site
-      ? (text.startsWith('http') ? text : 'https://' + text)
-      : 'https://duckduckgo.com/?q=' + encodeURIComponent(text);
-  });
-</script>
-"#;
-
-/// Writes the page and hands back the address the browser should open.
-///
-/// A page on disk rather than a server: it has to be there before the browser
-/// starts, and a pane that cannot write its own runtime directory has bigger
-/// problems than a start page.
-fn write_start_page(dir: &Path) -> Option<String> {
-    let path = dir.join("start.html");
-    std::fs::write(&path, START_PAGE).ok()?;
-    Some(format!("file://{}", path.display()))
-}
-
 /// Whether the process that wrote a Chrome profile lock is gone.
 ///
 /// Chrome's lock is a symlink whose target is `<hostname>-<pid>`. A lock left by
@@ -230,12 +166,10 @@ fn session_bus() -> Option<String> {
 }
 
 pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket: &str) {
-    let start = if program == "browser" {
-        write_start_page(runtime_dir)
-    } else {
-        None
-    };
-    let start = start.as_deref().unwrap_or("about:blank");
+    // A blank tab, which is what a browser opens on its own. The pane does not
+    // write a start page of its own: a launcher tile opens chrome, and chrome
+    // decides what its first tab looks like.
+    let start = "about:blank";
     let (binary, args): (&str, Vec<&str>) = match program {
         "browser" => (
             "chromium",
