@@ -474,7 +474,6 @@ impl Server {
                         let _ = session.pty.resize(cols, rows);
                     }
                     let kick = reattach_kick(
-                        resized,
                         session
                             .modes
                             .lock()
@@ -1041,13 +1040,21 @@ fn history_tail(ring: &[u8], rows: u16) -> Vec<u8> {
 
 /// Whether a reattach must ask the client to paint the screen back.
 ///
-/// A size change is itself the signal: TIOCSWINSZ already reached the program
-/// through the pty, so asking again would only make it repaint twice. What is
-/// left is a same-size attach, where the replay above normally carries the whole
-/// screen already. A full-screen program still needs the kick, because its grid
-/// belongs to the program and only a SIGWINCH makes it paint after a reconnect.
-fn reattach_kick(resized: bool, alt_screen: bool) -> bool {
-    !resized && alt_screen
+/// The rule is the replay, not the resize. A plain shell's replay carries its
+/// history tail, so the frame already paints everything the client needs. A
+/// full-screen program's replay is a bare reset — `RIS` plus the modes, with no
+/// body — because its ring is megabytes of cursor moves and not the screen it
+/// is showing. So the program has to be asked to paint, always.
+///
+/// It used to be skipped when the attach resized the pane, on the reasoning
+/// that TIOCSWINSZ had just signalled the program. It had — but that signal
+/// fired inside `acquire`, before the new subscriber existed, so the repaint it
+/// produced went to nobody and the ring that caught it is thrown away for the
+/// alternate screen. The client then received a cleared screen and nothing
+/// else: the black pane that only a resize *from the phone* seemed to fix, and
+/// at an unchanged size even that raises no SIGWINCH at all.
+fn reattach_kick(alt_screen: bool) -> bool {
+    alt_screen
 }
 
 fn default_shell() -> String {
@@ -1176,22 +1183,25 @@ mod tests {
     use crate::modes::ModeTracker;
 
     #[test]
-    fn a_resize_is_its_own_repaint() {
-        // TIOCSWINSZ already signalled the client, so asking again is noise.
-        assert!(!reattach_kick(true, false));
-        assert!(!reattach_kick(true, true));
-    }
-
-    #[test]
     fn a_plain_shell_reattaches_from_the_ring() {
-        assert!(!reattach_kick(false, false));
+        // Its replay carries the history tail, so the frame is already the screen.
+        assert!(!reattach_kick(false));
     }
 
     #[test]
-    fn a_full_screen_program_is_asked_to_paint() {
-        // A program in the alternate screen repaints only when signalled, and a
-        // phone that just reconnected otherwise sees the blank it left behind.
-        assert!(reattach_kick(false, true));
+    fn a_full_screen_program_is_always_asked_to_paint() {
+        // A program in the alternate screen gets a bare reset from the replay:
+        // no body, no screen. Only a SIGWINCH makes it draw one, and it has to
+        // be sent after the subscriber exists or the repaint goes to nobody.
+        assert!(reattach_kick(true));
+    }
+
+    #[test]
+    fn an_alternate_screen_replay_has_no_body_to_paint_from() {
+        // The two facts behind always kicking: the alternate screen's frame is
+        // the reset alone, and a resize at the same size raises no SIGWINCH.
+        let replay = super::replay_reset(b"\x1b[?1049h");
+        assert_eq!(replay, b"\x1bc\x1b[?1049h");
     }
 
     #[test]
