@@ -79,6 +79,9 @@ pub enum Object {
         /// The surface this input method was last told it was over, so `enter`
         /// and `leave` are said once each and not once per commit.
         told: Option<u32>,
+        /// What `enable` or `disable` has asked for, applied on the next
+        /// `commit`. The protocol double-buffers state.
+        pending_enabled: bool,
         /// Commits since this text input was created. `done` must carry this
         /// count as its serial — the protocol says the serial is the number of
         /// commits issued so far, not a compositor serial. A client that reads a
@@ -665,6 +668,7 @@ impl State {
                     Object::TextInput {
                         enabled: false,
                         told: None,
+                        pending_enabled: false,
                         commits: 0,
                     },
                 );
@@ -678,16 +682,17 @@ impl State {
                     0 => {
                         self.clients[index].objects.remove(&object);
                     }
-                    // enable and disable. Both commit the state the client sent
-                    // before them, which is why they go through the same path as
-                    // `commit` below rather than only flipping the flag.
-                    1 | 2 => self.text_input_commit(index, object, Some(opcode == 1))?,
+                    // enable and disable. Both are double-buffered state and are
+                    // applied on the next `commit`, which is when a `done` is
+                    // sent — a `done` is never sent without a `commit`, or its
+                    // serial would not equal the count the client can check.
+                    1 | 2 => self.text_input_pending(index, object, opcode == 1),
                     // set_surrounding_text(string, uint, uint)
                     3 => {
                         let _text = args.string();
                     }
                     // commit: the point at which a client's wishes take effect.
-                    7 => self.text_input_commit(index, object, None)?,
+                    7 => self.text_input_commit(index, object)?,
                     _ => {}
                 }
             }
@@ -1280,51 +1285,46 @@ impl State {
         }
     }
 
-    /// Applies a text input's pending state, which `commit` and the enable
-    /// and disable requests all do.
+    /// Sets what `enable`/`disable` have asked for, to apply on the next `commit`.
+    fn text_input_pending(&mut self, index: usize, text_input: u32, enabled: bool) {
+        if let Some(Object::TextInput {
+            pending_enabled, ..
+        }) = self.clients[index].objects.get_mut(&text_input)
+        {
+            *pending_enabled = enabled;
+        }
+    }
+
+    /// Applies a `commit`, and answers it.
     ///
-    /// `enable` and `disable` are themselves committed state: the protocol says
-    /// the pending state is applied on the following `commit`, but also that a
-    /// committed enable or disable ends the previous state. Handling them here
-    /// rather than only flipping a flag means a client that enables and then
-    /// commits gets one `done` per commit, with the serial that commit count
-    /// earned.
-    ///
-    /// The protocol wants `enter` once when the text field gains focus and
-    /// `leave` once when it loses it, and a `done` whose serial is the number of
-    /// `commit` requests issued on this object. The serial was a compositor
-    /// serial before, which is never that number: measured on chromium 158, the
-    /// browser's log said "Unknown surrounding text update is found" and the
-    /// next keystroke was a null pointer.
-    fn text_input_commit(
-        &mut self,
-        index: usize,
-        text_input: u32,
-        enabled: Option<bool>,
-    ) -> std::io::Result<()> {
+    /// `enable` and `disable` are double-buffered state: applied here, on
+    /// `commit`, not on the request that asked. A `done` is sent only in answer
+    /// to a `commit`, and its serial is the number of `commit` requests issued
+    /// on this object — never a compositor serial. The protocol wants `enter`
+    /// once when the text field gains focus and `leave` once when it loses it,
+    /// and sending `enter` again on every commit is fatal on chromium.
+    fn text_input_commit(&mut self, index: usize, text_input: u32) -> std::io::Result<()> {
         let Some(Object::TextInput {
-            enabled: was, told, ..
+            pending_enabled,
+            told,
+            ..
         }) = self.clients[index].objects.get(&text_input)
         else {
             return Ok(());
         };
-        let (was, told) = (*was, *told);
-        let now_enabled = enabled.unwrap_or(was);
-        if now_enabled != was {
-            if let Some(Object::TextInput { enabled: slot, .. }) =
-                self.clients[index].objects.get_mut(&text_input)
-            {
-                *slot = now_enabled;
-            }
+        let (now_enabled, told) = (*pending_enabled, *told);
+        if let Some(Object::TextInput { enabled, .. }) =
+            self.clients[index].objects.get_mut(&text_input)
+        {
+            *enabled = now_enabled;
         }
         let focus = self
             .keyboard_focus
             .filter(|(client, _)| *client == index)
             .map(|(_, surface)| surface);
         // Both events name the surface: text-input-unstable-v3's `leave(o)` takes
-        // one, unlike v1's. Measured by libwayland's own words, "message too short,
-        // object (18), message leave(o)" — a client told with an empty event reads
-        // the next message's bytes as a surface.
+        // one, unlike v1's. A client told with an empty event reads the next
+        // message's bytes as a surface.
         let wanted = if now_enabled { focus } else { None };
         if wanted != told {
             match (wanted, told) {
@@ -1342,9 +1342,7 @@ impl State {
                 *slot = wanted;
             }
         }
-        // The serial is this object's commit count, and it only moves on a
-        // commit — an enable or a disable is not one.
-        let serial = if enabled.is_none() {
+        let serial = {
             let Some(Object::TextInput { commits, .. }) =
                 self.clients[index].objects.get_mut(&text_input)
             else {
@@ -1352,15 +1350,6 @@ impl State {
             };
             *commits += 1;
             *commits
-        } else {
-            self.clients[index]
-                .objects
-                .get(&text_input)
-                .and_then(|object| match object {
-                    Object::TextInput { commits, .. } => Some(*commits),
-                    _ => None,
-                })
-                .unwrap_or(0)
         };
         self.send(index, Writer::new(text_input, 5).uint(serial).finish())
     }
