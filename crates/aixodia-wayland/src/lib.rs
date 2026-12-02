@@ -641,6 +641,55 @@ mod tests {
     }
 
     #[test]
+    fn a_held_button_drags_the_surface_it_pressed_even_off_its_edges() {
+        // Wayland's implicit grab: the press, every motion and the release go
+        // to the surface that received the press. Following the pointer's new
+        // surface instead made a drag stop with the first pixel outside the
+        // window — and left the button down on the client that never got the
+        // press.
+        let (mut compositor, theirs) = with_input(128);
+        compositor.pointer_motion(10.0, 10.0).unwrap();
+        compositor.pointer_button(0x110, true).unwrap();
+        // Move past the window onto the bare desktop. The grab keeps the target.
+        compositor.pointer_motion(100.0, 100.0).unwrap();
+        compositor.pointer_button(0x110, false).unwrap();
+        let mut motions = Vec::new();
+        let mut buttons = Vec::new();
+        while let Some((object, opcode, body)) = next_message(&theirs) {
+            if object != 20 {
+                continue;
+            }
+            let mut args = Args::new(&body);
+            match opcode {
+                // Motion is (time, x, y); button is (serial, time, button, state).
+                2 => {
+                    let _time = args.uint();
+                    motions.push((args.fixed(), args.fixed()))
+                }
+                3 => {
+                    let _serial = args.uint();
+                    let _time = args.uint();
+                    buttons.push(args.uint())
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            buttons,
+            vec![0x110, 0x110],
+            "press and release reach the window"
+        );
+        assert!(
+            motions.iter().any(|&(x, y)| x > 50.0 && y > 50.0),
+            "the motion outside the window still goes to the window: {motions:?}"
+        );
+        assert_eq!(
+            compositor.state.pointer.button_grab, None,
+            "the grab was released"
+        );
+    }
+
+    #[test]
     fn a_client_can_bind_a_subcompositor_and_create_a_subsurface() {
         // Chrome creates its omnibox dropdown and its bubbles as subsurfaces
         // of the browser window. Without the global the client cannot make

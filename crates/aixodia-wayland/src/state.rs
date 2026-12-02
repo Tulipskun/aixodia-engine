@@ -200,6 +200,14 @@ pub struct Pointer {
     /// outside it dismisses the popup, which is the protocol's rule and the
     /// browser's way of closing its address-bar suggestions.
     pub grab: Option<u32>,
+    /// The surface that received the first button press, and every button
+    /// still held. Wayland gives the pointer an implicit grab for the length
+    /// of a button press: motion and release go to that surface even when the
+    /// finger has left it. Without this, dragging a window stops the moment
+    /// the pointer crosses its edge — the client gets a leave instead of the
+    /// rest of the drag.
+    pub button_grab: Option<(usize, u32)>,
+    pub buttons_down: u32,
     /// The cursor the client under the pointer asked us to draw.
     pub cursor: Option<PointerCursor>,
 }
@@ -1649,14 +1657,24 @@ impl State {
     pub fn pointer_motion(&mut self, x: f64, y: f64) -> std::io::Result<()> {
         self.pointer.x = x.clamp(0.0, self.width.saturating_sub(1) as f64);
         self.pointer.y = y.clamp(0.0, self.height.saturating_sub(1) as f64);
-        let over = self.window_at(self.pointer.x, self.pointer.y);
+        // While a button is held the pointer has an implicit grab: every motion
+        // goes to the surface that received the press, in that surface's own
+        // coordinates, even after the finger has crossed its edge. Following
+        // `window_at` here would send a leave to the window being dragged and
+        // the movement to whatever is underneath — the drag stops with the
+        // first pixel outside the window.
+        let grabbed = self.pointer.button_grab;
+        let over = match grabbed {
+            Some(target) => Some(target),
+            None => self.window_at(self.pointer.x, self.pointer.y),
+        };
         // The window under the pointer, ignoring popups: keyboard focus belongs
         // to a toplevel, never to a transient popup. A compositor that moved the
         // keyboard onto the popup took the focus off the browser's window the
         // moment its address-bar suggestions appeared, and that is the state
         // chromium was in when it died on the next keystroke.
         let window_over = self.window_under(self.pointer.x, self.pointer.y);
-        if over != self.pointer.over {
+        if grabbed.is_none() && over != self.pointer.over {
             if let Some((client, surface)) = self.pointer.over {
                 if let Some(pointer) = self.pointer_id(client) {
                     let serial = self.next_serial();
@@ -1826,8 +1844,29 @@ impl State {
             }
             return Ok(());
         }
-        let Some((client, _surface)) = self.pointer.over else {
-            return Ok(());
+        // An implicit grab starts on the first press, on whichever surface the
+        // pointer was over. The button event, every motion until release and the
+        // release itself all belong to that one surface.
+        let (client, surface) = if pressed {
+            let target = self
+                .pointer
+                .over
+                .ok_or(std::io::Error::other("no pointer focus"))?;
+            if self.pointer.buttons_down == 0 {
+                self.pointer.button_grab = Some(target);
+            }
+            self.pointer.buttons_down |= 1u32 << (button & 0x1f);
+            target
+        } else {
+            self.pointer.buttons_down &= !(1u32 << (button & 0x1f));
+            let target = self
+                .pointer
+                .button_grab
+                .ok_or(std::io::Error::other("no button held"))?;
+            if self.pointer.buttons_down == 0 {
+                self.pointer.button_grab = None;
+            }
+            target
         };
         let Some(pointer) = self.pointer_id(client) else {
             return Ok(());
