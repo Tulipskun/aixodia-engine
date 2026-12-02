@@ -188,6 +188,14 @@ pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket
                 // bubble are windows on a desktop nobody is sitting at.
                 "--no-first-run",
                 "--hide-crash-restore-bubble",
+                // This compositor has no input method: it offers the text-input
+                // protocol object but never sends a character through it — typed
+                // keys go through wl_keyboard, the path that always worked.
+                // Chromium 158 dereferences a null pointer in its own IME path
+                // when the omnibox opens its autocomplete dropdown: every crash
+                // dump has the same faulting instruction, and disabling the
+                // Wayland IME removes that path while leaving typing intact.
+                "--disable-wayland-ime",
                 // A page that asks to use the microphone, the camera or the
                 // location is answered "no" without a bubble. Measured: the
                 // permission bubble is one of chromium's own popup windows, and
