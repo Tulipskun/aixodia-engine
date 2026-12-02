@@ -693,6 +693,42 @@ mod tests {
     }
 
     #[test]
+    fn a_popup_grab_is_dismissed_by_a_key_as_well_as_a_press() {
+        // The protocol names a key press as a dismissal of an explicit grab.
+        // If the compositor never answers the grab, the browser's suggestions
+        // stay live while its own state has moved on to the typed character.
+        let (mut compositor, theirs) = with_input(128);
+        compositor.state.popups.push(state::Popup {
+            client: 0,
+            object: 40,
+            surface: 41,
+            xdg_surface: 42,
+            parent: 7,
+            positioner: 43,
+            x: 0,
+            y: 30,
+            width: 40,
+            height: 10,
+            mapped: true,
+        });
+        compositor.state.clients[0]
+            .objects
+            .insert(40, state::Object::XdgPopup { xdg_surface: 42 });
+        compositor.state.pointer.grab = Some(40);
+        compositor.pointer_motion(10.0, 34.0).unwrap();
+
+        compositor.key(30, true).unwrap();
+        let mut done = false;
+        while let Some((object, opcode, _body)) = next_message(&theirs) {
+            if object == 40 && opcode == 1 {
+                done = true;
+            }
+        }
+        assert!(done, "the grabbing popup was told popup_done on the key");
+        assert_eq!(compositor.state.pointer.grab, None, "the grab was cleared");
+    }
+
+    #[test]
     fn a_popup_never_takes_the_keyboard_from_its_window() {
         // Keyboard focus belongs to a toplevel, never to a transient popup. A
         // compositor that moved the keyboard onto a popup took the focus off the

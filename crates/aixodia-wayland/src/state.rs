@@ -1691,37 +1691,21 @@ impl State {
     /// the screen right under it.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
         // A press outside the popup that holds the grab dismisses it, before
-        // anything else sees the click. The protocol says the compositor
-        // dismisses a grabbing popup when the user clicks outside it, and the
-        // browser reads `popup_done` as "the dropdown is gone". Ignoring the
-        // grab leaves the browser's address-bar suggestions believing they
-        // still own the input, and the next keystroke arrives in a state that
-        // never settled.
+        // anything else sees the click. The protocol's rule and the browser's
+        // way of closing its address-bar suggestions.
         if pressed {
-            if let Some(grab) = self.pointer.grab {
-                let inside = self.popups.iter().any(|popup| {
+            let inside = self.pointer.grab.is_some_and(|grab| {
+                self.popups.iter().any(|popup| {
                     popup.object == grab
                         && popup.mapped
                         && self.pointer.x >= popup.x as f64
                         && self.pointer.y >= popup.y as f64
                         && self.pointer.x < (popup.x + popup.width as i32) as f64
                         && self.pointer.y < (popup.y + popup.height as i32) as f64
-                });
-                if !inside {
-                    self.pointer.grab = None;
-                    let owner = self
-                        .popups
-                        .iter()
-                        .find(|popup| popup.object == grab)
-                        .map(|popup| popup.client);
-                    if let Some(owner) = owner {
-                        if let Some(Object::XdgPopup { .. }) =
-                            self.clients[owner].objects.get(&grab)
-                        {
-                            self.send(owner, Writer::new(grab, 1).finish())?;
-                        }
-                    }
-                }
+                })
+            });
+            if !inside {
+                self.dismiss_grab()?;
             }
         }
         // The right button on the desktop's own pixels opens its menu. On a window it
@@ -1857,6 +1841,31 @@ impl State {
         self.send(client, Writer::new(pointer, 5).finish())
     }
 
+    /// Dismisses an explicit popup grab, telling the client with `popup_done`.
+    ///
+    /// The protocol names a key press as a dismissal just as it names a click
+    /// outside: a browser's address-bar suggestions hold a grab, and when the
+    /// compositor never answers it the dropdown stays live while the client's
+    /// own state has moved on. `grab` is accepted by the popup at creation;
+    /// this is the other half of that exchange.
+    fn dismiss_grab(&mut self) -> std::io::Result<()> {
+        let Some(grab) = self.pointer.grab else {
+            return Ok(());
+        };
+        self.pointer.grab = None;
+        let owner = self
+            .popups
+            .iter()
+            .find(|popup| popup.object == grab)
+            .map(|popup| popup.client);
+        if let Some(owner) = owner {
+            if let Some(Object::XdgPopup { .. }) = self.clients[owner].objects.get(&grab) {
+                self.send(owner, Writer::new(grab, 1).finish())?;
+            }
+        }
+        Ok(())
+    }
+
     /// A key, by evdev code, which is what Wayland's key event carries.
     pub fn key(&mut self, evdev: u32, pressed: bool) -> std::io::Result<()> {
         // Escape closes the desktop's own menu, and only that menu: a window has its
@@ -1864,6 +1873,13 @@ impl State {
         if pressed && evdev == 1 && self.menu.take().is_some() {
             self.dirty = true;
             return Ok(());
+        }
+        // A key is a user action that dismisses an explicit grab. Send the
+        // popup_done before the key so the client has settled its menu before it
+        // handles the character — otherwise the dropdown and the typed text
+        // disagree about which one owns the input.
+        if pressed {
+            self.dismiss_grab()?;
         }
         self.set_modifier(evdev, pressed);
         let Some((client, _surface)) = self.keyboard_focus else {
