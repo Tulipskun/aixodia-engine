@@ -507,6 +507,45 @@ fi
 pid="$(cat "$home/pid" 2>/dev/null || true)"
 [ -n "$pid" ] && stop_engine "$pid"
 
+# The token and the identity share one file, so writing the token must not drop
+# the identity: rewriting the file whole did exactly that, and the engine went
+# back to its own name — which the gateway refuses as an unknown client.
+setup
+bin="$fakebin/aixodia-engine"
+make_engine "$bin"
+live_url
+mkdir -p "$home/state"
+printf 'CF_TOKEN=old-token\nAGENT_ROUTER_UA=opencode/0.3.1\n' > "$home/state/cf.env"
+chmod 600 "$home/state/cf.env"
+out_file="$home/out"
+env -u AGENT_ROUTER_UA CF_TOKEN=new-token AIXODIA_HOME="$home/state" \
+  AIXODIA_AUTOSTART_DIR="$home/hook" AIXODIA_ENGINE_BIN="$bin" \
+  AIXODIA_LOCAL_URL="$TEST_URL" PATH="$fakebin:$PATH" \
+  bash "$LAUNCHER" autostart on >"$out_file" 2>&1
+if grep -q '^CF_TOKEN=new-token$' "$home/state/cf.env" 2>/dev/null &&
+  grep -q '^AGENT_ROUTER_UA=opencode/0.3.1$' "$home/state/cf.env" 2>/dev/null; then
+  pass "autostart keeps the remembered identity beside the token"
+else
+  fail "the identity was dropped (file=$(tr '\n' ' ' < "$home/state/cf.env" 2>/dev/null))"
+fi
+
+# An identity exported for this run is worth remembering too: the login hook
+# inherits nothing, so a value that only lived in one shell is gone tomorrow.
+setup
+bin="$fakebin/aixodia-engine"
+make_engine "$bin"
+live_url
+touch "$home/cf.env"
+out=$(CF_TOKEN=tkn AGENT_ROUTER_UA='claude-cli/2.1.161 (external, cli)' AIXODIA_HOME="$home" \
+  AIXODIA_ENV_FILE="$home/cf.env" AIXODIA_AUTOSTART_DIR="$home/hook" \
+  AIXODIA_ENGINE_BIN="$bin" AIXODIA_LOCAL_URL="$TEST_URL" PATH="$fakebin:$PATH" \
+  bash "$LAUNCHER" autostart on 2>&1)
+if grep -q '^AGENT_ROUTER_UA=claude-cli/2.1.161 (external, cli)$' "$home/cf.env" 2>/dev/null; then
+  pass "an exported identity is remembered for the next start"
+else
+  fail "the exported identity was not remembered (output=$out file=$(tr '\n' ' ' < "$home/cf.env" 2>/dev/null))"
+fi
+
 out=$(AIXODIA_HOME="$as_home" AIXODIA_AUTOSTART_DIR="$as_hookdir" bash "$LAUNCHER" autostart 2>&1)
 if printf '%s' "$out" | grep -q 'autostart is on'; then
   pass "autostart reports its state"

@@ -34,6 +34,21 @@ read_var() {
   printf '%s\n' "$line"
 }
 
+# One variable in the env file, with the rest of the file left as it is. The token
+# and the identity share the file, and writing one by rewriting the whole file
+# dropped the other: autostart wrote CF_TOKEN alone and the engine went back to
+# its own name, which the gateway refuses as an unknown client.
+set_var() {
+  local name="$1" value="$2" tmp
+  tmp="$(mktemp "$(dirname "$ENV_FILE")/.cf.env.XXXXXX")" || die "cannot write $ENV_FILE"
+  if [ -r "$ENV_FILE" ]; then
+    sed "/^[[:space:]]*\(export[[:space:]]\+\)\{0,1\}${name}=/d" "$ENV_FILE" > "$tmp" || die "cannot write $ENV_FILE"
+  fi
+  printf '%s=%s\n' "$name" "$value" >> "$tmp" || die "cannot write $ENV_FILE"
+  chmod 600 "$tmp" || die "cannot protect $ENV_FILE"
+  mv "$tmp" "$ENV_FILE" || die "cannot write $ENV_FILE"
+}
+
 load_env() {
   # Two names are read: the token, and the identity the gateway is told. The
   # identity is here because AgentRouter serves only the harnesses on its
@@ -409,11 +424,15 @@ cmd_autostart() {
 
   # Remembering the token is the part that makes an unattended start possible:
   # a login shell has no exported CF_TOKEN, so without this the hook would run
-  # and fail every time.
+  # and fail every time. The identity shares the file for the same reason, and
+  # writing one must not drop the other: rewriting the whole file wrote CF_TOKEN
+  # alone and took AGENT_ROUTER_UA with it, so the engine went back to its own
+  # name and the gateway refused it as an unknown client.
   if [ -n "${CF_TOKEN:-}" ]; then
     mkdir -p "$(dirname "$ENV_FILE")" || die "cannot create $(dirname "$ENV_FILE")"
     umask 077
-    printf 'CF_TOKEN=%s\n' "$CF_TOKEN" > "$ENV_FILE" || die "cannot write $ENV_FILE"
+    set_var CF_TOKEN "$CF_TOKEN"
+    [ -n "${AGENT_ROUTER_UA:-}" ] && set_var AGENT_ROUTER_UA "$AGENT_ROUTER_UA"
     chmod 600 "$ENV_FILE" || die "cannot protect $ENV_FILE"
     echo "aixodia: token saved to $ENV_FILE (mode 600)"
   elif [ -r "$ENV_FILE" ]; then
