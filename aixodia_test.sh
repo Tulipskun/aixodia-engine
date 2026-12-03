@@ -31,7 +31,7 @@ fi
 printf '%s\n' "$$" > "$ENGINE_PID_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_CWD_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_HOME_FILE"
-env | grep -E '^(AIXODIA_|HF_TOKEN=|AUTH_WORKER_URL=|AUTH_SYNC_SECRET=|ACCESS_TEAM_DOMAIN=|ACCESS_APP_AUD=|ALLOWED_ORIGINS=|ALLOWED_GITHUB_USERS=|GITHUB_CLIENT_ID=|GITHUB_CLIENT_SECRET=|GITHUB_REDIRECT_URI=)' > "$ENGINE_ENV_FILE" || true
+env | grep -E '^(AIXODIA_|AGENT_ROUTER_UA=|HF_TOKEN=|AUTH_WORKER_URL=|AUTH_SYNC_SECRET=|ACCESS_TEAM_DOMAIN=|ACCESS_APP_AUD=|ALLOWED_ORIGINS=|ALLOWED_GITHUB_USERS=|GITHUB_CLIENT_ID=|GITHUB_CLIENT_SECRET=|GITHUB_REDIRECT_URI=)' > "$ENGINE_ENV_FILE" || true
 echo "engine stdout: redirected"
 echo "engine stderr: redirected" >&2
 exit 37
@@ -48,7 +48,7 @@ mkdir -p "$(dirname "$ENGINE_HEALTH_FILE")"
 printf '%s\n' "$$" > "$ENGINE_PID_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_CWD_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_HOME_FILE"
-env | grep -E '^(AIXODIA_|HF_TOKEN=|AUTH_WORKER_URL=|AUTH_SYNC_SECRET=|ACCESS_TEAM_DOMAIN=|ACCESS_APP_AUD=|ALLOWED_ORIGINS=|ALLOWED_GITHUB_USERS=|GITHUB_CLIENT_ID=|GITHUB_CLIENT_SECRET=|GITHUB_REDIRECT_URI=)' > "$ENGINE_ENV_FILE" || true
+env | grep -E '^(AIXODIA_|AGENT_ROUTER_UA=|HF_TOKEN=|AUTH_WORKER_URL=|AUTH_SYNC_SECRET=|ACCESS_TEAM_DOMAIN=|ACCESS_APP_AUD=|ALLOWED_ORIGINS=|ALLOWED_GITHUB_USERS=|GITHUB_CLIENT_ID=|GITHUB_CLIENT_SECRET=|GITHUB_REDIRECT_URI=)' > "$ENGINE_ENV_FILE" || true
 printf '{"pid":%s,"status":"ok"}\n' "$$" > "$ENGINE_HEALTH_FILE"
 echo "engine boot: detached"
 trap 'rm -f "$ENGINE_HEALTH_FILE"; echo "engine stopped cleanly" > "$ENGINE_STOP_FILE"; exit 0' TERM
@@ -481,6 +481,31 @@ if grep -q 'load_env' "$LAUNCHER"; then
 else
   fail "the launcher never reads $as_home/cf.env"
 fi
+
+# The gateway serves only the harnesses on its allowlist, so the identity has to
+# The gateway serves only the harnesses on its allowlist, so the identity has to
+# survive a login shell the same way the token does: it lives beside the token
+# and the engine is started with it rather than with the engine's own name.
+setup
+bin="$fakebin/aixodia-engine"
+make_resident_engine "$bin"
+live_url
+mkdir -p "$home/state"
+printf 'CF_TOKEN=test-token\nAGENT_ROUTER_UA=opencode/0.3.1\n' > "$home/state/cf.env"
+out_file="$home/out"
+env -u CF_TOKEN -u AGENT_ROUTER_UA AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
+  AIXODIA_LOCAL_URL="$TEST_URL" AIXODIA_START_WAIT=3 PATH="$fakebin:$PATH" \
+  ENGINE_PID_FILE="$home/pid" ENGINE_CWD_FILE="$home/cwd" \
+  ENGINE_HEALTH_FILE="$home/hz/healthz" ENGINE_HOME_FILE="$home/engine-home" \
+  ENGINE_ENV_FILE="$home/engine-env" ENGINE_STOP_FILE="$home/stopped" \
+  bash "$LAUNCHER" start >"$out_file" 2>&1
+if grep -q '^AGENT_ROUTER_UA=opencode/0.3.1$' "$home/engine-env" 2>/dev/null; then
+  pass "the remembered client identity reaches the engine"
+else
+  fail "AGENT_ROUTER_UA did not reach the engine (env=$(tr '\n' ' ' < "$home/engine-env" 2>/dev/null))"
+fi
+pid="$(cat "$home/pid" 2>/dev/null || true)"
+[ -n "$pid" ] && stop_engine "$pid"
 
 out=$(AIXODIA_HOME="$as_home" AIXODIA_AUTOSTART_DIR="$as_hookdir" bash "$LAUNCHER" autostart 2>&1)
 if printf '%s' "$out" | grep -q 'autostart is on'; then

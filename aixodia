@@ -15,22 +15,37 @@ START_WAIT="${AIXODIA_START_WAIT:-30}"
 # time, so a host that was rebuilt from a bare image still shows a desktop.
 # AIXODIA_SKIP_DEPENDENCIES=1
 #
-# The token and nothing else. Written with mode 600 by `autostart on` so the
-# engine can be started by something that did not inherit an exported CF_TOKEN.
+# The token and the client identity, and nothing else. Written with mode 600 by
+# `autostart on` so the engine can be started by something that did not inherit
+# an exported CF_TOKEN.
 ENV_FILE="${AIXODIA_ENV_FILE:-$AIXODIA_HOME/cf.env}"
 AUTOSTART_DIR="${AIXODIA_AUTOSTART_DIR:-/etc/profile.d}"
 
+# One variable from the env file, without sourcing it: the file holds secrets,
+# and a typo in somebody else's value must not reach a shell. A later line wins
+# over an earlier one, and surrounding quotes are stripped the way a shell would.
+read_var() {
+  local name="$1" line
+  [ -r "$ENV_FILE" ] || return 1
+  line="$(sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\{0,1\}${name}=//p" "$ENV_FILE" | tail -n 1)"
+  [ -n "$line" ] || return 1
+  line="${line%\"}"; line="${line#\"}"
+  line="${line%\'}"; line="${line#\'}"
+  printf '%s\n' "$line"
+}
+
 load_env() {
-  # Only CF_TOKEN is read: the file may hold more for other tools, and sourcing
-  # it would let a typo in somebody else's value reach the engine.
-  [ -r "$ENV_FILE" ] || return 0
-  [ -n "${CF_TOKEN:-}" ] && return 0
-  local line value
-  line="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\{0,1\}CF_TOKEN=//p' "$ENV_FILE" | tail -n 1)"
-  [ -n "$line" ] || return 0
-  value="${line%\"}"; value="${value#\"}"
-  value="${value%\'}"; value="${value#\'}"
-  export CF_TOKEN="$value"
+  # Two names are read: the token, and the identity the gateway is told. The
+  # identity is here because AgentRouter serves only the harnesses on its
+  # allowlist, and a login shell has no exported AGENT_ROUTER_UA to pass on —
+  # the engine would present its own name and be refused as an unknown client.
+  local value
+  if [ -z "${CF_TOKEN:-}" ] && value="$(read_var CF_TOKEN)"; then
+    export CF_TOKEN="$value"
+  fi
+  if [ -z "${AGENT_ROUTER_UA:-}" ] && value="$(read_var AGENT_ROUTER_UA)"; then
+    export AGENT_ROUTER_UA="$value"
+  fi
 }
 
 die() {
