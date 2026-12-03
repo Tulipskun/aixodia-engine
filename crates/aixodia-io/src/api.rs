@@ -201,14 +201,9 @@ pub async fn api_add_provider(State(g): State<Arc<Gateway>>, body: Bytes) -> Res
         );
     }
     let keys = clean_keys(&body.keys);
-    if let Err(err) = aixodia_config::add_provider(
-        &id,
-        &body.endpoint,
-        &body.adapter,
-        keys,
-        &body.user_agent,
-    )
-    .await
+    if let Err(err) =
+        aixodia_config::add_provider(&id, &body.endpoint, &body.adapter, keys, &body.user_agent)
+            .await
     {
         return write_error(StatusCode::BAD_GATEWAY, "database_error", &err.to_string());
     }

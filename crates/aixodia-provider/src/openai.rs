@@ -65,10 +65,7 @@ pub fn agentrouter_headers(row_user_agent: Option<&str>) -> Vec<(String, String)
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
-    headers.push((
-        "User-Agent".to_string(),
-        agentrouter_ua(row_user_agent),
-    ));
+    headers.push(("User-Agent".to_string(), agentrouter_ua(row_user_agent)));
     headers
 }
 
