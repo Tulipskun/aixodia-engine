@@ -67,6 +67,20 @@ pub async fn list_models(
                 }
             }
             Err(err) => {
+                // Which client we claimed is part of the evidence: the edge
+                // refuses a client it does not serve, and the identity is the one
+                // thing that differs between attempts that fail the same way.
+                let identity = if aixodia_provider::openai::is_agentrouter(&cfg.api_url) {
+                    aixodia_provider::openai::agentrouter_ua()
+                } else {
+                    aixodia_provider::USER_AGENT.to_string()
+                };
+                tracing::warn!(
+                    provider = %cfg.name,
+                    endpoint = %cfg.api_url,
+                    user_agent = %identity,
+                    "gateway: model list failed: {err}"
+                );
                 failed.insert(cfg.name.clone(), err.to_string());
             }
         }
