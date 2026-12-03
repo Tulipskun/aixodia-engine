@@ -132,8 +132,8 @@ pub async fn fetch_models(cfg: &ConfigProvider) -> anyhow::Result<Vec<String>> {
     // Listing models goes through the same edge as a chat, so it needs the same
     // client fingerprint or AgentRouter refuses it as an unknown client.
     if aixodia_provider::openai::is_agentrouter(&endpoint) {
-        for (name, value) in aixodia_provider::openai::AGENTROUTER_FINGERPRINT {
-            headers.insert(*name, value.parse()?);
+        for (name, value) in aixodia_provider::openai::agentrouter_headers() {
+            headers.insert(name.parse::<reqwest::header::HeaderName>()?, value.parse()?);
         }
     }
 

@@ -13,27 +13,54 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-/// The Codex CLI version the fingerprint below names, in the two places the
-/// harness prints it: the `version` header and the tail of the user agent.
-const AGENTROUTER_CODEX_VERSION: &str = "0.146.0";
+/// The identity the engine presents when `AGENT_ROUTER_UA` names none.
+///
+/// The gateway serves only the harnesses on its allowlist: it reads the client
+/// out of the request and answers anything it does not recognise before the key
+/// is ever looked at, so a valid key fails exactly like a missing one. Opencode
+/// is one of the clients its integrations document, and this is the version
+/// those integrations send.
+pub const AGENTROUTER_DEFAULT_UA: &str = "opencode/0.3.1";
 
-/// What Codex CLI sends as its user agent: the originator, its version, the
-/// host it runs on, and the terminal it was started from.
-const AGENTROUTER_CODEX_USER_AGENT: &str =
-    "codex_cli_rs/0.146.0 (Debian 13.2.0; x86_64) Apple_Terminal/464";
+/// Resolves the identity: `AGENT_ROUTER_UA` when it names one, the default
+/// otherwise. Blank and whitespace-only values read as unset, because an empty
+/// User-Agent is refused by the edge rather than accepted as "no client".
+pub fn agentrouter_ua() -> String {
+    resolve_ua(std::env::var("AGENT_ROUTER_UA").ok().as_deref())
+}
 
-/// Headers AgentRouter's edge reads to decide whether a caller is one of the
-/// harnesses it serves. It lists its supported clients — Codex CLI, Claude
-/// Code, Kilo/Roo Code — and answers any other caller with "unauthorized
-/// client detected" before it looks at the key, so a valid token fails exactly
-/// like a missing one. Codex CLI is the harness its own guide documents for the
-/// OpenAI surface, so that is the one named here: its `originator`, its
-/// `version`, and a user agent that opens with `codex_cli_rs/`.
+fn resolve_ua(requested: Option<&str>) -> String {
+    requested
+        .map(str::trim)
+        .filter(|ua| !ua.is_empty())
+        .unwrap_or(AGENTROUTER_DEFAULT_UA)
+        .to_string()
+}
+
+/// What every request to AgentRouter carries besides its key: the client SDK
+/// headers its supported harnesses send, then the identity itself.
+///
+/// `AGENTROUTER_FINGERPRINT` holds only the part that never changes; the user
+/// agent is resolved per request so `AGENT_ROUTER_UA` takes effect without a
+/// restart, and it is inserted last so nothing before it can put a second
+/// identity on the wire — the edge reads the first one it finds.
 pub const AGENTROUTER_FINGERPRINT: &[(&str, &str)] = &[
-    ("originator", "codex_cli_rs"),
-    ("version", AGENTROUTER_CODEX_VERSION),
-    ("User-Agent", AGENTROUTER_CODEX_USER_AGENT),
+    ("X-Stainless-OS", "Linux"),
+    ("X-Stainless-Arch", "x64"),
+    ("X-Stainless-Lang", "js"),
+    ("X-Stainless-Runtime", "node"),
+    ("X-Stainless-Runtime-Version", "v22.22.1"),
 ];
+
+/// The headers a request to AgentRouter must carry, identity included.
+pub fn agentrouter_headers() -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = AGENTROUTER_FINGERPRINT
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    headers.push(("User-Agent".to_string(), agentrouter_ua()));
+    headers
+}
 
 /// Output budget when the caller does not set one, matching the chat path.
 const RESPONSES_DEFAULT_MAX_TOKENS: i64 = 4096;
@@ -432,10 +459,10 @@ impl Adapter {
         // can tell them apart from a generic caller. Its own documentation and
         // the client integrations it publishes say so.
         if is_agentrouter(endpoint) {
-            for (name, value) in AGENTROUTER_FINGERPRINT {
+            for (name, value) in agentrouter_headers() {
                 if let (Ok(name), Ok(value)) = (
                     HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(value),
+                    HeaderValue::from_str(&value),
                 ) {
                     headers.insert(name, value);
                 }
@@ -1471,16 +1498,53 @@ mod agentrouter_tests {
     fn agentrouter_gets_the_client_fingerprint() {
         let adapter = Adapter::default();
         let headers = adapter.headers("application/json", "sk-real", "https://agentrouter.org/v1");
-        for (name, value) in AGENTROUTER_FINGERPRINT {
+        for (name, value) in agentrouter_headers() {
             let got = headers
-                .get(*name)
+                .get(name.as_str())
                 .unwrap_or_else(|| panic!("missing {name}"))
                 .to_str()
                 .unwrap();
-            assert_eq!(got, *value, "{name}");
+            assert_eq!(got, value, "{name}");
         }
         // The key still travels as an ordinary bearer token.
         assert_eq!(headers.get("authorization").unwrap(), "Bearer sk-real");
+    }
+
+    /// The identity is the allowlist entry, not a name the engine invents: the
+    /// edge refuses a client it does not serve, and a deployment whose harness
+    /// is named differently has to say so without a rebuild.
+    #[test]
+    fn the_identity_is_the_allowlisted_one_unless_named() {
+        assert_eq!(resolve_ua(None), AGENTROUTER_DEFAULT_UA);
+        assert_eq!(resolve_ua(Some("  ")), AGENTROUTER_DEFAULT_UA);
+        assert_eq!(
+            resolve_ua(Some("claude-cli/2.1.161 (external, cli)")),
+            "claude-cli/2.1.161 (external, cli)"
+        );
+        assert_eq!(
+            resolve_ua(Some(" codex_cli_rs/0.146.0 ")),
+            "codex_cli_rs/0.146.0"
+        );
+    }
+
+    /// Exactly one identity goes on the wire, and the SDK headers stay put: a
+    /// second User-Agent would leave the edge reading whichever it saw first.
+    #[test]
+    fn the_headers_carry_one_identity_and_the_sdk_headers() {
+        let headers = agentrouter_headers();
+        let agents: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(agents.len(), 1, "{headers:?}");
+        assert_eq!(agents[0], agentrouter_ua());
+        for (name, value) in AGENTROUTER_FINGERPRINT {
+            assert!(
+                headers.iter().any(|(n, v)| n == name && v == value),
+                "missing {name}"
+            );
+        }
     }
 
     /// Every other endpoint keeps the engine's own user agent.
