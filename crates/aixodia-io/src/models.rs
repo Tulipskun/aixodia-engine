@@ -71,7 +71,7 @@ pub async fn list_models(
                 // refuses a client it does not serve, and the identity is the one
                 // thing that differs between attempts that fail the same way.
                 let identity = if aixodia_provider::openai::is_agentrouter(&cfg.api_url) {
-                    aixodia_provider::openai::agentrouter_ua()
+                    aixodia_provider::openai::agentrouter_ua(Some(&cfg.user_agent))
                 } else {
                     aixodia_provider::USER_AGENT.to_string()
                 };
@@ -146,7 +146,7 @@ pub async fn fetch_models(cfg: &ConfigProvider) -> anyhow::Result<Vec<String>> {
     // Listing models goes through the same edge as a chat, so it needs the same
     // client fingerprint or AgentRouter refuses it as an unknown client.
     if aixodia_provider::openai::is_agentrouter(&endpoint) {
-        for (name, value) in aixodia_provider::openai::agentrouter_headers() {
+        for (name, value) in aixodia_provider::openai::agentrouter_headers(Some(&cfg.user_agent)) {
             headers.insert(name.parse::<reqwest::header::HeaderName>()?, value.parse()?);
         }
     }

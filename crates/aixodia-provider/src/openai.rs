@@ -22,17 +22,24 @@ use serde_json::{json, Map, Value};
 /// those integrations send.
 pub const AGENTROUTER_DEFAULT_UA: &str = "opencode/0.3.1";
 
-/// Resolves the identity: `AGENT_ROUTER_UA` when it names one, the default
-/// otherwise. Blank and whitespace-only values read as unset, because an empty
-/// User-Agent is refused by the edge rather than accepted as "no client".
-pub fn agentrouter_ua() -> String {
-    resolve_ua(std::env::var("AGENT_ROUTER_UA").ok().as_deref())
+/// Resolves the identity for one provider: the row's own `user_agent` when it
+/// names one, then `AGENT_ROUTER_UA`, then the default. The row wins because the
+/// identity belongs to the endpoint — a second gateway on the same engine may
+/// serve a different allowlist — and because it is set where the endpoint is
+/// set, so a restart does not need an exported variable. Blank and
+/// whitespace-only values read as unset at every level: an empty User-Agent is
+/// refused by the edge rather than accepted as "no client".
+pub fn agentrouter_ua(row_user_agent: Option<&str>) -> String {
+    let from_env = std::env::var("AGENT_ROUTER_UA").ok();
+    resolve_ua(row_user_agent, from_env.as_deref())
 }
 
-fn resolve_ua(requested: Option<&str>) -> String {
-    requested
+fn resolve_ua(row_user_agent: Option<&str>, from_env: Option<&str>) -> String {
+    [row_user_agent, from_env, Some(AGENTROUTER_DEFAULT_UA)]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|ua| !ua.is_empty())
+        .find(|ua| !ua.is_empty())
         .unwrap_or(AGENTROUTER_DEFAULT_UA)
         .to_string()
 }
@@ -53,12 +60,15 @@ pub const AGENTROUTER_FINGERPRINT: &[(&str, &str)] = &[
 ];
 
 /// The headers a request to AgentRouter must carry, identity included.
-pub fn agentrouter_headers() -> Vec<(String, String)> {
+pub fn agentrouter_headers(row_user_agent: Option<&str>) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = AGENTROUTER_FINGERPRINT
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
-    headers.push(("User-Agent".to_string(), agentrouter_ua()));
+    headers.push((
+        "User-Agent".to_string(),
+        agentrouter_ua(row_user_agent),
+    ));
     headers
 }
 
@@ -379,12 +389,16 @@ impl Adapter {
             "/v1/chat/completions",
             "/chat/completions",
         )?;
-        let response = self.post(&endpoint, key, body, "application/json").await?;
+        let response = self
+            .post(&endpoint, key, body, "application/json", &prov.user_agent)
+            .await?;
         if response.status() == 429 {
             if let Some(hook) = ON_RATE_LIMITED.get() {
                 drop(response);
                 hook();
-                return self.post(&endpoint, key, body, "application/json").await;
+                return self
+                    .post(&endpoint, key, body, "application/json", &prov.user_agent)
+                    .await;
             }
         }
         Ok(response)
@@ -396,8 +410,9 @@ impl Adapter {
         key: &str,
         body: &[u8],
         accept: &str,
+        user_agent: &str,
     ) -> Result<WireResponse> {
-        let headers = self.headers(accept, key, endpoint);
+        let headers = self.headers(accept, key, endpoint, user_agent);
         if let Some(client) = &self.tls_client {
             let response = client
                 .post(endpoint)
@@ -431,7 +446,13 @@ impl Adapter {
     /// standard ones, which is the Go `Header.Set` behaviour the opencode
     /// contract depends on: reqwest's `RequestBuilder::header` appends, which
     /// would leave two User-Agent values on the wire.
-    fn headers(&self, accept: &str, key: &str, endpoint: &str) -> reqwest::header::HeaderMap {
+    fn headers(
+        &self,
+        accept: &str,
+        key: &str,
+        endpoint: &str,
+        user_agent: &str,
+    ) -> reqwest::header::HeaderMap {
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
         let mut headers = HeaderMap::new();
@@ -459,7 +480,7 @@ impl Adapter {
         // can tell them apart from a generic caller. Its own documentation and
         // the client integrations it publishes say so.
         if is_agentrouter(endpoint) {
-            for (name, value) in agentrouter_headers() {
+            for (name, value) in agentrouter_headers(Some(user_agent)) {
                 if let (Ok(name), Ok(value)) = (
                     HeaderName::from_bytes(name.as_bytes()),
                     HeaderValue::from_str(&value),
@@ -496,7 +517,9 @@ impl Adapter {
             "/responses",
         )?;
         let body = serde_json::to_vec(&build_responses_request(req, false))?;
-        let response = self.post(&endpoint, key, &body, "application/json").await?;
+        let response = self
+            .post(&endpoint, key, &body, "application/json", &prov.user_agent)
+            .await?;
         let status = response.status();
         let retry_after = response.retry_after;
         let raw = response.read(8 << 20).await?;
@@ -554,7 +577,7 @@ impl Adapter {
         )?;
         let body = serde_json::to_vec(&build_responses_request(req, true))?;
         let response = self
-            .post(&endpoint, key, &body, "text/event-stream")
+            .post(&endpoint, key, &body, "text/event-stream", &prov.user_agent)
             .await?;
         let status = response.status();
         let retry_after = response.retry_after;
@@ -1497,8 +1520,13 @@ mod agentrouter_tests {
     #[test]
     fn agentrouter_gets_the_client_fingerprint() {
         let adapter = Adapter::default();
-        let headers = adapter.headers("application/json", "sk-real", "https://agentrouter.org/v1");
-        for (name, value) in agentrouter_headers() {
+        let headers = adapter.headers(
+            "application/json",
+            "sk-real",
+            "https://agentrouter.org/v1",
+            "",
+        );
+        for (name, value) in agentrouter_headers(None) {
             let got = headers
                 .get(name.as_str())
                 .unwrap_or_else(|| panic!("missing {name}"))
@@ -1515,14 +1543,14 @@ mod agentrouter_tests {
     /// is named differently has to say so without a rebuild.
     #[test]
     fn the_identity_is_the_allowlisted_one_unless_named() {
-        assert_eq!(resolve_ua(None), AGENTROUTER_DEFAULT_UA);
-        assert_eq!(resolve_ua(Some("  ")), AGENTROUTER_DEFAULT_UA);
+        assert_eq!(resolve_ua(None, None), AGENTROUTER_DEFAULT_UA);
+        assert_eq!(resolve_ua(Some("  "), Some(" ")), AGENTROUTER_DEFAULT_UA);
         assert_eq!(
-            resolve_ua(Some("claude-cli/2.1.161 (external, cli)")),
+            resolve_ua(Some("claude-cli/2.1.161 (external, cli)"), None),
             "claude-cli/2.1.161 (external, cli)"
         );
         assert_eq!(
-            resolve_ua(Some(" codex_cli_rs/0.146.0 ")),
+            resolve_ua(Some(" codex_cli_rs/0.146.0 "), None),
             "codex_cli_rs/0.146.0"
         );
     }
@@ -1531,14 +1559,14 @@ mod agentrouter_tests {
     /// second User-Agent would leave the edge reading whichever it saw first.
     #[test]
     fn the_headers_carry_one_identity_and_the_sdk_headers() {
-        let headers = agentrouter_headers();
+        let headers = agentrouter_headers(None);
         let agents: Vec<&str> = headers
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
             .map(|(_, value)| value.as_str())
             .collect();
         assert_eq!(agents.len(), 1, "{headers:?}");
-        assert_eq!(agents[0], agentrouter_ua());
+        assert_eq!(agents[0], agentrouter_ua(None));
         for (name, value) in AGENTROUTER_FINGERPRINT {
             assert!(
                 headers.iter().any(|(n, v)| n == name && v == value),
@@ -1551,7 +1579,7 @@ mod agentrouter_tests {
     #[test]
     fn other_endpoints_are_untouched() {
         let adapter = Adapter::default();
-        let headers = adapter.headers("application/json", "sk", "https://api.openai.com/v1");
+        let headers = adapter.headers("application/json", "sk", "https://api.openai.com/v1", "");
         assert_eq!(headers.get("user-agent").unwrap(), crate::types::USER_AGENT);
         assert!(headers.get("x-stainless-os").is_none());
     }

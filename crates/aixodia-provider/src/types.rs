@@ -129,6 +129,11 @@ pub struct Provider {
     pub endpoint: String,
     pub keys: Vec<String>,
     pub adapter: String,
+    /// The client identity this row is served as, when it names one. Empty means
+    /// the adapter's own default; the value lives in the provider row so it is
+    /// set where the endpoint is and survives a restart without an exported
+    /// variable.
+    pub user_agent: String,
     pub model: String,
 }
 

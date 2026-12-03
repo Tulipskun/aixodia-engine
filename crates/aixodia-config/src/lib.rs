@@ -40,6 +40,12 @@ pub struct Provider {
     pub models_url: String,
     pub keys: Vec<String>,
     pub adapter: String,
+    /// The client identity this provider is served as, for a gateway that
+    /// allowlists harnesses rather than keys — AgentRouter refuses a caller it
+    /// does not serve before it reads the key. Empty means "the engine's own
+    /// default", and it lives in the row so it is set where the endpoint is set
+    /// and survives a restart without an exported variable.
+    pub user_agent: String,
 }
 
 /// The providers the engine carries itself, so the phone has something to talk
@@ -134,6 +140,8 @@ struct ProviderEntry {
     keys: Vec<String>,
     #[serde(default)]
     adapter: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user_agent: String,
 }
 
 /// The value stored under [`PROVIDERS_KEY`].
@@ -207,6 +215,7 @@ impl Store {
                 models_url: entry.models_url,
                 keys: entry.keys,
                 adapter: entry.adapter,
+                user_agent: entry.user_agent,
             })
             .collect())
     }
@@ -222,6 +231,7 @@ impl Store {
             models_url: provider.models_url,
             keys: non_nil_keys(provider.keys),
             adapter: provider.adapter,
+            user_agent: provider.user_agent.trim().to_string(),
         });
         file.next_id = id + 1;
         self.write(file).await
@@ -241,6 +251,20 @@ impl Store {
         for entry in &mut file.providers {
             if entry.provider.eq_ignore_ascii_case(name) {
                 entry.keys = non_nil_keys(keys.clone());
+            }
+        }
+        self.write(file).await
+    }
+
+    /// Sets the identity the provider is served as. An empty value clears it, so
+    /// the engine falls back to its own default rather than sending nothing: a
+    /// blank User-Agent is refused, not read as "no client".
+    pub async fn set_user_agent(&self, name: &str, user_agent: &str) -> Result<()> {
+        let mut file = self.read().await?;
+        let trimmed = user_agent.trim().to_string();
+        for entry in &mut file.providers {
+            if entry.provider.eq_ignore_ascii_case(name) {
+                entry.user_agent = trimmed.clone();
             }
         }
         self.write(file).await
@@ -304,6 +328,7 @@ pub async fn add_provider(
     endpoint: &str,
     adapter: &str,
     keys: Vec<String>,
+    user_agent: &str,
 ) -> Result<()> {
     if is_builtin(name) {
         return Err(Error::Builtin {
@@ -320,6 +345,7 @@ pub async fn add_provider(
             models_url: String::new(),
             keys,
             adapter: adapter.to_string(),
+            user_agent: user_agent.trim().to_string(),
         })
         .await
 }
@@ -332,6 +358,18 @@ pub async fn remove_provider(name: &str) -> Result<()> {
         });
     }
     current()?.remove(name).await
+}
+
+/// Sets the identity the provider is served as, the way [`set_provider_keys`]
+/// sets its keys: both live in the row, so both are set where the endpoint is.
+pub async fn set_provider_user_agent(name: &str, user_agent: &str) -> Result<()> {
+    if is_builtin(name) {
+        return Err(Error::Builtin {
+            name: name.to_string(),
+            action: "changed",
+        });
+    }
+    current()?.set_user_agent(name, user_agent).await
 }
 
 pub async fn set_provider_keys(name: &str, keys: Vec<String>) -> Result<()> {
@@ -593,7 +631,8 @@ mod tests {
                     "Opencode",
                     "https://elsewhere.test",
                     "openai",
-                    vec!["k".into()]
+                    vec!["k".into()],
+                    ""
                 )
                 .await
                 .is_err());

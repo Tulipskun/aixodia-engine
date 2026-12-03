@@ -130,6 +130,7 @@ pub fn provider_status_json(cfg: &ConfigProvider, probe: &ProbeResult) -> Value 
         "probed": probe.probed,
         "working_model": probe.working_model,
         "last_error": probe.last_error,
+        "user_agent": cfg.user_agent,
         "builtin": aixodia_config::is_builtin(&cfg.name),
     })
 }
@@ -152,6 +153,11 @@ struct AddProviderRequest {
     endpoint: String,
     #[serde(default)]
     keys: Vec<String>,
+    // The identity this provider is served as. Optional: a row added before the
+    // field existed, or one whose gateway does not gate on it, leaves it empty
+    // and the engine sends its own default rather than a blank one.
+    #[serde(default)]
+    user_agent: String,
 }
 
 pub async fn api_add_provider(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
@@ -195,7 +201,15 @@ pub async fn api_add_provider(State(g): State<Arc<Gateway>>, body: Bytes) -> Res
         );
     }
     let keys = clean_keys(&body.keys);
-    if let Err(err) = aixodia_config::add_provider(&id, &body.endpoint, &body.adapter, keys).await {
+    if let Err(err) = aixodia_config::add_provider(
+        &id,
+        &body.endpoint,
+        &body.adapter,
+        keys,
+        &body.user_agent,
+    )
+    .await
+    {
         return write_error(StatusCode::BAD_GATEWAY, "database_error", &err.to_string());
     }
     reload_providers().await;

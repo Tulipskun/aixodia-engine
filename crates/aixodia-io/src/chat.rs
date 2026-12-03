@@ -1921,6 +1921,7 @@ pub fn to_internal_provider(cfg: &ConfigProvider) -> InternalProvider {
         endpoint: cfg.api_url.clone(),
         keys: cfg.keys.clone(),
         adapter: cfg.adapter.clone(),
+        user_agent: cfg.user_agent.clone(),
         model: String::new(),
     }
 }
