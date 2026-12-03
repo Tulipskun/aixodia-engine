@@ -13,19 +13,26 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+/// The Codex CLI version the fingerprint below names, in the two places the
+/// harness prints it: the `version` header and the tail of the user agent.
+const AGENTROUTER_CODEX_VERSION: &str = "0.146.0";
+
+/// What Codex CLI sends as its user agent: the originator, its version, the
+/// host it runs on, and the terminal it was started from.
+const AGENTROUTER_CODEX_USER_AGENT: &str =
+    "codex_cli_rs/0.146.0 (Debian 13.2.0; x86_64) Apple_Terminal/464";
+
 /// Headers AgentRouter's edge reads to decide whether a caller is one of the
-/// coding clients it supports. Its published integrations all send this set,
-/// and without it every request — valid key or not — comes back as
-/// "unauthorized client detected".
+/// harnesses it serves. It lists its supported clients — Codex CLI, Claude
+/// Code, Kilo/Roo Code — and answers any other caller with "unauthorized
+/// client detected" before it looks at the key, so a valid token fails exactly
+/// like a missing one. Codex CLI is the harness its own guide documents for the
+/// OpenAI surface, so that is the one named here: its `originator`, its
+/// `version`, and a user agent that opens with `codex_cli_rs/`.
 pub const AGENTROUTER_FINGERPRINT: &[(&str, &str)] = &[
-    ("X-Stainless-OS", "Linux"),
-    ("X-Stainless-Arch", "x64"),
-    ("X-Stainless-Lang", "js"),
-    ("X-Stainless-Runtime", "node"),
-    ("X-Stainless-Runtime-Version", "v22.22.1"),
-    ("HTTP-Referer", "https://github.com/RooVetGit/Roo-Cline"),
-    ("X-Title", "Roo Code"),
-    ("User-Agent", "RooCode/3.53.0"),
+    ("originator", "codex_cli_rs"),
+    ("version", AGENTROUTER_CODEX_VERSION),
+    ("User-Agent", AGENTROUTER_CODEX_USER_AGENT),
 ];
 
 /// Output budget when the caller does not set one, matching the chat path.
