@@ -55,7 +55,11 @@ impl Adapter {
         key: &str,
         body: &[u8],
     ) -> Result<reqwest::Response> {
-        let endpoint = endpoint(&prov.endpoint, DEFAULT_PATH, "/messages")?;
+        let endpoint = endpoint(
+            &crate::openai::agentrouter_api_url(&prov.endpoint),
+            DEFAULT_PATH,
+            "/messages",
+        )?;
         let response = self
             .client()
             .post(endpoint)

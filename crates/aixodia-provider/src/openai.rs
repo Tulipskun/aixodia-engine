@@ -51,6 +51,42 @@ pub fn is_agentrouter(endpoint: &str) -> bool {
     endpoint.contains("agentrouter.org")
 }
 
+/// The host AgentRouter's own API reference names as the base URL.
+///
+/// The bare `agentrouter.org` — the address every integration guide prints as
+/// `https://agentrouter.org/v1` — sits behind an Aliyun captcha wall. Measured:
+/// it answers 200 with an HTML challenge page for `GET /v1/models` and
+/// `POST /v1/chat/completions`, with or without a key, with any user agent and
+/// with our own TLS hello, so no non-browser client reaches it at all and the
+/// catalogue comes back empty. `co.agentrouter.org` is the same service on the
+/// host the vendor documents, and it answers JSON: a request with no key is
+/// `{"code":401,"msg":"Missing API Key…"}`, not a page.
+pub const AGENTROUTER_API_HOST: &str = "co.agentrouter.org";
+
+/// Puts an AgentRouter address on the host that answers JSON, keeping the
+/// scheme, port and path. Anything that is not AgentRouter comes back as it
+/// was, and an address already on the API host is left exactly as written.
+pub fn agentrouter_api_url(endpoint: &str) -> String {
+    if !is_agentrouter(endpoint) {
+        return endpoint.to_string();
+    }
+    let with_scheme = if endpoint.contains("://") {
+        endpoint.to_string()
+    } else {
+        format!("https://{endpoint}")
+    };
+    let Ok(mut parsed) = url::Url::parse(&with_scheme) else {
+        return endpoint.to_string();
+    };
+    if parsed.host_str() == Some(AGENTROUTER_API_HOST) {
+        return endpoint.to_string();
+    }
+    if parsed.set_host(Some(AGENTROUTER_API_HOST)).is_err() {
+        return endpoint.to_string();
+    }
+    parsed.to_string()
+}
+
 use crate::types::{
     endpoint, error_message, error_wait, read_sse, APIError, Emitter, Image, Message, Provider,
     Request, Response, ToolCall, Usage, USER_AGENT,
@@ -304,7 +340,11 @@ impl Adapter {
         key: &str,
         body: &[u8],
     ) -> Result<WireResponse> {
-        let endpoint = endpoint(&prov.endpoint, "/v1/chat/completions", "/chat/completions")?;
+        let endpoint = endpoint(
+            &agentrouter_api_url(&prov.endpoint),
+            "/v1/chat/completions",
+            "/chat/completions",
+        )?;
         let response = self.post(&endpoint, key, body, "application/json").await?;
         if response.status() == 429 {
             if let Some(hook) = ON_RATE_LIMITED.get() {
@@ -416,7 +456,11 @@ impl Adapter {
         prov: &Provider,
         key: &str,
     ) -> Result<Response> {
-        let endpoint = endpoint(&prov.endpoint, "/v1/responses", "/responses")?;
+        let endpoint = endpoint(
+            &agentrouter_api_url(&prov.endpoint),
+            "/v1/responses",
+            "/responses",
+        )?;
         let body = serde_json::to_vec(&build_responses_request(req, false))?;
         let response = self.post(&endpoint, key, &body, "application/json").await?;
         let status = response.status();
@@ -469,7 +513,11 @@ impl Adapter {
         key: &str,
         emit: &mut dyn Emitter,
     ) -> Result<Response> {
-        let endpoint = endpoint(&prov.endpoint, "/v1/responses", "/responses")?;
+        let endpoint = endpoint(
+            &agentrouter_api_url(&prov.endpoint),
+            "/v1/responses",
+            "/responses",
+        )?;
         let body = serde_json::to_vec(&build_responses_request(req, true))?;
         let response = self
             .post(&endpoint, key, &body, "text/event-stream")
@@ -1462,5 +1510,37 @@ mod agentrouter_tests {
         assert!(is_agentrouter("https://agentrouter.org/v1"));
         assert!(is_agentrouter("https://co.agentrouter.org"));
         assert!(!is_agentrouter("https://api.openai.com/v1"));
+    }
+
+    /// The captcha host answers a page, not a catalogue, so every request has
+    /// to leave for the API host — path and scheme kept.
+    #[test]
+    fn the_captcha_host_is_rewritten_to_the_api_host() {
+        assert_eq!(
+            agentrouter_api_url("https://agentrouter.org/v1"),
+            "https://co.agentrouter.org/v1"
+        );
+        assert_eq!(
+            agentrouter_api_url("http://agentrouter.org"),
+            "http://co.agentrouter.org/"
+        );
+        assert_eq!(
+            agentrouter_api_url("agentrouter.org/v1"),
+            "https://co.agentrouter.org/v1"
+        );
+    }
+
+    /// An address that is already right is not rewritten, and no other
+    /// provider is touched.
+    #[test]
+    fn other_addresses_are_left_alone() {
+        assert_eq!(
+            agentrouter_api_url("https://co.agentrouter.org/v1"),
+            "https://co.agentrouter.org/v1"
+        );
+        assert_eq!(
+            agentrouter_api_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1"
+        );
     }
 }

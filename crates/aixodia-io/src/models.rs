@@ -276,7 +276,10 @@ fn models_endpoint(cfg: &ConfigProvider) -> anyhow::Result<String> {
     } else {
         &cfg.models_url
     };
-    aixodia_provider::endpoint(base, "/v1/models", "/models")
+    // AgentRouter's bare host answers its captcha page instead of a catalogue;
+    // the API host is where the list actually lives.
+    let base = aixodia_provider::openai::agentrouter_api_url(base);
+    aixodia_provider::endpoint(&base, "/v1/models", "/models")
 }
 
 #[cfg(test)]
@@ -307,6 +310,20 @@ mod tests {
         assert_eq!(
             models_endpoint(&cfg).unwrap(),
             "https://opencode.ai/inference/v1/models"
+        );
+    }
+
+    /// The address the integration guides print answers a captcha page, so the
+    /// catalogue is asked for on the host AgentRouter documents.
+    #[test]
+    fn catalog_asks_agentrouter_on_the_api_host() {
+        let cfg = ConfigProvider {
+            api_url: "https://agentrouter.org/v1".to_string(),
+            ..ConfigProvider::default()
+        };
+        assert_eq!(
+            models_endpoint(&cfg).unwrap(),
+            "https://co.agentrouter.org/v1/models"
         );
     }
 
