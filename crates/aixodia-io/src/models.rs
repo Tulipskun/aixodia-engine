@@ -144,6 +144,12 @@ pub async fn fetch_models(cfg: &ConfigProvider) -> anyhow::Result<Vec<String>> {
 
     let response = request.send().await?;
     let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     let body = response.bytes().await?;
     if !status.is_success() {
         return Err(aixodia_provider::APIError::new(
@@ -153,7 +159,68 @@ pub async fn fetch_models(cfg: &ConfigProvider) -> anyhow::Result<Vec<String>> {
         .into_anyhow());
     }
 
-    parse_models(&body)
+    // A provider behind a bot check answers 200 with a page instead of a
+    // catalogue, and that is not an "unexpected payload" — it is a wall, and it
+    // has a name. Measured: AgentRouter answers text/html, an Aliyun WAF
+    // challenge, for both /v1/models and /v1/chat/completions from this host.
+    if let Some(wall) = not_a_catalogue(&content_type, &body) {
+        return Err(anyhow::anyhow!(
+            "{} answered {wall} from {endpoint}",
+            cfg.name
+        ));
+    }
+
+    parse_models(&body).map_err(|err| {
+        // The parse error alone does not say what arrived; the first of the body
+        // does, and it is worth the line.
+        anyhow::anyhow!("{}: {err} ({})", cfg.name, opening(&body))
+    })
+}
+
+/// What a provider answered that is not a model list, or None when it is one.
+///
+/// A JSON content type settles it without reading the body, and a body that opens
+/// with `{` or `[` is read as JSON whatever the header said — a provider that
+/// mislabels its own catalogue is still a catalogue.
+fn not_a_catalogue(content_type: &str, body: &[u8]) -> Option<String> {
+    let body_text = String::from_utf8_lossy(body);
+    let trimmed = body_text.trim_start();
+    let looks_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+    if looks_like_json {
+        return None;
+    }
+    if content_type.contains("json") && trimmed.is_empty() {
+        return None;
+    }
+    let what = if content_type.is_empty() {
+        "a page".to_string()
+    } else {
+        content_type.to_string()
+    };
+    // The wall names itself: the challenge page carries its vendor's marker.
+    if body_text.contains("aliyun_waf") {
+        Some(format!(
+            "{what}, a bot check (Aliyun WAF), not a model list"
+        ))
+    } else if body_text.contains("cf-chl") || body_text.contains("challenge-platform") {
+        Some(format!(
+            "{what}, a bot check (Cloudflare), not a model list"
+        ))
+    } else {
+        Some(format!("{what}, not a model list"))
+    }
+}
+
+/// The first of a body, on one line, short enough for a message.
+fn opening(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let cut: String = line.chars().take(120).collect();
+    cut
 }
 
 /// Reads a catalog in either shape: the OpenAI envelope (`{"data": [...]}`) or a
@@ -214,7 +281,7 @@ fn models_endpoint(cfg: &ConfigProvider) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{models_endpoint, parse_models};
+    use super::{models_endpoint, not_a_catalogue, parse_models};
     use aixodia_config::Provider as ConfigProvider;
 
     #[test]
@@ -258,5 +325,28 @@ mod tests {
     #[test]
     fn catalog_rejects_an_unexpected_payload() {
         assert!(parse_models(b"\"nope\"").is_err());
+    }
+
+    /// The disease this answers: a wall answers 200, so a client that only reads
+    /// the status calls the page a payload and says nothing a reader can act on.
+    #[test]
+    fn a_wall_is_named_as_a_wall() {
+        let wall = br#"<!doctype html><meta name="aliyun_waf_aa" content="x"><title></title>"#;
+        let named = not_a_catalogue("text/html; charset=utf-8", wall).unwrap();
+        assert!(named.contains("text/html"), "{named}");
+        assert!(named.contains("Aliyun WAF"), "{named}");
+        assert!(named.contains("not a model list"), "{named}");
+    }
+
+    #[test]
+    fn a_catalogue_is_not_a_wall() {
+        assert_eq!(
+            not_a_catalogue("application/json", br#"{"data":[{"id":"m1"}]}"#),
+            None
+        );
+        // A mislabelled catalogue is still a catalogue: the body decides.
+        assert_eq!(not_a_catalogue("text/plain", br#"[{"id":"m1"}]"#), None);
+        // And an empty body with a JSON type is a parse problem, not a wall.
+        assert_eq!(not_a_catalogue("application/json", b""), None);
     }
 }

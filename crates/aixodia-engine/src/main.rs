@@ -189,10 +189,32 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         .await
     });
 
-    if let Err(reason) = db.verify_detailed(&token).await {
-        // The reason matters: a bad token and an unreachable API both used to
-        // print "CF_TOKEN is invalid", which sent operators to the wrong place.
-        anyhow::bail!("CF_TOKEN could not be verified: {reason}");
+    // A verification that failed is not a verdict, and it is not a reason to die.
+    //
+    // Measured 2026-12-03 15:22 on instabox-alpha: the engine logged
+    // "CF_TOKEN could not be verified: db: /accounts failed: Invalid access token"
+    // and exited with status 1, and the same token from the same machine answered
+    // 200 on /accounts a minute later. One refused answer therefore left that
+    // machine dark for eighteen minutes — no heartbeat, nothing to switch to, a card
+    // that says offline with no way to know why. So the asking goes on with a wait
+    // that grows, and every attempt says what it was told: a token that is really
+    // wrong says so every thirty seconds in the log, which is how an operator finds
+    // it, instead of once and then silence.
+    let mut attempt = 0u32;
+    loop {
+        match db.verify_detailed(&token).await {
+            Ok(()) => break,
+            Err(reason) => {
+                let wait = verify_wait(attempt);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    wait_seconds = wait.as_secs(),
+                    "CF_TOKEN not verified yet: {reason}"
+                );
+                tokio::time::sleep(wait).await;
+                attempt = attempt.saturating_add(1);
+            }
+        }
     }
     if let Err(err) = db.verify_kv().await {
         tracing::warn!("provider kv: {err}");
@@ -1076,4 +1098,39 @@ fn which(name: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&paths)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
+}
+
+/// How long a boot waits before asking Cloudflare about its token again.
+///
+/// The steps are seconds and they stop growing: a machine that cannot verify its
+/// token is a machine whose log is read at some point, and a wait that doubled for
+/// ever would make that reading rarer than the problem.
+fn verify_wait(attempt: u32) -> std::time::Duration {
+    const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+    let step = STEPS[(attempt as usize).min(STEPS.len() - 1)];
+    std::time::Duration::from_secs(step)
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::verify_wait;
+
+    /// The wait grows, and then it stays where it is: an attempt every thirty
+    /// seconds is a log an operator can still read.
+    #[test]
+    fn the_wait_between_attempts_grows_and_then_holds() {
+        let waits: Vec<u64> = (0..9).map(|n| verify_wait(n).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30, 30]);
+        assert!(
+            waits.windows(2).all(|pair| pair[0] <= pair[1]),
+            "never shorter than the wait before it: {waits:?}"
+        );
+    }
+
+    /// A very large attempt count does not index past the table: an engine that
+    /// has been retrying for a day must still be asked for a number.
+    #[test]
+    fn an_attempt_count_past_the_table_is_the_last_step() {
+        assert_eq!(verify_wait(u32::MAX).as_secs(), 30);
+    }
 }
