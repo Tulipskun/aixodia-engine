@@ -95,7 +95,8 @@ API keys are in Workers KV.
 ## Configuration
 
 `CF_TOKEN` is the only application configuration environment variable. A name
-for the machine is derived from its `/etc/machine-id`, not asked for — see
+for the machine is chosen from its hostname on the first start and recorded in
+the state directory, not asked for — see
 [Many machines, one public domain](#many-machines-one-public-domain).
 The operating system's `HOME` and `PATH` are used only for the local state
 directory and executable discovery. Runtime settings are read from Cloudflare
@@ -150,10 +151,11 @@ needed. What they share is the Workers KV namespace, which holds single keys:
 the second machine to start would otherwise publish `daemon/url` over the first
 one's, and both would read the same `tunnel_token`.
 
-So each engine names itself. The name is a short tag derived from the machine's
-own `/etc/machine-id` (eight hex digits, prefixed `m-`), stable across reboots
-and engine updates and different on every machine. All of its keys live under
-that name:
+So each engine names itself. The name is the hostname the machine already has,
+recorded in the state directory on the first start and believed from then on:
+stable across reboots, engine updates and the per-boot `/etc/machine-id` a
+container host writes, and different on every machine whose hostname differs.
+All of its keys live under that name:
 
 | Key | Purpose |
 |---|---|

@@ -6,20 +6,29 @@
 //! over the first one and both would dial the same tunnel.
 //!
 //! The engine therefore names itself, and names itself the same way every time
-//! it starts on that machine: a short tag derived from the machine's own
-//! `/etc/machine-id`. Nothing has to be configured — `CF_TOKEN` remains the only
-//! variable an install needs — and two machines can never pick the same tag
-//! unless they were cloned from one another. The machine id is used instead of
-//! the hostname because a hostname can be reassigned (a VM is restarted with a
-//! new one), which would strand the KV keys and tunnel provisioned under the
-//! old name; the machine id stays with the disk.
+//! it starts on that machine: by the hostname the machine already has. Nothing
+//! has to be configured — `CF_TOKEN` remains the only variable an install
+//! needs — and two machines can never share a name unless their hostnames are
+//! the same. The hostname is preferred because on a managed host it is the
+//! server's own identifier (a panel sets it from the server uuid), while
+//! `/etc/machine-id` there is commonly a per-boot tmpfs; the machine id is the
+//! name for a host whose hostname cannot be a path segment.
 //!
-//! The name is the machine id and nothing else: an install reads `CF_TOKEN` and
-//! no other variable, so there is nothing here for a person to type.
+//! The name is the host and nothing else: an install reads `CF_TOKEN` and no
+//! other variable, so there is nothing here for a person to type.
 //!
 //! The name is all this module decides. The tunnel and the hostname behind it
 //! are made by [`crate::provision`] on the first start, so a fresh host needs
 //! `CF_TOKEN` and nothing a person has to type.
+//!
+//! The name is recorded in the state directory the first time it is chosen.
+//! `/etc/machine-id` is not always a file on a disk: on a container host it is
+//! commonly a per-boot tmpfs, so deriving the name again after a restart would
+//! strand the tunnel and the KV keys of the previous boot under a name nothing
+//! answers to. The state directory is the thing that survives a reboot, so the
+//! first name is written there and believed from then on.
+
+use std::path::Path;
 
 use anyhow::anyhow;
 
@@ -52,46 +61,57 @@ impl Keys {
     }
 }
 
+/// The name this machine was given on its first start, beside the engine's
+/// other state.
+const NAME_FILE: &str = "instance.name";
+
 /// The name of this machine, as it appears in a KV key and a public URL.
 pub fn machine_name() -> anyhow::Result<String> {
-    let tag = machine_tag()?;
-    Ok(format!("m-{tag}"))
+    let dir = aixodia_state::state_dir();
+    if let Some(name) = recorded_name(&dir) {
+        return Ok(name);
+    }
+    let name = host_name()?;
+    remember_name(&dir, &name);
+    Ok(name)
 }
 
-/// Eight hex digits of the machine id: stable across reboots, boots of the same
-/// disk, engine updates, and different for every machine.
-///
-/// The machine id is a uuid; hashing it keeps the name from looking like one and
-/// keeps it inside the 32-character path segment the gateway accepts.
-fn machine_tag() -> anyhow::Result<String> {
-    if let Some(mid) = read_first_line("/etc/machine-id") {
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(mid.as_bytes());
-        let hex = digest
-            .iter()
-            .take(4)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        return Ok(hex);
-    }
-    // No machine id: a host that never had one (some chroots) still needs a
-    // name, and the kernel's hostname is the only stable thing left. It is hashed
-    // for the same reason as above and because a hostname is not a path segment.
-    if let Some(host) = read_first_line("/proc/sys/kernel/hostname") {
-        if !host.is_empty() {
-            use sha2::Digest as _;
-            let digest = sha2::Sha256::digest(host.as_bytes());
-            let hex = digest
-                .iter()
-                .take(4)
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            return Ok(hex);
+/// The hostname itself, or the machine id when the hostname cannot be a path
+/// segment. The name is not hashed or prefixed: a host that calls itself
+/// `25a8b2a0-e16f-4215-9b9e-76dbd6d7e28f` is addressed by that name, which is
+/// what makes it recognisable in a URL and in the panel.
+fn host_name() -> anyhow::Result<String> {
+    for path in ["/proc/sys/kernel/hostname", "/etc/machine-id"] {
+        if let Some(name) = read_first_line(path) {
+            if aixodia_state::valid_instance_name(&name) {
+                return Ok(name);
+            }
         }
     }
     Err(anyhow!(
-        "this machine has no /etc/machine-id and no hostname to name itself by"
+        "this machine has no hostname and no /etc/machine-id usable as a name"
     ))
+}
+
+/// The name written down by an earlier start, if it is still a usable one.
+fn recorded_name(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(NAME_FILE)).ok()?;
+    let name = raw.lines().next().unwrap_or_default().trim().to_string();
+    aixodia_state::valid_instance_name(&name).then_some(name)
+}
+
+/// Records the name for the next start. A failure is reported but not fatal:
+/// the tunnel this process is about to provision is the urgent thing, and a
+/// read-only state directory has already been complained about elsewhere.
+fn remember_name(dir: &Path, name: &str) {
+    if let Err(err) = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(dir.join(NAME_FILE), format!("{name}\n")))
+    {
+        tracing::warn!(
+            "instance: cannot record the name in {}: {err}",
+            dir.join(NAME_FILE).display()
+        );
+    }
 }
 
 fn read_first_line(path: &str) -> Option<String> {
@@ -107,15 +127,12 @@ mod tests {
     #[test]
     fn the_key_is_this_machines_own() {
         let keys = Keys {
-            name: "m-8a7d1192".to_string(),
+            name: "work-1".to_string(),
         };
-        assert_eq!(
-            keys.key("tunnel_token"),
-            "instances/m-8a7d1192/tunnel_token"
-        );
-        assert_eq!(keys.key("daemon/url"), "instances/m-8a7d1192/daemon/url");
-        assert_eq!(keys.name(), "m-8a7d1192");
-        assert_eq!(keys.key("tunnel_url"), "instances/m-8a7d1192/tunnel_url");
+        assert_eq!(keys.key("tunnel_token"), "instances/work-1/tunnel_token");
+        assert_eq!(keys.key("daemon/url"), "instances/work-1/daemon/url");
+        assert_eq!(keys.name(), "work-1");
+        assert_eq!(keys.key("tunnel_url"), "instances/work-1/tunnel_url");
     }
 
     #[test]
@@ -127,32 +144,40 @@ mod tests {
             machine_name().expect("stable"),
             "the name must be stable"
         );
-        if name.starts_with("m-") {
-            assert_eq!(name.len(), 10, "eight hex digits after the prefix: {name}");
-            assert!(name[2..].chars().all(|c| c.is_ascii_hexdigit()), "{name}");
-        }
     }
 
     #[test]
-    fn the_name_follows_the_machine_id_not_the_hostname() {
-        let Some(mid) = read_first_line("/etc/machine-id") else {
-            return; // a host with no machine id falls back to the hostname
+    fn the_name_is_the_hostname_itself() {
+        let Some(host) = read_first_line("/proc/sys/kernel/hostname") else {
+            return; // a host with no hostname falls back to the machine id
         };
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(mid.as_bytes());
-        let expected = format!(
-            "m-{}",
-            digest
-                .iter()
-                .take(4)
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        if !aixodia_state::valid_instance_name(&host) {
+            return; // an unusable hostname falls back to the machine id
+        }
         assert_eq!(
-            machine_name().unwrap(),
-            expected,
-            "the name is derived from /etc/machine-id, not a reassignable hostname"
+            host_name().unwrap(),
+            host,
+            "the hostname is used as it is, not hashed or prefixed"
         );
+    }
+
+    #[test]
+    fn a_recorded_name_is_believed_and_an_unusable_one_is_not() {
+        let dir = std::env::temp_dir().join(format!("aixodia-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join(NAME_FILE));
+
+        assert_eq!(recorded_name(&dir), None, "nothing recorded yet");
+        remember_name(&dir, "m-0a1b2c3d");
+        assert_eq!(
+            recorded_name(&dir).as_deref(),
+            Some("m-0a1b2c3d"),
+            "the name survives the reboot that rewrote /etc/machine-id"
+        );
+
+        std::fs::write(dir.join(NAME_FILE), "not a name\n").unwrap();
+        assert_eq!(recorded_name(&dir), None, "a bad record is not believed");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

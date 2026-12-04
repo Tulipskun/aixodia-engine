@@ -43,10 +43,12 @@ pub fn directory(name: &str) -> std::io::Result<PathBuf> {
 /// The name of an instance, as it appears in a KV key and in a public URL.
 ///
 /// The same shape as a device name: lower-case letters, digits and single
-/// hyphens, at most 32 characters. It names a path segment, so anything that
-/// could change what the segment means is rejected instead of escaped.
+/// hyphens, at most 63 characters (the length of a DNS label, which is what a
+/// hostname and the tunnel hostname under it have to fit). It names a path
+/// segment, so anything that could change what the segment means is rejected
+/// instead of escaped.
 pub fn valid_instance_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 32 {
+    if name.is_empty() || name.len() > 63 {
         return false;
     }
     let bytes = name.as_bytes();
@@ -114,7 +116,8 @@ mod tests {
         ] {
             assert!(!valid_instance_name(bad), "{bad} must be rejected");
         }
-        assert!(!valid_instance_name(&"a".repeat(33)));
+        assert!(!valid_instance_name(&"a".repeat(64)));
+        assert!(valid_instance_name("25a8b2a0-e16f-4215-9b9e-76dbd6d7e28f"));
     }
 
     #[test]
