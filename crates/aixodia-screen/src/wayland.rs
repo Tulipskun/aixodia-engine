@@ -32,6 +32,20 @@ pub const SOCKET: &str = "wayland-0";
 /// Two doors lead to one screen — the app's socket and the RFB server — and two
 /// compositors would be two desktops wearing one name: a viewer on one of them
 /// would click into a picture the other never drew.
+/// What one wheel notch sends, per Wayland's own sign.
+///
+/// The axis distance is positive towards the end of the axis: down for a vertical
+/// wheel, right for a horizontal one. It was the other way round here, measured: a
+/// wheel-down click from a viewer reached chromium as `deltaY -120`, one notch *up*,
+/// so a list at its top did not move at all and a list in the middle moved against
+/// the hand — reported from the phone as "scroll does not work". The buttons come
+/// from X's numbering, where 4 is up and 5 is down, and that is where the sign was
+/// lost: the click was carried through as if its number were its direction.
+const WHEEL_UP: f64 = -1.0;
+const WHEEL_DOWN: f64 = 1.0;
+const WHEEL_LEFT: f64 = -1.0;
+const WHEEL_RIGHT: f64 = 1.0;
+
 pub fn shared(width: u32, height: u32) -> Result<Arc<Pane>, ScreenError> {
     static SHARED: OnceLock<Mutex<Option<Arc<Pane>>>> = OnceLock::new();
     let cell = SHARED.get_or_init(|| Mutex::new(None));
@@ -287,10 +301,10 @@ impl Pane {
             Button::Right => compositor.pointer_button(0x111, pressed),
             // A wheel is not a button here: it is an axis with a distance, and a
             // notch is one unit of it.
-            Button::WheelUp if pressed => compositor.pointer_axis(1.0),
-            Button::WheelDown if pressed => compositor.pointer_axis(-1.0),
-            Button::WheelLeft if pressed => compositor.pointer_axis_across(-1.0),
-            Button::WheelRight if pressed => compositor.pointer_axis_across(1.0),
+            Button::WheelUp if pressed => compositor.pointer_axis(WHEEL_UP),
+            Button::WheelDown if pressed => compositor.pointer_axis(WHEEL_DOWN),
+            Button::WheelLeft if pressed => compositor.pointer_axis_across(WHEEL_LEFT),
+            Button::WheelRight if pressed => compositor.pointer_axis_across(WHEEL_RIGHT),
             _ => Ok(()),
         };
     }
@@ -639,5 +653,23 @@ mod tests {
         // 0xff112233 is red 0x11, green 0x22, blue 0x33, and the encoder reads
         // blue first.
         assert_eq!(bytes, vec![0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT, WHEEL_UP};
+
+    /// Wayland reads a positive axis distance as "towards the end": down on a
+    /// vertical wheel, right on a horizontal one. The wheel-down click is the one
+    /// that used to travel as a notch up.
+    #[test]
+    fn a_wheel_click_travels_the_way_its_name_says() {
+        assert!(WHEEL_DOWN > 0.0, "down is positive: {WHEEL_DOWN}");
+        assert!(WHEEL_UP < 0.0, "up is negative: {WHEEL_UP}");
+        assert!(WHEEL_RIGHT > 0.0, "right is positive: {WHEEL_RIGHT}");
+        assert!(WHEEL_LEFT < 0.0, "left is negative: {WHEEL_LEFT}");
+        assert_eq!(WHEEL_DOWN, -WHEEL_UP, "one notch, either way");
+        assert_eq!(WHEEL_RIGHT, -WHEEL_LEFT, "one notch, either way");
     }
 }
