@@ -27,6 +27,11 @@
 //! strand the tunnel and the KV keys of the previous boot under a name nothing
 //! answers to. The state directory is the thing that survives a reboot, so the
 //! first name is written there and believed from then on.
+//!
+//! The tunnel and the public hostname are created under a second, separate
+//! label: a digest of the hardware the host runs on and this name. Neither half
+//! is enough alone — a hostname is easy to repeat, and DMI is identical for
+//! every container on one physical host — so the tunnel is named by both.
 
 use std::path::Path;
 
@@ -114,6 +119,39 @@ fn remember_name(dir: &Path, name: &str) {
     }
 }
 
+/// The label this machine's tunnel and public hostname are created under: a
+/// digest of the hardware it runs on and the name it was given.
+///
+/// Neither half is enough alone. A hostname is easy to repeat — a template, a
+/// panel that reuses one — and DMI is identical for every container on a
+/// physical host. Together they name one engine, and sixteen hex digits are
+/// short enough to read in a URL.
+pub fn tunnel_label(instance: &str) -> String {
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    digest.update(hardware_id().as_bytes());
+    digest.update(b"\n");
+    digest.update(instance.as_bytes());
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The readable DMI fields that say which hardware this is, one per line.
+///
+/// `product_uuid` and the serial numbers are usually readable only by root with
+/// `CAP_DAC_OVERRIDE`, which a container often does not have; the vendor, model
+/// and board are world-readable and are what is left.
+fn hardware_id() -> String {
+    ["sys_vendor", "product_name", "board_name", "board_version"]
+        .iter()
+        .filter_map(|field| read_first_line(&format!("/sys/class/dmi/id/{field}")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn read_first_line(path: &str) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let line = raw.lines().next().unwrap_or_default().trim().to_string();
@@ -159,6 +197,15 @@ mod tests {
             host,
             "the hostname is used as it is, not hashed or prefixed"
         );
+    }
+
+    #[test]
+    fn a_tunnel_label_mixes_the_hardware_and_the_name() {
+        let label = tunnel_label("work-1");
+        assert_eq!(label.len(), 16, "eight bytes, readable in a URL: {label}");
+        assert!(label.chars().all(|c| c.is_ascii_hexdigit()), "{label}");
+        assert_eq!(label, tunnel_label("work-1"), "stable across starts");
+        assert_ne!(label, tunnel_label("work-2"), "the name is part of it");
     }
 
     #[test]

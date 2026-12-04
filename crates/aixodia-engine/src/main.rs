@@ -250,7 +250,8 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
             (token, url)
         }
         _ => {
-            let target = provision::Target::new(keys.name(), provision::DOMAIN);
+            let label = instance::tunnel_label(keys.name());
+            let target = provision::Target::new(&label, provision::DOMAIN);
             tracing::info!(
                 tunnel = %target.tunnel,
                 host = %target.host,

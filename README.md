@@ -155,7 +155,10 @@ So each engine names itself. The name is the hostname the machine already has,
 recorded in the state directory on the first start and believed from then on:
 stable across reboots, engine updates and the per-boot `/etc/machine-id` a
 container host writes, and different on every machine whose hostname differs.
-All of its keys live under that name:
+The tunnel and the hostname it publishes are named by a digest of the hardware
+(the readable DMI vendor, model and board) and that name, because a hostname can
+repeat and the hardware alone is the same for every container on one host.
+All of its keys live under the machine name:
 
 | Key | Purpose |
 |---|---|
