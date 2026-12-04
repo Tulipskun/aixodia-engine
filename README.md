@@ -86,8 +86,9 @@ the chat ends. The update is an in-place exec, not a background restart, so the
 pid never changes.
 
 Local state lives in `~/.aixodia/`: `aixodia-logs.db`, `uploads/`, the
-cloudflared child-process pid file, the engine pid file `aixodia.pid` and the
-engine log `engine.log` (plus one rotated generation, `engine.log.1`).
+cloudflared child-process pid file, the engine pid file `aixodia.pid`, the
+engine log `engine.log` (plus one rotated generation, `engine.log.1`), and the
+optional display settings file `screen.conf`.
 Chat history and settings are in D1; providers and their
 API keys are in Workers KV.
 
@@ -99,6 +100,13 @@ for the machine is derived from its `/etc/machine-id`, not asked for — see
 The operating system's `HOME` and `PATH` are used only for the local state
 directory and executable discovery. Runtime settings are read from Cloudflare
 Workers KV; relational and durable application data lives in D1.
+
+`~/.aixodia/screen.conf` is the one setting that belongs to the machine rather
+than the account: a line `fps=8` sets the display's frame-rate ceiling for every
+viewer that has not chosen one (clamped to 1–60). It is a file because the
+launcher unsets `AIXODIA_*` variables before it execs the engine, so an exported
+variable cannot reach a supervised engine. A phone that sends its own rate
+overrides it until the engine restarts.
 
 Chat history, settings, run logs and handover state live in **D1**
 (`chat_sessions`, `chat_turns`, `system_state`, `runs`, `run_events`). Provider

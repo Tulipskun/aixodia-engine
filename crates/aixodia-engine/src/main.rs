@@ -354,6 +354,30 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     // The screen is a hub per process, like the terminal server: one display,
     // one capture, however many phones are looking at it.
     let screen = screen::ScreenHub::new(token.clone());
+    // The picture's rate can be chosen before any phone has an opinion. The
+    // launcher unsets every `AIXODIA_*` variable before it execs the engine, so
+    // the choice lives in a file beside the engine's other state rather than in
+    // the environment. A client that sends an fps still wins: this is the
+    // machine's default, not the phone's setting.
+    {
+        let file = std::env::var("AIXODIA_SCREEN_CONF")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| home_dir().join("screen.conf"));
+        match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                if let Some(fps) = screen_fps(&text) {
+                    screen.set_fps(fps);
+                    tracing::info!(
+                        "screen frame rate {} fps from {}",
+                        screen.fps(),
+                        file.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!("screen: cannot read {}: {err}", file.display()),
+        }
+    }
     // The second door onto the display: a stock VNC viewer, on loopback, with no
     // password of its own. The app's own socket stays the faster path; this one
     // exists so a viewer somebody already has can be used without installing
@@ -1083,6 +1107,20 @@ const SESSION_SCHEMA: &str = "1";
 /// DDL in `aixodia_goals::D1::ensure` changes.
 const GOALS_SCHEMA: &str = "1";
 
+/// The frame rate from a `screen.conf` body: `fps=` on a line of its own, `#`
+/// starting a comment, every other line ignored.
+///
+/// A typo is not fatal — an unreadable number leaves the engine's own default
+/// in place — because a settings file must never be able to take the picture
+/// down with it.
+fn screen_fps(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let value = line.strip_prefix("fps=")?.trim();
+        value.parse().ok()
+    })
+}
+
 /// The engine's local state directory. The keeper records only its child
 /// cloudflared pid here so an in-place executable update can reap an old tunnel.
 fn home_dir() -> std::path::PathBuf {
@@ -1113,7 +1151,18 @@ fn verify_wait(attempt: u32) -> std::time::Duration {
 
 #[cfg(test)]
 mod verify_tests {
-    use super::verify_wait;
+    use super::{screen_fps, verify_wait};
+
+    /// The rate is read from its line, comments and blanks are ignored, and a
+    /// missing or unreadable value leaves the default alone.
+    #[test]
+    fn a_screen_conf_names_the_frame_rate_or_nothing() {
+        assert_eq!(screen_fps("fps=8\n"), Some(8));
+        assert_eq!(screen_fps("# fps=30\nfps=8  # eight\n"), Some(8));
+        assert_eq!(screen_fps("quality=40\n"), None);
+        assert_eq!(screen_fps("fps=lots\n"), None);
+        assert_eq!(screen_fps(""), None);
+    }
 
     /// The wait grows, and then it stays where it is: an attempt every thirty
     /// seconds is a log an operator can still read.

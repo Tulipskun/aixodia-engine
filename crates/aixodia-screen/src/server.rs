@@ -377,6 +377,23 @@ impl ScreenHub {
         })
     }
 
+    /// Sets the capture ceiling from the engine's own configuration, before any
+    /// client has asked for one.
+    ///
+    /// The value is clamped to the same 1–60 a client's is, so a typo in a
+    /// settings file cannot stop the picture. A client that later sends its own
+    /// rate still wins: this is the machine's default, not the phone's setting.
+    pub fn set_fps(&self, fps: u32) {
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        settings.fps = fps.clamp(1, 60);
+    }
+
+    /// The rate the capture loop is using now, for the log line that says where
+    /// a configured value came from.
+    pub fn fps(&self) -> u32 {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).fps
+    }
+
     /// The platform facts the client is told once: the real captured size and
     /// whether the fast path is in use.
     fn describe(&self) -> (u32, u32, bool) {
@@ -1254,6 +1271,17 @@ mod tests {
         assert_eq!(settings.fps, 60);
         assert_eq!(settings.encode.tile, 16);
         assert_eq!(settings.encode.quality, 10);
+    }
+
+    #[test]
+    fn a_configured_rate_is_clamped_like_a_client_rate() {
+        let hub = ScreenHub::new("test-token");
+        hub.set_fps(1000);
+        assert_eq!(hub.fps(), 60);
+        hub.set_fps(0);
+        assert_eq!(hub.fps(), 1);
+        hub.set_fps(8);
+        assert_eq!(hub.fps(), 8);
     }
 
     #[test]
