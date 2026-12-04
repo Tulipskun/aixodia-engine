@@ -562,13 +562,6 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
                         return;
                     }
                 }
-                if let Err(err) = db
-                    .config_kv_put_if_changed(&keys.key("daemon/version"), &version)
-                    .await
-                {
-                    tracing::warn!("publish daemon version: {err}");
-                    return;
-                }
                 let _ = hub
                     .broadcast_daemon(&url, &version, tunnel::started_at(), true)
                     .await;

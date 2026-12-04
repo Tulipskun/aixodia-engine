@@ -120,7 +120,6 @@ namespace `AIXODIA_CONFIG`:
 | `tunnel_token` | Cloudflare Named Tunnel connector token | Written on first start |
 | `tunnel_url` | Stable public HTTPS hostname | Written on first start |
 | `daemon/url` | Engine endpoint discovered by the phone | Only when changed |
-| `daemon/version` | Engine start/boot metadata used for uptime | Only when changed |
 | `auth/worker_url` | Auth Worker HTTPS base URL used to verify user tokens | Operator-managed |
 | `auth/sync_secret` | Shared secret for Engine/Auth Worker token synchronization | Operator-managed, secret |
 | `access/team_domain` | Cloudflare Access team domain | Operator-managed |
@@ -165,7 +164,6 @@ All of its keys live under the machine name:
 | `instances/<machine>/tunnel_token` | This machine's Named Tunnel connector token |
 | `instances/<machine>/tunnel_url` | This machine's public HTTPS hostname |
 | `instances/<machine>/daemon/url` | The live endpoint, published when it changes |
-| `instances/<machine>/daemon/version` | Start/boot metadata for uptime |
 
 `/healthz` reports the name as `instance`, so an operator can see which machine
 answered and which keys belong to it. `auth/*`, `access/*`, `client/*` and
