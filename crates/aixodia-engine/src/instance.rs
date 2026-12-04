@@ -132,6 +132,7 @@ pub fn tunnel_label(instance: &str) -> String {
     digest.update(hardware_id().as_bytes());
     digest.update(b"\n");
     digest.update(instance.as_bytes());
+    let digest = digest.finalize();
     digest
         .iter()
         .take(8)
