@@ -231,11 +231,11 @@ mod tests {
     fn no_variable_can_rename_this_machine() {
         // An install reads `CF_TOKEN` and nothing else; a name that could be set
         // from outside would be a second variable to get wrong, and two machines
-        // pointed at one name is exactly what the machine id avoids.
+        // pointed at one name is exactly what the name file avoids.
         std::env::set_var("AIXODIA_INSTANCE", "phone-2");
         let name = machine_name().expect("this machine can name itself");
         std::env::remove_var("AIXODIA_INSTANCE");
-        assert!(name.starts_with("m-"), "{name}");
-        assert_eq!(name, machine_name().unwrap(), "the name is not settable");
+        assert_ne!(name, "phone-2", "the name is not settable");
+        assert_eq!(name, machine_name().unwrap(), "the name is stable");
     }
 }
