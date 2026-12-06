@@ -13,9 +13,9 @@
 //! is a few hundred bytes; a browser scrolling is the whole page. That is what
 //! keeps it usable on a phone link without a codec negotiation.
 //!
-//! Everything is adjustable at run time ([`Settings`]): the picture's quality,
-//! the scale it is captured at, the tile size and the frame rate. A phone on a
-//! bad link turns the quality and rate down from the client, with no restart.
+//! A viewer can adjust the encoder settings and frame rate at run time
+//! ([`Settings`]). The pane keeps the size it was opened at, so the picture and
+//! input use the same coordinates throughout the session.
 
 pub mod cursor;
 pub mod encoder;

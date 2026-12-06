@@ -33,13 +33,12 @@ use crate::frame::Button;
 use crate::pane::{self, Events};
 use crate::wayland;
 
-/// How the picture is produced. Every field can change while the engine runs.
+/// How the picture is produced and the preferred size for a new pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
-    /// Width the screen is captured at. The display is read at this size, so a
-    /// smaller number is less to encode as well as less to send.
+    /// Requested width when the compositor is first opened.
     pub width: u32,
-    /// Height the screen is captured at.
+    /// Requested height when the compositor is first opened.
     pub height: u32,
     /// Frames per second ceiling. The capture loop sleeps between frames.
     pub fps: u32,
@@ -139,8 +138,7 @@ struct FrameState {
     cursor_serial: Option<u64>,
     /// When the shape was last looked at.
     cursor_checked: Option<std::time::Instant>,
-    /// The pixels the frames are being scaled to, so a cursor's place can be
-    /// said in the same pixels as the picture the client is looking at.
+    /// Size of the last frame, so a size change invalidates the tile baseline.
     frame_width: u32,
     frame_height: u32,
     /// Frames encoded since the last keyframe.
@@ -315,7 +313,7 @@ enum ClientMessage {
         #[serde(default)]
         mods: Vec<String>,
     },
-    /// New picture settings, applied from the next frame.
+    /// New encoder settings and the requested size if the pane has yet to open.
     Settings {
         #[serde(default)]
         width: Option<u32>,
@@ -533,12 +531,6 @@ impl ScreenHub {
             settings.codec = value;
         }
         *settings = settings.sanitized();
-        // The next frame is read at the new size, so the captured image has to
-        // be rebuilt; dropping it makes the next `frame()` reopen at the size.
-        if width.is_some() || height.is_some() {
-            let mut screen = self.screen.lock().unwrap_or_else(|e| e.into_inner());
-            *screen = None;
-        }
     }
 
     /// The current settings, for the capture loop.
@@ -587,22 +579,7 @@ impl ScreenHub {
         // The screen lock is held only while the pixels are read; encoding and
         // sending happen without it so a slow client cannot stall the capture.
         let (frame, width, height) = {
-            let mut guard = self.screen.lock().unwrap_or_else(|e| e.into_inner());
-            // A size change drops the captured image so it is rebuilt at the new
-            // size. Nothing else would rebuild it: the capture loop only used to
-            // start on a viewer arriving, so the first frame after a Settings
-            // change ended the loop with "display is not open" and the picture
-            // froze while the client kept watching. Reopening here keeps the
-            // stream running across the change.
-            if guard.is_none() {
-                let settings = self.settings_now();
-                let pane = pane::open(settings.width, settings.height).map(|panes| panes.source)?;
-                let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
-                if input.is_none() {
-                    *input = Some(ScreenInput::new(Arc::clone(&pane)));
-                }
-                *guard = Some(pane);
-            }
+            let guard = self.screen.lock().unwrap_or_else(|e| e.into_inner());
             let screen = guard.as_ref().ok_or("display is not open")?;
             let frame = screen.frame().map_err(|e| e.to_string())?;
             (frame.pixels, frame.width, frame.height)
@@ -619,8 +596,6 @@ impl ScreenHub {
     ) -> Result<usize, String> {
         let keyframe_wanted = self.keyframe_wanted.swap(false, Ordering::SeqCst);
         let resized = (state.frame_width, state.frame_height) != (width, height);
-        // Remembered so the cursor's own message can be said in the same pixels
-        // as the picture this client is looking at.
         state.frame_width = width;
         state.frame_height = height;
         if self.settings_now().codec == Codec::H264 {
@@ -674,7 +649,7 @@ impl ScreenHub {
         }
 
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) as u64;
-        let cursor = self.cursor_in(width, height);
+        let cursor = self.cursor_position();
         let header = serde_json::to_vec(&VideoHeader {
             kind: "video",
             width,
@@ -742,30 +717,10 @@ impl ScreenHub {
         Ok(Message::Binary(self.pack(width, height, &updates).into()))
     }
 
-    /// Packs tiles into one message: a header, a count, then each tile.
-    /// Where the pointer is, in the pixels of a frame of this size.
-    ///
-    /// The pointer is reported in the display's own pixels; a frame has been
-    /// scaled to the size the client asked for, so it is scaled the same way.
-    /// Without this the arrow lands somewhere the pointer never was on any
-    /// display that is not exactly the capture size.
-    fn cursor_in(&self, width: u32, height: u32) -> Option<(i32, i32)> {
-        // Read through the input handle, not the capture one. The capture handle
-        // is held for the whole of a grab, so asking it where the pointer is on
-        // every frame made the frame wait for the previous frame.
+    /// The pointer uses the compositor's pixels, just like the encoded frame.
+    fn cursor_position(&self) -> Option<(i32, i32)> {
         let guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
-        let input = &guard.as_ref()?.events;
-        let (x, y) = input.pointer_position()?;
-        let (full_w, full_h) = input.display_size();
-        if full_w == 0 || full_h == 0 {
-            return Some((x, y));
-        }
-        let scale_x = width as f64 / full_w as f64;
-        let scale_y = height as f64 / full_h as f64;
-        Some((
-            (x as f64 * scale_x).round() as i32,
-            (y as f64 * scale_y).round() as i32,
-        ))
+        guard.as_ref()?.events.pointer_position()
     }
 
     /// The pointer's cursor at the machine, if it can be read at all.
@@ -803,20 +758,17 @@ impl ScreenHub {
         // at a place of its own making puts an I-beam over a tab strip: the shape
         // is the machine's, the place was the client's, and the two were read at
         // different moments.
-        let at = self.cursor_in(state.frame_width, state.frame_height);
+        let at = self.cursor_position();
         let message = cursor_message(&cursor, at);
         let _ = self
             .frames
             .send(Arc::new(Message::Text(message.to_string().into())));
     }
 
+    /// Packs tiles into one message: a header, a count, then each tile.
     fn pack(&self, width: u32, height: u32, updates: &[encoder::TileUpdate]) -> Vec<u8> {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) as u64;
-        // The pointer is reported in the display's own pixels; the frame has
-        // been scaled to the size the client asked for, so it is scaled the same
-        // way. Without this the arrow lands somewhere the pointer never was on
-        // any display that is not exactly the capture size.
-        let cursor = self.cursor_in(width, height);
+        let cursor = self.cursor_position();
         let mut buffer =
             Vec::with_capacity(64 + updates.iter().map(|t| t.jpeg.len() + 16).sum::<usize>());
         let header = serde_json::to_vec(&FrameHeader {
@@ -854,33 +806,8 @@ impl ScreenHub {
             self.keyframe_wanted.store(true, Ordering::SeqCst);
             return;
         }
-        // The size the client's coordinates are in, read from the input handle
-        // so a grab already in progress cannot hold this event up.
-        let (captured_w, captured_h) = match self.input.lock() {
-            Ok(guard) => match guard.as_ref() {
-                Some(input) => input.events.display_size(),
-                None => (0, 0),
-            },
-            Err(_) => (0, 0),
-        };
-        if captured_w == 0 || captured_h == 0 {
-            tracing::warn!("screen input dropped: no display");
-            return;
-        }
-        let settings = self.settings_now();
-        let scale_x = if settings.width == 0 {
-            1.0
-        } else {
-            captured_w as f64 / settings.width as f64
-        };
-        let scale_y = if settings.height == 0 {
-            1.0
-        } else {
-            captured_h as f64 / settings.height as f64
-        };
-        let to_x = |x: i32| (x as f64 * scale_x).round() as i32;
-        let to_y = |y: i32| (y as f64 * scale_y).round() as i32;
-
+        // Viewers send coordinates from the actual frames. An existing pane
+        // keeps its size when a viewer requests different dimensions.
         // A drag is the one message that takes time, because it walks the
         // pointer so hover states and drop targets see it pass over them.
         // Sleeping here would hold the socket task and stall every later event
@@ -888,8 +815,8 @@ impl ScreenHub {
         if let ClientMessage::Drag {
             from_x,
             from_y,
-            to_x: dest_x,
-            to_y: dest_y,
+            to_x,
+            to_y,
             button,
             duration_ms,
         } = message
@@ -897,14 +824,14 @@ impl ScreenHub {
             let input = Arc::clone(&self.input);
             let button = button_from(&button);
             let steps = (duration_ms / 16).clamp(1, 60);
-            let (sx, sy) = (to_x(from_x), to_y(from_y));
-            let (dx, dy) = (to_x(dest_x), to_y(dest_y));
+            let dx = f64::from(to_x) - f64::from(from_x);
+            let dy = f64::from(to_y) - f64::from(from_y);
             let planned: Vec<(i32, i32)> = (1..=steps)
                 .map(|step| {
                     let ratio = step as f64 / steps as f64;
                     (
-                        sx + ((dx - sx) as f64 * ratio).round() as i32,
-                        sy + ((dy - sy) as f64 * ratio).round() as i32,
+                        (f64::from(from_x) + (dx * ratio).round()) as i32,
+                        (f64::from(from_y) + (dy * ratio).round()) as i32,
                     )
                 })
                 .collect();
@@ -913,7 +840,7 @@ impl ScreenHub {
             tokio::task::spawn_blocking(move || {
                 let mut guard = input.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(input) = guard.as_mut() else { return };
-                input.events.move_pointer(sx, sy);
+                input.events.move_pointer(from_x, from_y);
                 input.button(viewer, button, true);
                 for (x, y) in planned {
                     input.events.move_pointer(x, y);
@@ -925,19 +852,22 @@ impl ScreenHub {
         }
 
         let mut guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(input) = guard.as_mut() else { return };
+        let Some(input) = guard.as_mut() else {
+            tracing::warn!("screen input dropped: no display");
+            return;
+        };
         match message {
-            ClientMessage::Move { x, y } => input.events.move_pointer(to_x(x), to_y(y)),
+            ClientMessage::Move { x, y } => input.events.move_pointer(x, y),
             ClientMessage::Down { x, y, button } => {
-                input.events.move_pointer(to_x(x), to_y(y));
+                input.events.move_pointer(x, y);
                 input.button(viewer, button_from(&button), true);
             }
             ClientMessage::Up { x, y, button } => {
-                input.events.move_pointer(to_x(x), to_y(y));
+                input.events.move_pointer(x, y);
                 input.button(viewer, button_from(&button), false);
             }
             ClientMessage::Wheel { x, y, delta, axis } => {
-                input.events.move_pointer(to_x(x), to_y(y));
+                input.events.move_pointer(x, y);
                 let button = match (axis, delta > 0) {
                     (Scroll::Vertical, true) => Button::WheelDown,
                     (Scroll::Vertical, false) => Button::WheelUp,
@@ -1038,12 +968,8 @@ async fn socket(
     if !hub.tickets.admits(&request, &hub.token) {
         return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
     }
-    // The size and rate a client asks for on the dial. The app puts them in the
-    // query string, and until now nothing read them: choosing a lower quality
-    // changed the client's request and not the stream, so a phone on a bad link
-    // kept receiving full-rate frames. They are applied through the same clamped
-    // path a Settings message takes, so a value out of range cannot resize the
-    // capture to something absurd.
+    // Apply the same limits to query parameters and settings sent over the
+    // socket. Dimensions are used only if we are opening a new pane.
     let query = request.uri().query().unwrap_or_default();
     let asked = ClientMessage::Settings {
         width: query_param(query, "width"),
@@ -1127,7 +1053,7 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     if let Some(cursor) = hub.cursor_now() {
         // The greeting's width and height are the picture this client is about to
         // be shown, so the shape arrives with a place in those same pixels.
-        let message = cursor_message(&cursor, hub.cursor_in(width, height));
+        let message = cursor_message(&cursor, hub.cursor_position());
         if socket
             .send(Message::Text(message.to_string().into()))
             .await
@@ -1377,6 +1303,23 @@ mod tests {
         // Untouched fields keep their defaults.
         assert_eq!(settings.width, Settings::default().width);
         assert_eq!(settings.encode.tile, EncodeSettings::default().tile);
+    }
+
+    #[test]
+    fn a_new_size_request_keeps_input_in_the_open_panes_pixels() {
+        let hub = ScreenHub::new("test-token");
+        let pane = Arc::new(wayland::Pane::open(640, 480).unwrap());
+        *hub.screen.lock().unwrap() = Some(Arc::clone(&pane));
+        *hub.input.lock().unwrap() = Some(ScreenInput::new(pane));
+
+        hub.apply(
+            0,
+            serde_json::from_str(r#"{"type":"settings","width":320,"height":240}"#).unwrap(),
+        );
+        hub.apply(0, ClientMessage::Move { x: 200, y: 150 });
+
+        assert_eq!(hub.describe(), (640, 480, true));
+        assert_eq!(hub.cursor_position(), Some((200, 150)));
     }
 
     #[test]
