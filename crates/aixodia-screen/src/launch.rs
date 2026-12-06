@@ -1,42 +1,104 @@
-//! Starting a program in the pane's compositor.
-//!
-//! The pane is a compositor, not a desktop somebody is sitting at: the programs
-//! it shows are launched by the engine, with the compositor's socket and runtime
-//! directory in their environment and no X display at all. What used to be here
-//! was a strip along the bottom of an X screen; with the strip gone, these are
-//! the parts of it that were never about X.
+//! Selects and starts a browser on the pane's own Wayland display.
 
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::fs::{DirBuilder, File};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-/// The browser this pane started, if it is still running.
-///
-/// The pane has to be able to say whether its browser is alive: a browser that
-/// exited leaves an empty desktop behind, and an empty desktop is what a broken
-/// compositor looks like too.
-static BROWSER: Mutex<Option<Child>> = Mutex::new(None);
+struct BrowserSettings {
+    executable: Option<String>,
+    profiles: PathBuf,
+}
 
-/// Whether the browser is still running, having written down its death if not.
-pub fn browser_running() -> bool {
-    let mut held = BROWSER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(child) = held.as_mut() else {
-        return false;
-    };
-    match child.try_wait() {
-        Ok(None) => true,
-        Ok(Some(status)) => {
-            if !status.success() {
-                tracing::warn!("chromium exited with {status}");
+static SETTINGS: OnceLock<BrowserSettings> = OnceLock::new();
+
+/// Sets the local `screen.conf` choice and the directory for Screen's browser profiles.
+pub fn configure_browser(executable: Option<String>, profiles: PathBuf) {
+    let _ = SETTINGS.set(BrowserSettings {
+        executable,
+        profiles,
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserKind {
+    ChromiumDefaultProfile,
+    ChromiumBased,
+    FirefoxBased,
+    Other,
+}
+
+// Keep Chromium first for installations already using it. A setting in
+// screen.conf takes precedence over this list and can name any executable.
+const BROWSERS: &[(&str, BrowserKind)] = &[
+    ("chromium", BrowserKind::ChromiumDefaultProfile),
+    ("chromium-browser", BrowserKind::ChromiumBased),
+    ("google-chrome-stable", BrowserKind::ChromiumBased),
+    ("google-chrome", BrowserKind::ChromiumBased),
+    ("firefox", BrowserKind::FirefoxBased),
+    ("firefox-esr", BrowserKind::FirefoxBased),
+    ("brave-browser", BrowserKind::ChromiumBased),
+    ("brave", BrowserKind::ChromiumBased),
+    ("microsoft-edge-stable", BrowserKind::ChromiumBased),
+    ("microsoft-edge", BrowserKind::ChromiumBased),
+    ("vivaldi-stable", BrowserKind::ChromiumBased),
+    ("vivaldi", BrowserKind::ChromiumBased),
+    ("opera", BrowserKind::ChromiumBased),
+    ("google-chrome-beta", BrowserKind::ChromiumBased),
+    ("google-chrome-unstable", BrowserKind::ChromiumBased),
+    ("microsoft-edge-beta", BrowserKind::ChromiumBased),
+    ("microsoft-edge-dev", BrowserKind::ChromiumBased),
+    ("librewolf", BrowserKind::FirefoxBased),
+    ("waterfox", BrowserKind::FirefoxBased),
+    ("floorp", BrowserKind::FirefoxBased),
+    ("zen-browser", BrowserKind::FirefoxBased),
+    ("epiphany", BrowserKind::Other),
+    ("falkon", BrowserKind::Other),
+    ("qutebrowser", BrowserKind::Other),
+    ("chrome", BrowserKind::ChromiumBased),
+];
+
+fn select_browser(preferred: Option<&str>, installed: impl Fn(&str) -> bool) -> Option<&str> {
+    preferred.or_else(|| {
+        BROWSERS
+            .iter()
+            .map(|(name, _)| *name)
+            .find(|name| installed(name))
+    })
+}
+
+fn on_path(name: &str, path: &OsStr) -> bool {
+    std::env::split_paths(path).any(|dir| {
+        dir.join(name)
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+struct RunningBrowser {
+    executable: String,
+    child: Child,
+}
+
+static BROWSER: Mutex<Option<RunningBrowser>> = Mutex::new(None);
+
+impl RunningBrowser {
+    fn is_running(&mut self) -> bool {
+        let executable = &self.executable;
+        match self.child.try_wait() {
+            Ok(None) => return true,
+            Ok(Some(status)) if !status.success() => {
+                tracing::warn!("browser ({executable}) exited with {status}");
             }
-            *held = None;
-            false
+            Ok(Some(_)) => {}
+            Err(err) => {
+                tracing::warn!("browser ({executable}) could not be checked: {err}");
+            }
         }
-        Err(err) => {
-            tracing::warn!("chromium could not be checked: {err}");
-            *held = None;
-            false
-        }
+        false
     }
 }
 
@@ -165,101 +227,175 @@ fn session_bus() -> Option<String> {
     .clone()
 }
 
-pub fn launch_in_compositor(program: &str, runtime_dir: &std::path::Path, socket: &str) {
-    // A blank tab, which is what a browser opens on its own. The pane does not
-    // write a start page of its own: a launcher tile opens chrome, and chrome
-    // decides what its first tab looks like.
-    let start = "about:blank";
-    let (binary, args): (&str, Vec<&str>) = match program {
-        "browser" => (
-            "chromium",
-            vec![
+fn browser_profile(profiles: &Path, name: &str) -> io::Result<PathBuf> {
+    let profile = profiles.join(name.strip_suffix("-stable").unwrap_or(name));
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&profile)?;
+    Ok(profile)
+}
+
+fn browser_command(
+    executable: &str,
+    runtime_dir: &Path,
+    socket: &str,
+    profiles: &Path,
+) -> io::Result<Command> {
+    let name = Path::new(executable)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(executable);
+    let kind = BROWSERS
+        .iter()
+        .find_map(|&(binary, kind)| (binary == name).then_some(kind))
+        .unwrap_or(BrowserKind::Other);
+    let mut command = Command::new(executable);
+    command
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("WAYLAND_DISPLAY", socket)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_SOCKET");
+    match kind {
+        BrowserKind::ChromiumDefaultProfile | BrowserKind::ChromiumBased => {
+            command.args([
                 "--ozone-platform=wayland",
-                // There is no GPU here and the browser's own log says its GPU
-                // channel fails to open; asking it not to try is honest, and it
-                // keeps the software path the only path.
+                // The compositor consumes shared memory, without a GPU.
                 "--disable-gpu",
-                "--no-sandbox",
-                // Being started as root is what makes the sandbox unusable, and the
-                // warning bar chromium draws about its own flags is a bar across the
-                // top of a pane nobody can dismiss with a click.
-                "--test-type",
-                // The first run's "Welcome" dialog and its "restore pages?"
-                // bubble are windows on a desktop nobody is sitting at.
                 "--no-first-run",
                 "--hide-crash-restore-bubble",
-                // A page that asks to use the microphone, the camera or the
-                // location is answered "no" without a bubble. Measured: the
-                // permission bubble is one of chromium's own popup windows, and
-                // on this compositor creating one kills the browser with
-                // SIGSEGV — DuckDuckGo's results page asks for the location for
-                // a weather search, so a search took the screen down with it.
-                // There is nobody at this screen to grant a prompt anyway.
+                // Permission popups have crashed Chromium on this compositor.
                 "--deny-permission-prompts",
-                // A browser window, with the browser's own tab strip and address
-                // bar: that is what "chrome" means on this pane, and taking the
-                // frame away — either by an --app window or by telling the client
-                // the compositor owns its decorations — leaves a window that is
-                // only a page. The tear-off menus those buttons open are popups,
-                // and `state::configure_popup` places and configures them.
-                start,
-            ],
-        ),
-        other => {
-            tracing::warn!("{other}: a terminal needs an X server, and this pane has none");
+            ]);
+            let default_profile = kind == BrowserKind::ChromiumDefaultProfile;
+            // Keep the flags used by existing Chromium installations. Other
+            // Chromium-based browsers refuse to start as root with the sandbox.
+            if default_profile || runtime_dir.metadata()?.uid() == 0 {
+                command.args(["--no-sandbox", "--test-type"]);
+            }
+            if default_profile {
+                clear_stale_lock();
+            } else {
+                // Keep a separate profile so a browser on a different display
+                // cannot take over this window.
+                let mut arg = OsString::from("--user-data-dir=");
+                arg.push(browser_profile(profiles, name)?);
+                command.arg(arg);
+            }
+            command.arg("about:blank");
+        }
+        BrowserKind::FirefoxBased => {
+            command
+                .env("MOZ_ENABLE_WAYLAND", "1")
+                .args(["--new-instance", "--profile"])
+                .arg(browser_profile(profiles, name)?)
+                .arg("about:blank");
+        }
+        BrowserKind::Other => {
+            command
+                .env("GDK_BACKEND", "wayland")
+                .env("QT_QPA_PLATFORM", "wayland");
+        }
+    }
+    Ok(command)
+}
+
+pub(crate) fn launch_browser(runtime_dir: &Path, socket: &str) {
+    let mut held = BROWSER.lock().unwrap_or_else(|err| err.into_inner());
+    if held.as_mut().is_some_and(RunningBrowser::is_running) {
+        tracing::debug!("desktop: the browser is already open");
+        return;
+    }
+    *held = None;
+
+    let settings = SETTINGS.get();
+    let preferred = settings.and_then(|settings| settings.executable.as_deref());
+    let path = std::env::var_os("PATH");
+    let Some(executable) = select_browser(preferred, |name| {
+        path.as_deref().is_some_and(|path| on_path(name, path))
+    }) else {
+        tracing::warn!("desktop: no browser found on PATH; set browser= in screen.conf to select an executable");
+        return;
+    };
+    let profiles = settings.map_or_else(
+        || runtime_dir.join("browser-profiles"),
+        |settings| settings.profiles.clone(),
+    );
+    let mut command = match browser_command(executable, runtime_dir, socket, &profiles) {
+        Ok(command) => command,
+        Err(err) => {
+            tracing::warn!("could not prepare browser ({executable}): {err}");
             return;
         }
     };
-    if binary == "chromium" {
-        clear_stale_lock();
-    }
-    // What a client says when it dies belongs in a file. Measured: chromium was
-    // killed by its own SIGSEGV while typing into an address bar, and a log of
-    // nothing at all left nothing to read — the same silence as an xterm that
-    // exits with no window and no error.
-    let (out, err) = match std::fs::File::create(runtime_dir.join(format!("{program}.log"))) {
-        Ok(log) => match log.try_clone() {
-            Ok(clone) => (Stdio::from(clone), Stdio::from(log)),
-            Err(_) => (Stdio::from(log), Stdio::null()),
-        },
-        Err(_) => (Stdio::null(), Stdio::null()),
-    };
-    let mut command = Command::new(binary);
-    command
-        .args(args)
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("WAYLAND_DISPLAY", socket)
-        .env_remove("DISPLAY");
     if let Some(bus) = session_bus() {
         command.env("DBUS_SESSION_BUS_ADDRESS", bus);
     }
-    let started = command.stdin(Stdio::null()).stdout(out).stderr(err).spawn();
-    match started {
-        Ok(child) => {
-            if program == "browser" {
-                // Kept, not waited on: whether the browser is alive is a question
-                // the pane asks while it runs, and a thread that only ever waits
-                // can answer it once, at the end.
-                let mut held = BROWSER.lock().unwrap_or_else(|e| e.into_inner());
-                *held = Some(child);
-            } else {
-                let mut child = child;
-                std::thread::spawn(move || {
-                    if let Ok(status) = child.wait() {
-                        if !status.success() {
-                            tracing::warn!("{binary} exited with {status}");
-                        }
-                    }
-                });
-            }
+    let log_path = runtime_dir.join("browser.log");
+    match File::create(&log_path).and_then(|log| Ok((log.try_clone()?, log))) {
+        Ok((out, err)) => {
+            command.stdout(out).stderr(err);
         }
-        Err(err) => tracing::warn!("could not start {program} ({binary}) in the compositor: {err}"),
+        Err(err) => {
+            tracing::warn!("cannot open browser log {}: {err}", log_path.display());
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    match command.stdin(Stdio::null()).spawn() {
+        Ok(child) => {
+            tracing::info!(
+                "desktop: started browser ({executable}); log {}",
+                log_path.display()
+            );
+            *held = Some(RunningBrowser {
+                executable: executable.to_owned(),
+                child,
+            });
+        }
+        Err(err) => {
+            tracing::warn!("could not start browser ({executable}) in the compositor: {err}")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_an_installed_browser_without_chromium() {
+        for executable in ["google-chrome", "firefox-esr", "brave-browser", "epiphany"] {
+            assert_eq!(
+                select_browser(None, |name| name == executable),
+                Some(executable)
+            );
+        }
+        assert_eq!(select_browser(None, |_| false), None);
+        assert_eq!(select_browser(None, |_| true), Some("chromium"));
+    }
+
+    #[test]
+    fn a_custom_executable_uses_the_pane_without_browser_specific_arguments() {
+        let executable = "/opt/custom browser/start";
+        assert_eq!(select_browser(Some(executable), |_| true), Some(executable));
+
+        let runtime = Path::new("/run/aixodia-test");
+        let command = browser_command(executable, runtime, "wayland-test", runtime).unwrap();
+        assert_eq!(command.get_program(), executable);
+        assert_eq!(command.get_args().len(), 0);
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            env[OsStr::new("WAYLAND_DISPLAY")],
+            Some(OsStr::new("wayland-test"))
+        );
+        assert_eq!(
+            env[OsStr::new("XDG_RUNTIME_DIR")],
+            Some(runtime.as_os_str())
+        );
+        assert_eq!(env[OsStr::new("DISPLAY")], None);
+        assert_eq!(env[OsStr::new("WAYLAND_SOCKET")], None);
+    }
 
     #[test]
     fn a_lock_from_a_machine_that_is_gone_is_stale() {

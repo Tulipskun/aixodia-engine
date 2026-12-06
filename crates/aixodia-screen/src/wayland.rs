@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use aixodia_wayland::Compositor;
+use aixodia_wayland::{desktop::App, Compositor};
 
 use crate::cursor;
 use crate::frame::{Button, Frame, ScreenError};
@@ -62,22 +62,13 @@ pub fn shared(width: u32, height: u32) -> Result<Arc<Pane>, ScreenError> {
     }
     let pane = Arc::new(Pane::open(width, height)?);
     *guard = Some(Arc::clone(&pane));
-    // The compositor starts empty, and an empty desktop is indistinguishable
-    // from a broken one — measured as a navy rectangle with nothing in it, which
-    // is exactly what a broken compositor looks like. So a fresh pane is opened
-    // with a browser in it, the way the strip's own button would, and
-    // `AIXODIA_PANE_APP` (or an empty value) says otherwise.
+    // Open a browser on a fresh pane unless auto-launch was turned off.
     let program = std::env::var("AIXODIA_PANE_APP").unwrap_or_default();
-    let program = if program.trim().is_empty() {
-        "browser"
-    } else {
-        program.trim()
-    };
-    if program != "none" {
-        crate::launch::launch_in_compositor(program, pane.dir(), SOCKET);
+    match program.trim() {
+        "" | "browser" => crate::launch::launch_browser(pane.dir(), SOCKET),
+        "none" => {}
+        app => tracing::warn!("desktop: unsupported pane app {app:?}"),
     }
-    // The desktop is furnished by itself (its own pixels, its own tiles), and a
-    // click on one of those tiles is the only thing that starts a program.
     let (asked, requests) = std::sync::mpsc::channel();
     {
         let mut compositor = pane.compositor.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,19 +90,11 @@ pub fn shared(width: u32, height: u32) -> Result<Arc<Pane>, ScreenError> {
 /// an empty rectangle. A desktop that opens a window by itself is not a desktop:
 /// the relaunch that used to live here could not tell a close from a crash, so it
 /// brought back a window its viewer had just closed.
-fn watch_desktop(pane: &Pane, requests: std::sync::mpsc::Receiver<aixodia_wayland::desktop::App>) {
+fn watch_desktop(pane: &Pane, requests: std::sync::mpsc::Receiver<App>) {
     while let Ok(app) = requests.recv() {
-        // A browser that is already there is the answer to a click: a second one
-        // would share the profile and corrupt it.
-        if crate::launch::browser_running() {
-            tracing::info!(
-                "desktop: {} was clicked; that app is already open",
-                app.name()
-            );
-            continue;
+        match app {
+            App::Browser => crate::launch::launch_browser(pane.dir(), SOCKET),
         }
-        tracing::info!("desktop: {} was clicked; opening it", app.name());
-        crate::launch::launch_in_compositor("browser", pane.dir(), SOCKET);
     }
 }
 

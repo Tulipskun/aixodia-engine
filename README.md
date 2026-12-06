@@ -102,12 +102,20 @@ The operating system's `HOME` and `PATH` are used only for the local state
 directory and executable discovery. Runtime settings are read from Cloudflare
 Workers KV; relational and durable application data lives in D1.
 
-`~/.aixodia/screen.conf` is the one setting that belongs to the machine rather
-than the account: a line `fps=8` sets the display's frame-rate ceiling for every
-viewer that has not chosen one (clamped to 1–60). It is a file because the
-launcher unsets `AIXODIA_*` variables before it execs the engine, so an exported
-variable cannot reach a supervised engine. A phone that sends its own rate
-overrides it until the engine restarts.
+`~/.aixodia/screen.conf` holds settings for this machine. A line `fps=8` sets
+the default frame-rate ceiling (clamped to 1–60). A phone that sends its own
+rate overrides it until the engine restarts.
+
+On Screen startup and when you click **Browser**, the engine looks for an
+installed browser on its `PATH`. Chromium takes priority if present; the list
+also includes Chrome, Firefox, Brave, Edge, Vivaldi and Opera. To choose a
+browser, add `browser=google-chrome` or an absolute path such as
+`browser=/opt/my-browser/start` to `screen.conf`, then restart the engine.
+The value is one executable; use a wrapper if it needs custom arguments.
+The browser must be able to open a native Wayland window in Screen's compositor.
+Recognized Chromium and Firefox variants use their own Screen profiles in
+`~/.aixodia/browser-profiles/`. Existing `chromium` installations keep their
+current profile.
 
 Chat history, settings, run logs and handover state live in **D1**
 (`chat_sessions`, `chat_turns`, `system_state`, `runs`, `run_events`). Provider

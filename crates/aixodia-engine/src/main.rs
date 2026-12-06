@@ -355,17 +355,19 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     // The screen is a hub per process, like the terminal server: one display,
     // one capture, however many phones are looking at it.
     let screen = screen::ScreenHub::new(token.clone());
-    // The picture's rate can be chosen before any phone has an opinion. The
-    // launcher unsets every `AIXODIA_*` variable before it execs the engine, so
-    // the choice lives in a file beside the engine's other state rather than in
-    // the environment. A client that sends an fps still wins: this is the
-    // machine's default, not the phone's setting.
+    // The rate and browser are local settings. The launcher unsets every
+    // `AIXODIA_*` variable before starting the engine, so keep them beside its
+    // other state. A client can still override the default frame rate.
     {
         let file = std::env::var("AIXODIA_SCREEN_CONF")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| home_dir().join("screen.conf"));
+        let mut browser = None;
         match std::fs::read_to_string(&file) {
             Ok(text) => {
+                browser = screen_values(&text, "browser")
+                    .find(|value| !value.is_empty())
+                    .map(str::to_owned);
                 if let Some(fps) = screen_fps(&text) {
                     screen.set_fps(fps);
                     tracing::info!(
@@ -378,6 +380,7 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::warn!("screen: cannot read {}: {err}", file.display()),
         }
+        aixodia_screen::launch::configure_browser(browser, home_dir().join("browser-profiles"));
     }
     // The second door onto the display: a stock VNC viewer, on loopback, with no
     // password of its own. The app's own socket stays the faster path; this one
@@ -1101,18 +1104,16 @@ const SESSION_SCHEMA: &str = "1";
 /// DDL in `aixodia_goals::D1::ensure` changes.
 const GOALS_SCHEMA: &str = "1";
 
-/// The frame rate from a `screen.conf` body: `fps=` on a line of its own, `#`
-/// starting a comment, every other line ignored.
-///
-/// A typo is not fatal — an unreadable number leaves the engine's own default
-/// in place — because a settings file must never be able to take the picture
-/// down with it.
-fn screen_fps(text: &str) -> Option<u32> {
-    text.lines().find_map(|line| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let value = line.strip_prefix("fps=")?.trim();
-        value.parse().ok()
+/// Values from `screen.conf`, with `#` starting a comment.
+fn screen_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
+    text.lines().filter_map(move |line| {
+        let (name, value) = line.split('#').next()?.trim().split_once('=')?;
+        (name == key).then_some(value.trim())
     })
+}
+
+fn screen_fps(text: &str) -> Option<u32> {
+    screen_values(text, "fps").find_map(|value| value.parse().ok())
 }
 
 /// The engine's local state directory. The keeper records only its child
@@ -1145,7 +1146,7 @@ fn verify_wait(attempt: u32) -> std::time::Duration {
 
 #[cfg(test)]
 mod verify_tests {
-    use super::{screen_fps, verify_wait};
+    use super::{screen_fps, screen_values, verify_wait};
 
     /// The rate is read from its line, comments and blanks are ignored, and a
     /// missing or unreadable value leaves the default alone.
@@ -1156,6 +1157,16 @@ mod verify_tests {
         assert_eq!(screen_fps("quality=40\n"), None);
         assert_eq!(screen_fps("fps=lots\n"), None);
         assert_eq!(screen_fps(""), None);
+    }
+
+    #[test]
+    fn a_screen_conf_can_select_an_executable_with_spaces() {
+        let text = "# browser=chromium\nfps=8\nbrowser= /opt/My Browser/start # custom\n";
+        assert_eq!(screen_fps(text), Some(8));
+        assert_eq!(
+            screen_values(text, "browser").next(),
+            Some("/opt/My Browser/start")
+        );
     }
 
     /// The wait grows, and then it stays where it is: an attempt every thirty
