@@ -81,15 +81,15 @@ pub enum Object {
         /// is configured before it ever committed is being answered before it
         /// asked.
         configured: bool,
+        /// The client's declared window bounds, often set before its first
+        /// commit: no window record exists yet, so the geometry waits here for
+        /// reconcile to carry it across.
+        geometry: Option<(i32, i32, u32, u32)>,
     },
     XdgToplevel {
         xdg_surface: u32,
         title: String,
         app_id: String,
-        /// The client's declared window bounds, often set before its first
-        /// commit: no window record exists yet, so the geometry waits here for
-        /// reconcile to carry it across.
-        geometry: Option<(i32, i32, u32, u32)>,
     },
     XdgPopup {
         xdg_surface: u32,
@@ -567,6 +567,7 @@ impl State {
                         surface,
                         window: None,
                         configured: false,
+                        geometry: None,
                     },
                 );
             }
@@ -583,7 +584,6 @@ impl State {
                         xdg_surface: object,
                         title: String::new(),
                         app_id: String::new(),
-                        geometry: None,
                     },
                 );
             }
@@ -698,6 +698,31 @@ impl State {
                     }
                 }
             }
+            (Interface::XdgSurface, 3) => {
+                // set_window_geometry: the visible window's bounds, in surface
+                // coordinates, the client's shadow margin excluded. Chrome
+                // draws a margin into its buffer and says (16, 10, w, h) here.
+                // A client sets it before its first commit, when no window
+                // record exists yet, so the value waits on the xdg_surface
+                // object for reconcile to carry it across.
+                let mut args = Args::new(body);
+                let x = args.int();
+                let y = args.int();
+                let width = args.int();
+                let height = args.int();
+                if x >= 0 && y >= 0 && width > 0 && height > 0 {
+                    let geometry = Some((x, y, width as u32, height as u32));
+                    if let Some(Object::XdgSurface { geometry: slot, .. }) =
+                        self.clients[index].objects.get_mut(&object)
+                    {
+                        *slot = geometry;
+                        self.dirty = true;
+                    }
+                    if let Some(window) = self.window_of(index, object) {
+                        self.windows[window].geometry = geometry;
+                    }
+                }
+            }
             (Interface::XdgSurface, 0) => {
                 self.clients[index].objects.remove(&object);
             }
@@ -721,27 +746,6 @@ impl State {
                     self.clients[index].objects.get_mut(&object)
                 {
                     *slot = app_id;
-                }
-            }
-            (Interface::XdgToplevel, 14) => {
-                // set_window_geometry: the visible window's bounds, in surface
-                // coordinates, the client's shadow margin excluded.
-                let mut args = Args::new(body);
-                let x = args.int();
-                let y = args.int();
-                let width = args.int();
-                let height = args.int();
-                if x >= 0 && y >= 0 && width > 0 && height > 0 {
-                    let geometry = Some((x, y, width as u32, height as u32));
-                    if let Some(Object::XdgToplevel { geometry: slot, .. }) =
-                        self.clients[index].objects.get_mut(&object)
-                    {
-                        *slot = geometry;
-                        self.dirty = true;
-                    }
-                    if let Some(window) = self.toplevel_window(index, object) {
-                        self.windows[window].geometry = geometry;
-                    }
                 }
             }
             (Interface::XdgToplevel, 0) => {
@@ -1402,24 +1406,29 @@ impl State {
     /// app id across to it.
     pub fn reconcile(&mut self) {
         for index in 0..self.clients.len() {
-            let toplevels: Vec<(u32, String, String, Option<(i32, i32, u32, u32)>)> = self.clients
-                [index]
-                .objects
-                .values()
-                .filter_map(|object| match object {
-                    Object::XdgToplevel {
-                        xdg_surface,
-                        title,
-                        app_id,
-                        geometry,
-                    } => Some((*xdg_surface, title.clone(), app_id.clone(), *geometry)),
-                    _ => None,
-                })
-                .collect();
-            for (xdg_surface, title, app_id, geometry) in toplevels {
+            let toplevels: Vec<(u32, String, String)> = self.clients[index]
+            .objects
+            .values()
+            .filter_map(|object| match object {
+                Object::XdgToplevel {
+                    xdg_surface,
+                    title,
+                    app_id,
+                } => Some((*xdg_surface, title.clone(), app_id.clone())),
+                _ => None,
+            })
+            .collect();
+            for (xdg_surface, title, app_id) in toplevels {
                 let surface = match self.clients[index].objects.get(&xdg_surface) {
                     Some(Object::XdgSurface { surface, .. }) => *surface,
                     _ => continue,
+                };
+                // The client's declared window bounds ride on the xdg_surface
+                // object: they usually arrive before the first commit, when no
+                // window record exists to keep them.
+                let geometry = match self.clients[index].objects.get(&xdg_surface) {
+                    Some(Object::XdgSurface { geometry, .. }) => *geometry,
+                    _ => None,
                 };
                 match self.window_of(index, xdg_surface) {
                     Some(window) => {

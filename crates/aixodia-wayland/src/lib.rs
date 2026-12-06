@@ -529,7 +529,7 @@ mod tests {
         // exists, so the geometry has to wait on the toplevel object.
         request(
             &theirs,
-            Writer::new(9, 14).int(2).int(2).int(6).int(6).finish(),
+            Writer::new(8, 3).int(2).int(2).int(6).int(6).finish(),
         );
         settle(&mut compositor);
         request(&theirs, Writer::new(7, 6).finish());
