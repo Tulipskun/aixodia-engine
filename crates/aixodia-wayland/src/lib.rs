@@ -248,6 +248,15 @@ impl Compositor {
                 }
             }
         }
+        if let Some((client, surface)) = self.state.pointer.button_grab {
+            if client == index {
+                self.state.pointer.button_grab = None;
+                self.state.pointer.buttons_down = 0;
+                self.state.pointer.drag_source = None;
+            } else if client > index {
+                self.state.pointer.button_grab = Some((client - 1, surface));
+            }
+        }
         if let Some((client, _surface)) = self.state.pointer.over {
             if client >= index {
                 self.state.pointer.over = None;
@@ -686,6 +695,51 @@ mod tests {
         assert_eq!(
             compositor.state.pointer.button_grab, None,
             "the grab was released"
+        );
+    }
+
+    #[test]
+    fn a_native_drag_without_a_drop_target_ends_at_button_release() {
+        let (mut compositor, theirs) = with_input(128);
+        compositor.state.clients[0]
+            .objects
+            .insert(40, state::Object::DataDeviceManager(3));
+        request(&theirs, Writer::new(40, 0).uint(41).finish());
+        request(&theirs, Writer::new(40, 1).uint(42).object(5).finish());
+        settle(&mut compositor);
+
+        compositor.pointer_motion(10.0, 10.0).unwrap();
+        compositor.pointer_button(0x110, true).unwrap();
+        let mut press_serial = None;
+        while let Some((object, opcode, body)) = next_message(&theirs) {
+            if (object, opcode) == (20, 3) {
+                press_serial = Some(Args::new(&body).uint());
+            }
+        }
+        request(
+            &theirs,
+            Writer::new(42, 0)
+                .object(41)
+                .object(7)
+                .object(0)
+                .uint(press_serial.expect("the pointer button was pressed"))
+                .finish(),
+        );
+        settle(&mut compositor);
+        assert!(next_message(&theirs).is_none(), "the drag is still held");
+
+        compositor.pointer_button(0x110, false).unwrap();
+        assert_eq!(next_message(&theirs), Some((41, 2, Vec::new())));
+        let (pointer, opcode, release) = next_message(&theirs).expect("button release");
+        assert_eq!((pointer, opcode), (20, 3));
+        assert_eq!(release[12..], 0u32.to_le_bytes());
+        assert_eq!(next_message(&theirs), Some((20, 5, Vec::new())));
+
+        request(&theirs, Writer::new(41, 1).finish());
+        settle(&mut compositor);
+        assert_eq!(
+            next_message(&theirs),
+            Some((1, 1, 41u32.to_le_bytes().to_vec()))
         );
     }
 

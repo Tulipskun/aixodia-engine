@@ -49,9 +49,9 @@ pub enum Object {
     Keyboard,
     Touch,
     Output,
-    DataDeviceManager,
+    DataDeviceManager(u32),
     DataDevice,
-    DataSource,
+    DataSource(u32),
     XdgWmBase,
     Positioner(Positioner),
     XdgSurface {
@@ -114,9 +114,9 @@ impl Object {
             Self::Keyboard => Interface::Keyboard,
             Self::Touch => Interface::Touch,
             Self::Output => Interface::Output,
-            Self::DataDeviceManager => Interface::DataDeviceManager,
+            Self::DataDeviceManager(_) => Interface::DataDeviceManager,
             Self::DataDevice => Interface::DataDevice,
-            Self::DataSource => Interface::DataSource,
+            Self::DataSource(_) => Interface::DataSource,
             Self::XdgWmBase => Interface::XdgWmBase,
             Self::Positioner(_) => Interface::Positioner,
             Self::XdgSurface { .. } => Interface::XdgSurface,
@@ -208,6 +208,9 @@ pub struct Pointer {
     /// rest of the drag.
     pub button_grab: Option<(usize, u32)>,
     pub buttons_down: u32,
+    button_grab_serial: u32,
+    /// A data source started during the current implicit grab.
+    pub(crate) drag_source: Option<u32>,
     /// The cursor the client under the pointer asked us to draw.
     pub cursor: Option<PointerCursor>,
 }
@@ -734,18 +737,63 @@ impl State {
             }
             (Interface::DataDeviceManager, 0) => {
                 let source = Args::new(body).new_id();
-                self.insert(index, source, Object::DataSource);
+                if let Some(Object::DataDeviceManager(version)) =
+                    self.clients[index].objects.get(&object)
+                {
+                    self.insert(index, source, Object::DataSource(*version));
+                }
             }
             (Interface::DataDeviceManager, 1) => {
                 let device = Args::new(body).new_id();
                 self.insert(index, device, Object::DataDevice);
             }
+            (Interface::DataDevice, 0) => self.start_drag(index, body),
+            (Interface::DataSource, 1) => {
+                if self
+                    .pointer
+                    .button_grab
+                    .is_some_and(|(client, _)| client == index)
+                    && self.pointer.drag_source == Some(object)
+                {
+                    self.pointer.drag_source = None;
+                }
+                self.delete_id(index, object)?;
+            }
+            (Interface::DataDevice, 2) => self.delete_id(index, object)?,
             // Everything else — a region's shape, a data source's offers, a
             // keyboard release — is either not this compositor's business or was
             // answered when the object was created.
             (interface, opcode) => {
                 tracing::trace!("wayland: {} request {opcode} ignored", interface.name());
             }
+        }
+        Ok(())
+    }
+
+    fn start_drag(&mut self, index: usize, body: &[u8]) {
+        let mut args = Args::new(body);
+        let source = args.object();
+        let origin = args.object();
+        let _icon = args.object();
+        let serial = args.uint();
+        if self.pointer.button_grab == Some((index, origin))
+            && self.pointer.button_grab_serial == serial
+            && self.pointer.buttons_down.is_power_of_two()
+            && self.pointer.drag_source.is_none()
+            && matches!(
+                self.clients[index].objects.get(&source),
+                Some(Object::DataSource(3..))
+            )
+        {
+            self.pointer.drag_source = Some(source);
+        }
+    }
+
+    fn cancel_drag(&mut self, client: usize) -> std::io::Result<()> {
+        if let Some(source) = self.pointer.drag_source.take() {
+            // We don't advertise drop offers. Tell the source the drag ended
+            // without a target before delivering any ordinary button events.
+            self.send(client, Writer::new(source, 2).finish())?;
         }
         Ok(())
     }
@@ -757,7 +805,7 @@ impl State {
         index: usize,
         name: u32,
         interface: &str,
-        _version: u32,
+        version: u32,
         id: u32,
     ) -> std::io::Result<()> {
         let object = match interface {
@@ -765,7 +813,7 @@ impl State {
             "wl_shm" => Object::Shm,
             "wl_seat" => Object::Seat,
             "wl_output" => Object::Output,
-            "wl_data_device_manager" => Object::DataDeviceManager,
+            "wl_data_device_manager" => Object::DataDeviceManager(version),
             "xdg_wm_base" => Object::XdgWmBase,
             "wl_subcompositor" => Object::Subcompositor,
             "zwp_text_input_manager_v3" => Object::TextInputManager,
@@ -827,6 +875,11 @@ impl State {
     ) -> std::io::Result<()> {
         match opcode {
             0 => {
+                if self.pointer.button_grab == Some((index, object)) {
+                    self.pointer.button_grab = None;
+                    self.pointer.buttons_down = 0;
+                    self.cancel_drag(index)?;
+                }
                 self.clients[index].objects.remove(&object);
                 // A surface that is gone takes its window, its popup and its
                 // keyboard with it. Left behind, they are records of a window
@@ -1181,6 +1234,14 @@ impl State {
 
     fn insert(&mut self, index: usize, id: u32, object: Object) {
         self.clients[index].objects.insert(id, object);
+    }
+
+    fn delete_id(&mut self, index: usize, id: u32) -> std::io::Result<()> {
+        self.clients[index].objects.remove(&id);
+        self.send(
+            index,
+            Writer::new(crate::server::DISPLAY_ID, 1).uint(id).finish(),
+        )
     }
 
     fn send(&mut self, index: usize, writer: Writer) -> std::io::Result<()> {
@@ -1847,12 +1908,13 @@ impl State {
         // An implicit grab starts on the first press, on whichever surface the
         // pointer was over. The button event, every motion until release and the
         // release itself all belong to that one surface.
-        let (client, surface) = if pressed {
+        let first_press = pressed && self.pointer.buttons_down == 0;
+        let (client, _) = if pressed {
             let target = self
                 .pointer
                 .over
                 .ok_or(std::io::Error::other("no pointer focus"))?;
-            if self.pointer.buttons_down == 0 {
+            if first_press {
                 self.pointer.button_grab = Some(target);
             }
             self.pointer.buttons_down |= 1u32 << (button & 0x1f);
@@ -1865,6 +1927,7 @@ impl State {
                 .ok_or(std::io::Error::other("no button held"))?;
             if self.pointer.buttons_down == 0 {
                 self.pointer.button_grab = None;
+                self.cancel_drag(target.0)?;
             }
             target
         };
@@ -1872,6 +1935,9 @@ impl State {
             return Ok(());
         };
         let serial = self.next_serial();
+        if first_press {
+            self.pointer.button_grab_serial = serial;
+        }
         self.send(
             client,
             Writer::new(pointer, 3)
