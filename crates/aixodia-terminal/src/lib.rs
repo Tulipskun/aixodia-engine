@@ -95,7 +95,7 @@ impl Shell {
             Shell::Direct(pty) => pty.read(buf),
             // A holder reports nothing when it has nothing to say, which is the
             // same thing `WouldBlock` means to the caller.
-            Shell::Held(h) => Ok(0),
+            Shell::Held(_) => Ok(0),
         }
     }
 

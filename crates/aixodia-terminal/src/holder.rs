@@ -49,7 +49,7 @@ pub const KIND_EXIT: u8 = b'x';
 /// prompt. The holder reads every byte from the beginning of the shell's life,
 /// so its tracker is the one thing that never forgets; the engine folds the
 /// frame into its own tracker and re-announces the modes on every attach.
-const KIND_MODES: u8 = b'm';
+pub const KIND_MODES: u8 = b'm';
 
 /// Where holder sockets and pid files live.
 ///
