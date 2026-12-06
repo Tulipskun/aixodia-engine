@@ -1407,17 +1407,17 @@ impl State {
     pub fn reconcile(&mut self) {
         for index in 0..self.clients.len() {
             let toplevels: Vec<(u32, String, String)> = self.clients[index]
-            .objects
-            .values()
-            .filter_map(|object| match object {
-                Object::XdgToplevel {
-                    xdg_surface,
-                    title,
-                    app_id,
-                } => Some((*xdg_surface, title.clone(), app_id.clone())),
-                _ => None,
-            })
-            .collect();
+                .objects
+                .values()
+                .filter_map(|object| match object {
+                    Object::XdgToplevel {
+                        xdg_surface,
+                        title,
+                        app_id,
+                    } => Some((*xdg_surface, title.clone(), app_id.clone())),
+                    _ => None,
+                })
+                .collect();
             for (xdg_surface, title, app_id) in toplevels {
                 let surface = match self.clients[index].objects.get(&xdg_surface) {
                     Some(Object::XdgSurface { surface, .. }) => *surface,
