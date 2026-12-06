@@ -39,7 +39,7 @@ pub struct Frame {
 /// and 5 are the vertical wheel, 6 and 7 the horizontal one. A wheel notch is a
 /// press and a release of one of those, which is how both protocols report
 /// scrolling — including sideways, which a two-finger drag needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Button {
     Left,
     Middle,

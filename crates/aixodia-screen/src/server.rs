@@ -11,7 +11,8 @@
 //! for the first one's setup. Only one capture runs at a time — see
 //! [`ScreenHub::capture`].
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -355,6 +356,62 @@ fn button_from(name: &str) -> Button {
     }
 }
 
+struct ScreenInput {
+    events: Events,
+    /// The viewer that last pressed each button on the shared pointer.
+    button_owners: HashMap<Button, u64>,
+}
+
+impl ScreenInput {
+    fn new(pane: Arc<wayland::Pane>) -> Self {
+        Self {
+            events: Events::new(pane),
+            button_owners: HashMap::new(),
+        }
+    }
+
+    fn button(&mut self, viewer: u64, button: Button, pressed: bool) {
+        if pressed {
+            self.button_owners.insert(button, viewer);
+        } else if self
+            .button_owners
+            .get(&button)
+            .is_some_and(|&owner| owner != viewer)
+        {
+            return;
+        } else {
+            self.button_owners.remove(&button);
+        }
+        self.events.button(button, pressed);
+    }
+
+    fn release_buttons(&mut self, viewer: u64) {
+        self.button_owners.retain(|&button, owner| {
+            if *owner != viewer {
+                return true;
+            }
+            self.events.button(button, false);
+            false
+        });
+    }
+}
+
+/// Lives with the socket reader so a lost connection releases its own buttons
+/// even if writing the last picture failed and the reader had to be cancelled.
+struct ViewerInput {
+    hub: Arc<ScreenHub>,
+    id: u64,
+}
+
+impl Drop for ViewerInput {
+    fn drop(&mut self) {
+        let mut guard = self.hub.input.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(input) = guard.as_mut() {
+            input.release_buttons(self.id);
+        }
+    }
+}
+
 /// The shared state behind the screen socket.
 pub struct ScreenHub {
     /// The engine's master token, so the ticket endpoint can refuse a caller
@@ -367,7 +424,8 @@ pub struct ScreenHub {
     ///
     /// Never held while a frame is being read, which is the whole point: an
     /// event that had to wait behind a grab arrived in jerks.
-    input: Arc<Mutex<Option<Events>>>,
+    input: Arc<Mutex<Option<ScreenInput>>>,
+    next_viewer_id: AtomicU64,
     /// How many clients are watching.
     ///
     /// The capture loop must run exactly while somebody is looking and stop
@@ -395,6 +453,7 @@ impl ScreenHub {
             settings: Mutex::new(Settings::default()),
             screen: Mutex::new(None),
             input: Arc::new(Mutex::new(None)),
+            next_viewer_id: AtomicU64::new(0),
             viewers: Mutex::new(CaptureViewers::default()),
             keyframe_wanted: AtomicBool::new(false),
             frames,
@@ -514,7 +573,7 @@ impl ScreenHub {
         std::env::set_var("WAYLAND_DISPLAY", crate::wayland::SOCKET);
         let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
         if input.is_none() {
-            *input = Some(Events::new(pane));
+            *input = Some(ScreenInput::new(pane));
         }
         Ok(())
     }
@@ -540,7 +599,7 @@ impl ScreenHub {
                 let pane = pane::open(settings.width, settings.height).map(|panes| panes.source)?;
                 let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
                 if input.is_none() {
-                    *input = Some(Events::new(Arc::clone(&pane)));
+                    *input = Some(ScreenInput::new(Arc::clone(&pane)));
                 }
                 *guard = Some(pane);
             }
@@ -695,7 +754,7 @@ impl ScreenHub {
         // is held for the whole of a grab, so asking it where the pointer is on
         // every frame made the frame wait for the previous frame.
         let guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
-        let input = guard.as_ref()?;
+        let input = &guard.as_ref()?.events;
         let (x, y) = input.pointer_position()?;
         let (full_w, full_h) = input.display_size();
         if full_w == 0 || full_h == 0 {
@@ -715,7 +774,7 @@ impl ScreenHub {
         // capture handle is held for the whole of a grab, and a cursor is not
         // worth waiting thirteen milliseconds for.
         let guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref()?.cursor_shape()
+        guard.as_ref()?.events.cursor_shape()
     }
 
     /// Tells the clients when the pointer's cursor changes.
@@ -784,7 +843,7 @@ impl ScreenHub {
     }
 
     /// Applies one client message to the display.
-    fn apply(&self, message: ClientMessage) {
+    fn apply(&self, viewer: u64, message: ClientMessage) {
         if matches!(message, ClientMessage::Settings { .. }) {
             self.update(&message);
             return;
@@ -799,7 +858,7 @@ impl ScreenHub {
         // so a grab already in progress cannot hold this event up.
         let (captured_w, captured_h) = match self.input.lock() {
             Ok(guard) => match guard.as_ref() {
-                Some(input) => input.display_size(),
+                Some(input) => input.events.display_size(),
                 None => (0, 0),
             },
             Err(_) => (0, 0),
@@ -852,34 +911,33 @@ impl ScreenHub {
             // Off the async runtime entirely: a blocking walk belongs on a
             // blocking thread, not one of the few that serve every socket.
             tokio::task::spawn_blocking(move || {
-                let guard = input.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(input) = guard.as_ref() else { return };
-                input.move_pointer(sx, sy);
-                input.button(button, true);
+                let mut guard = input.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(input) = guard.as_mut() else { return };
+                input.events.move_pointer(sx, sy);
+                input.button(viewer, button, true);
                 for (x, y) in planned {
-                    input.move_pointer(x, y);
+                    input.events.move_pointer(x, y);
                     std::thread::sleep(Duration::from_millis(16));
                 }
-                input.button(button, false);
+                input.button(viewer, button, false);
             });
             return;
         }
 
-        // Mutable because typing holds the clipboard, which is state here.
         let mut guard = self.input.lock().unwrap_or_else(|e| e.into_inner());
         let Some(input) = guard.as_mut() else { return };
         match message {
-            ClientMessage::Move { x, y } => input.move_pointer(to_x(x), to_y(y)),
+            ClientMessage::Move { x, y } => input.events.move_pointer(to_x(x), to_y(y)),
             ClientMessage::Down { x, y, button } => {
-                input.move_pointer(to_x(x), to_y(y));
-                input.button(button_from(&button), true);
+                input.events.move_pointer(to_x(x), to_y(y));
+                input.button(viewer, button_from(&button), true);
             }
             ClientMessage::Up { x, y, button } => {
-                input.move_pointer(to_x(x), to_y(y));
-                input.button(button_from(&button), false);
+                input.events.move_pointer(to_x(x), to_y(y));
+                input.button(viewer, button_from(&button), false);
             }
             ClientMessage::Wheel { x, y, delta, axis } => {
-                input.move_pointer(to_x(x), to_y(y));
+                input.events.move_pointer(to_x(x), to_y(y));
                 let button = match (axis, delta > 0) {
                     (Scroll::Vertical, true) => Button::WheelDown,
                     (Scroll::Vertical, false) => Button::WheelUp,
@@ -887,15 +945,15 @@ impl ScreenHub {
                     (Scroll::Horizontal, false) => Button::WheelLeft,
                 };
                 for _ in 0..delta.unsigned_abs().min(10) {
-                    input.button(button, true);
-                    input.button(button, false);
+                    input.events.button(button, true);
+                    input.events.button(button, false);
                 }
             }
-            ClientMessage::Key { keysym, mods } => input.key(&keysym, &mods),
+            ClientMessage::Key { keysym, mods } => input.events.key(&keysym, &mods),
             // A screen of text is not a keystroke race: the whole string is
             // typed here, one character at a time, and a character the keymap
             // cannot name is dropped rather than guessed at.
-            ClientMessage::Text { text } => input.type_text(&text),
+            ClientMessage::Text { text } => input.events.type_text(&text),
             ClientMessage::Drag { .. } => unreachable!("handled above, on its own thread"),
             // Nothing to do to the display; the loop picks the request up.
             ClientMessage::Settings { .. } | ClientMessage::RequestKeyframe => {}
@@ -1087,13 +1145,16 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     // because sixty small messages sat behind a few hundred kilobytes of frames
     // in the same task. A mouse cannot be slower than the picture it moves on.
     let (mut sink, mut source) = socket.split();
-    let input_hub = Arc::clone(&hub);
+    let viewer = ViewerInput {
+        hub: Arc::clone(&hub),
+        id: hub.next_viewer_id.fetch_add(1, Ordering::Relaxed),
+    };
     let mut input_task = tokio::spawn(async move {
         while let Some(message) = source.next().await {
             let Ok(message) = message else { break };
             match message {
                 Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
-                    Ok(parsed) => input_hub.apply(parsed),
+                    Ok(parsed) => viewer.hub.apply(viewer.id, parsed),
                     Err(err) => tracing::debug!(%err, "screen: unreadable input"),
                 },
                 Message::Binary(_) => {}
@@ -1528,9 +1589,9 @@ mod codec_choice {
     fn a_keyframe_request_is_counted_once_however_often_asked() {
         let hub = ScreenHub::new("test-token");
         assert!(!hub.keyframe_wanted.load(Ordering::SeqCst));
-        hub.apply(ClientMessage::RequestKeyframe);
-        hub.apply(ClientMessage::RequestKeyframe);
-        hub.apply(ClientMessage::RequestKeyframe);
+        hub.apply(0, ClientMessage::RequestKeyframe);
+        hub.apply(0, ClientMessage::RequestKeyframe);
+        hub.apply(0, ClientMessage::RequestKeyframe);
         // The loop takes the flag; three requests are still one keyframe.
         assert!(hub.keyframe_wanted.swap(false, Ordering::SeqCst));
         assert!(!hub.keyframe_wanted.load(Ordering::SeqCst));
@@ -1567,7 +1628,7 @@ mod codec_choice {
             .unwrap();
         assert_eq!(received_frame(&mut frames).0["keyframe"], false);
 
-        hub.apply(ClientMessage::RequestKeyframe);
+        hub.apply(0, ClientMessage::RequestKeyframe);
         hub.publish_frame(&pixels, width, height, &mut state)
             .unwrap();
         let (header, unit) = received_frame(&mut frames);
