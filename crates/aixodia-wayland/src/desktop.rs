@@ -340,7 +340,43 @@ pub fn draw_bar(frame: &mut [u32], width: u32, height: u32, titles: &[&str], fro
 }
 
 /// A window's title, cut to the letters a button can hold.
+/// A browser tacks its own name onto every window title, and the name is no
+/// use on a button: "about:blank - Google Chrome" is about the page, and the
+/// suffix is what pushed the label past its button and cut it mid-word.
+const BROWSER_TITLE_SUFFIXES: [&str; 9] = [
+    "Google Chrome",
+    "Chromium",
+    "Mozilla Firefox",
+    "Firefox",
+    "Microsoft Edge",
+    "Brave",
+    "Vivaldi",
+    "Opera",
+    "LibreWolf",
+];
+
 fn short_title(title: &str, room: i32) -> String {
+    let mut title = title;
+    for suffix in BROWSER_TITLE_SUFFIXES {
+        if let Some(stripped) = title.strip_suffix(suffix) {
+            let stripped = stripped.trim_end();
+            match stripped.strip_suffix('-') {
+                Some(without_dash) => {
+                    let without_dash = without_dash.trim_end();
+                    if !without_dash.is_empty() {
+                        title = without_dash;
+                    }
+                    // A window whose whole title was the browser's name keeps it.
+                }
+                None => {
+                    if !stripped.is_empty() {
+                        title = stripped;
+                    }
+                }
+            }
+            break;
+        }
+    }
     let keep = (room / (GLYPH_WIDTH + GLYPH_GAP)).max(1) as usize;
     let mut out: String = title
         .chars()
@@ -562,6 +598,17 @@ fn text(frame: &mut [u32], width: u32, x: i32, y: i32, what: &str, scale: i32, c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_s_own_name_is_not_the_label_of_its_page() {
+        // The title Chrome reports carries the program's name after the page's;
+        // the button is about the page, and the suffix is what cut the label
+        // mid-word.
+        assert_eq!(short_title("about:blank - Google Chrome", 144), "ABOUTBLANK");
+        assert_eq!(short_title("Untitled - Google Chrome", 144), "UNTITLED");
+        // A title that is nothing but the browser's name keeps it whole.
+        assert_eq!(short_title("Google Chrome", 144), "GOOGLECHROME");
+    }
 
     #[test]
     fn the_tiles_are_on_the_desktop_and_the_desktop_is_not_a_tile() {
