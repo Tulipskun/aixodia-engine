@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::modes::ModeTracker;
 use crate::pty::{process_alive, Pty};
 
 /// How much output a holder keeps for a client that has not attached yet.
@@ -40,6 +41,14 @@ const KIND_KICK: u8 = b'k';
 /// End the shell, and with it the holder.
 const KIND_END: u8 = b'e';
 pub const KIND_EXIT: u8 = b'x';
+/// The terminal modes the shell's program has left on, sent once per connect.
+///
+/// A TUI announces its modes once, when it starts. A ring rotates, so an engine
+/// that only replays bytes can attach years of output later knowing nothing —
+/// and a phone that learns no modes treats a full-screen program as a plain
+/// prompt. The holder reads every byte from the beginning of the shell's life,
+/// so its tracker is the one thing that never forgets; the engine folds the
+/// frame into its own tracker and re-announces the modes on every attach.
 
 /// Where holder sockets and pid files live.
 ///
@@ -192,6 +201,7 @@ pub fn run(id: &str, shell: &str, cols: u16, rows: u16, dir: Option<&str>) -> Io
     let _ = std::fs::write(socket_path(id).with_extension("pid"), pty.pid().to_string());
     let pty = Arc::new(pty);
     let ring = Arc::new(Mutex::new(Ring::new()));
+    let tracker = Arc::new(Mutex::new(ModeTracker::new()));
     let dead = Arc::new(AtomicBool::new(false));
 
     // One reader for the whole life of the shell. Output goes into the ring
@@ -199,6 +209,7 @@ pub fn run(id: &str, shell: &str, cols: u16, rows: u16, dir: Option<&str>) -> Io
     // is one, so a reconnect loses nothing it could have shown.
     let reader_pty = pty.clone();
     let reader_ring = ring.clone();
+    let reader_tracker = tracker.clone();
     let reader_dead = dead.clone();
     let attached: Arc<Mutex<Option<Attached>>> = Arc::new(Mutex::new(None));
     let writer = attached.clone();
@@ -233,6 +244,10 @@ pub fn run(id: &str, shell: &str, cols: u16, rows: u16, dir: Option<&str>) -> Io
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(bytes);
+                    reader_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .scan(bytes);
                     let mut slot = writer.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(att) = slot.as_mut() {
                         if frame(&mut att.stream, KIND_OUTPUT, bytes).is_err() {
@@ -262,10 +277,11 @@ pub fn run(id: &str, shell: &str, cols: u16, rows: u16, dir: Option<&str>) -> Io
         // and the accept loop cannot wait for it.
         let pty = pty.clone();
         let ring = ring.clone();
+        let tracker = tracker.clone();
         let attached = attached.clone();
         let dead = dead.clone();
         std::thread::spawn(move || {
-            let _ = serve(stream, mine, &pty, &ring, &attached, &dead);
+            let _ = serve(stream, mine, &pty, &ring, &tracker, &attached, &dead);
         });
     }
     let _ = std::fs::remove_file(&path);
@@ -278,6 +294,7 @@ fn serve(
     mine: u64,
     pty: &Arc<Pty>,
     ring: &Arc<Mutex<Ring>>,
+    tracker: &Arc<Mutex<ModeTracker>>,
     attached: &Arc<Mutex<Option<Attached>>>,
     dead: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -291,6 +308,13 @@ fn serve(
         // about the order, which is still in the socket to be read below; ending
         // the connection here is what left closed tabs' shells running.
         let _ = frame(&mut out, KIND_OUTPUT, &replay);
+    }
+    // Then the modes the shell's program left on, whatever the ring kept: the
+    // tracker has seen every byte since the shell started, so this is where a
+    // restarted engine learns that its full-screen programs are still mounted.
+    let modes = tracker.lock().unwrap_or_else(|e| e.into_inner()).replay();
+    if !modes.is_empty() {
+        let _ = frame(&mut out, KIND_MODES, &modes);
     }
     if dead.load(Ordering::SeqCst) {
         let _ = frame(&mut out, KIND_EXIT, &pty.exit_code().to_le_bytes());

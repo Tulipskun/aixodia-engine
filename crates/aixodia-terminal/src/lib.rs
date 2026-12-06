@@ -619,11 +619,13 @@ impl Server {
         });
     }
 
-    /// Reads the frames a holder sends: the shell's output, and its exit.
+    /// Reads the frames a holder sends: the shell's output, the modes its
+    /// programs left on, and its exit.
     ///
     /// A holder replays what its ring kept before it serves the first frame, so
     /// the output produced while no engine was connected arrives here as if it
-    /// had just been written.
+    /// had just been written. The modes frame follows it, and covers what the
+    /// ring no longer holds.
     fn spawn_holder_reader(self: &Arc<Self>, session: Arc<Session>, held: Arc<holder::Holder>) {
         std::thread::spawn(move || {
             loop {
@@ -654,6 +656,20 @@ impl Server {
                             .unwrap_or(-1);
                         held.set_exit_code(code);
                         break;
+                    }
+                    Ok(Some((holder::KIND_MODES, payload))) => {
+                        // The holder's own tracker, which has seen the shell
+                        // since its first byte, handing over the modes a
+                        // program left on. Scanning the announcement into the
+                        // session's tracker arms every future attach replay
+                        // with them.
+                        if !payload.is_empty() {
+                            session
+                                .modes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .scan(&payload);
+                        }
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => std::thread::sleep(Duration::from_millis(5)),
