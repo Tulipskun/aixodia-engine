@@ -239,6 +239,7 @@ impl Compositor {
                     surface,
                     window,
                     configured: _,
+                    geometry: _,
                 } = object
                 {
                     *window = windows
