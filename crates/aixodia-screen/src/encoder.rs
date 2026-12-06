@@ -175,11 +175,14 @@ pub struct H264Encoder {
     encoder: openh264::encoder::Encoder,
     width: u32,
     height: u32,
-    /// Kept as a field so a frame's pixels are not gathered twice.
-    #[allow(dead_code)]
-    packed: Vec<u8>,
+    started: bool,
     /// The YUV frame, kept between frames so its buffers are reused.
     yuv: openh264::formats::YUVBuffer,
+}
+
+pub(crate) struct H264AccessUnit {
+    pub payload: Vec<u8>,
+    pub keyframe: bool,
 }
 
 impl H264Encoder {
@@ -196,7 +199,7 @@ impl H264Encoder {
             encoder,
             width,
             height,
-            packed: Vec::new(),
+            started: false,
             yuv: openh264::formats::YUVBuffer::new(width as usize, height as usize),
         })
     }
@@ -207,6 +210,14 @@ impl H264Encoder {
 
     /// Encodes one frame of BGRX pixels into an H.264 access unit.
     pub fn encode(&mut self, bgrx: &[u8]) -> Result<Vec<u8>, String> {
+        self.encode_frame(bgrx, false).map(|unit| unit.payload)
+    }
+
+    pub(crate) fn encode_frame(
+        &mut self,
+        bgrx: &[u8],
+        force_keyframe: bool,
+    ) -> Result<H264AccessUnit, String> {
         let pixels = (self.width as usize) * (self.height as usize);
         if bgrx.len() < pixels * 4 {
             return Err("frame is smaller than its size claims".to_string());
@@ -220,11 +231,19 @@ impl H264Encoder {
         // Colour conversion is one call; doing it by hand would duplicate the
         // library's own and gain nothing.
         self.yuv.read_rgb(source);
+        // OpenH264 initializes on the first encode, which already starts with an IDR.
+        if force_keyframe && self.started {
+            self.encoder.force_intra_frame();
+        }
         let bitstream = self
             .encoder
             .encode(&self.yuv)
             .map_err(|e| format!("h264 encode: {e}"))?;
-        Ok(bitstream.to_vec())
+        self.started = true;
+        Ok(H264AccessUnit {
+            payload: bitstream.to_vec(),
+            keyframe: bitstream.frame_type() == openh264::encoder::FrameType::IDR,
+        })
     }
 }
 

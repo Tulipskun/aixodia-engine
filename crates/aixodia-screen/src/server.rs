@@ -11,7 +11,7 @@
 //! for the first one's setup. Only one capture runs at a time — see
 //! [`ScreenHub::capture`].
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,9 +59,8 @@ const CURSOR_POLL_MS: u128 = 120;
 
 /// How many encoded frames may pass before a keyframe is forced.
 ///
-/// Half a second at the common frame rate: short enough that a viewer joining
-/// mid-stream starts seeing a picture almost at once, long enough that the cost
-/// of a keyframe does not dominate the bitrate.
+/// A fallback for viewers that miss a requested keyframe, without spending
+/// most of the bitrate on full pictures.
 const KEYFRAME_EVERY: u32 = 30;
 
 /// How the picture is compressed on the wire.
@@ -124,8 +123,6 @@ impl Settings {
 /// the video path an encoder. Both live here so the loop owns them and they are
 /// dropped when the capture stops.
 struct FrameState {
-    /// Set on the first frame, which has nothing to compare against.
-    force_all: bool,
     /// The previous frame, for the tile path.
     previous: Vec<u8>,
     /// The encoder, for the video path.
@@ -157,7 +154,6 @@ struct FrameState {
 impl FrameState {
     fn new() -> Self {
         Self {
-            force_all: true,
             previous: Vec::new(),
             h264: None,
             h264_keyframe_due: true,
@@ -167,6 +163,35 @@ impl FrameState {
             frame_height: 0,
             since_keyframe: 0,
         }
+    }
+}
+
+/// The count and the capture task's ownership change under the same lock.
+/// A viewer arriving during the last tick reuses that task; two tasks would
+/// interleave frames from different H.264 encoders on the same stream.
+#[derive(Default)]
+struct CaptureViewers {
+    count: usize,
+    running: bool,
+}
+
+impl CaptureViewers {
+    fn join(&mut self) -> bool {
+        self.count += 1;
+        let start_capture = !self.running;
+        self.running = true;
+        start_capture
+    }
+
+    fn leave(&mut self) {
+        self.count -= 1;
+    }
+
+    fn should_capture(&mut self) -> bool {
+        if self.count == 0 {
+            self.running = false;
+        }
+        self.running
     }
 }
 
@@ -350,7 +375,7 @@ pub struct ScreenHub {
     /// false whenever the connection that happened to start the loop left —
     /// even with other clients still connected — which stopped the capture for
     /// everybody and left those clients with a frozen picture after two frames.
-    viewers: AtomicUsize,
+    viewers: Mutex<CaptureViewers>,
     /// Set when a client asks for a frame it can start from. The loop clears it
     /// after honouring it, so a request costs one keyframe however many clients
     /// made it at once.
@@ -370,7 +395,7 @@ impl ScreenHub {
             settings: Mutex::new(Settings::default()),
             screen: Mutex::new(None),
             input: Arc::new(Mutex::new(None)),
-            viewers: AtomicUsize::new(0),
+            viewers: Mutex::new(CaptureViewers::default()),
             keyframe_wanted: AtomicBool::new(false),
             frames,
             sequence: AtomicU32::new(0),
@@ -494,20 +519,12 @@ impl ScreenHub {
         Ok(())
     }
 
-    /// Runs one frame: capture, diff, encode, publish. Returns how many tiles
-    /// went out, which the loop uses to decide how long to wait.
     /// Captures a frame and sends it in whichever compression is set.
     ///
     /// JPEG keeps a baseline to diff against; H.264 keeps an encoder, because
     /// the compression of a frame depends on the frames before it. Both are held
     /// by the loop rather than the hub, so they die with the capture.
     fn publish(&self, state: &mut FrameState) -> Result<usize, String> {
-        // A client asking to start over gets a frame that stands on its own, and
-        // the request is cleared here so it is answered once.
-        if self.keyframe_wanted.swap(false, Ordering::SeqCst) {
-            state.h264_keyframe_due = true;
-            state.force_all = true;
-        }
         // The screen lock is held only while the pixels are read; encoding and
         // sending happen without it so a slow client cannot stall the capture.
         let (frame, width, height) = {
@@ -531,23 +548,33 @@ impl ScreenHub {
             let frame = screen.frame().map_err(|e| e.to_string())?;
             (frame.pixels, frame.width, frame.height)
         };
+        self.publish_frame(&frame, width, height, state)
+    }
 
-        let settings = self.settings_now();
+    fn publish_frame(
+        &self,
+        frame: &[u8],
+        width: u32,
+        height: u32,
+        state: &mut FrameState,
+    ) -> Result<usize, String> {
+        let keyframe_wanted = self.keyframe_wanted.swap(false, Ordering::SeqCst);
+        let resized = (state.frame_width, state.frame_height) != (width, height);
         // Remembered so the cursor's own message can be said in the same pixels
         // as the picture this client is looking at.
         state.frame_width = width;
         state.frame_height = height;
-        if settings.codec == Codec::H264 {
-            return self.send_h264(&frame, width, height, state);
+        if self.settings_now().codec == Codec::H264 {
+            state.h264_keyframe_due |= keyframe_wanted;
+            return self.send_h264(frame, width, height, state);
         }
 
-        if state.previous.len() != frame.len() {
-            state.previous.clear();
-            state.previous.resize(frame.len(), 0);
-            // A new size means there is nothing to compare against.
-            return self.send_tiles(&frame, width, height, state.force_all, &mut state.previous);
-        }
-        self.send_tiles(&frame, width, height, state.force_all, &mut state.previous)
+        // Clients discarded their tile bitmaps while watching H.264. Even an
+        // unchanged desktop needs a full JPEG frame when switching back.
+        let switched_to_jpeg = state.h264.take().is_some();
+        let force_all = keyframe_wanted || resized || switched_to_jpeg;
+        state.previous.resize(frame.len(), 0);
+        self.send_tiles(frame, width, height, force_all, &mut state.previous)
     }
 
     /// Sends one frame as an H.264 access unit.
@@ -570,26 +597,21 @@ impl ScreenHub {
         };
         if needs_encoder {
             state.h264 = Some(H264Encoder::new(width, height)?);
+            state.h264_keyframe_due = true;
         }
         let encoder = state.h264.as_mut().expect("an encoder was just built");
-        let payload = encoder.encode(frame)?;
+        let force_keyframe = state.h264_keyframe_due || state.since_keyframe >= KEYFRAME_EVERY - 1;
+        let encoder::H264AccessUnit { payload, keyframe } =
+            encoder.encode_frame(frame, force_keyframe)?;
         if payload.is_empty() {
             return Ok(0);
         }
 
-        // Keyframe detection: an access unit that cannot be decoded without
-        // earlier ones must be asked for again by a client that joins, and a
-        // new client is told so it knows this one is whole. One is also forced
-        // on a clock, so a viewer never waits longer than KEYFRAME_EVERY frames
-        // for a picture it can start from.
-        state.since_keyframe = state.since_keyframe.saturating_add(1);
-        if state.since_keyframe >= KEYFRAME_EVERY {
-            state.h264_keyframe_due = true;
-        }
-        let keyframe = state.h264_keyframe_due;
-        state.h264_keyframe_due = false;
         if keyframe {
+            state.h264_keyframe_due = false;
             state.since_keyframe = 0;
+        } else {
+            state.since_keyframe = state.since_keyframe.saturating_add(1);
         }
 
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) as u64;
@@ -970,8 +992,8 @@ async fn socket(
         height: query_param(query, "height"),
         fps: query_param(query, "fps"),
         tile: query_param(query, "tile"),
-        quality: query_param(query, "quality").map(|v| v as u8),
-        codec: query_param(query, "codec").map(|v| v.to_string()),
+        quality: query_param::<u32>(query, "quality").map(|v| v as u8),
+        codec: query_param(query, "codec"),
     };
     hub.update(&asked);
     ws.on_upgrade(move |socket| connection(socket, hub))
@@ -1001,8 +1023,8 @@ fn cursor_message(cursor: &cursor::Now, at: Option<(i32, i32)>) -> serde_json::V
     })
 }
 
-/// One numeric query parameter, or `None` when it is missing or not a number.
-fn query_param(query: &str, name: &str) -> Option<u32> {
+/// One query parameter, or `None` when it is missing or cannot be parsed.
+fn query_param<T: std::str::FromStr>(query: &str, name: &str) -> Option<T> {
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
@@ -1066,7 +1088,7 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     // in the same task. A mouse cannot be slower than the picture it moves on.
     let (mut sink, mut source) = socket.split();
     let input_hub = Arc::clone(&hub);
-    let input_task = tokio::spawn(async move {
+    let mut input_task = tokio::spawn(async move {
         while let Some(message) = source.next().await {
             let Ok(message) = message else { break };
             match message {
@@ -1102,6 +1124,7 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     if settings.codec == Codec::Jpeg {
         if let Ok(first) = hub.full_frame() {
             if sink.send(first).await.is_err() {
+                input_task.abort();
                 return;
             }
         }
@@ -1117,13 +1140,15 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     // goes, so an idle engine is not encoding a screen nobody sees. Counting
     // viewers rather than letting the first connection own the loop is what
     // keeps it alive for the others when that first connection leaves.
-    let before = hub.viewers.fetch_add(1, Ordering::SeqCst);
-    let capture_hub = Arc::clone(&hub);
-    let capture =
-        (before == 0).then(|| tokio::task::spawn_blocking(move || run_capture(capture_hub)));
+    let start_capture = hub.viewers.lock().unwrap_or_else(|e| e.into_inner()).join();
+    if start_capture {
+        let capture_hub = Arc::clone(&hub);
+        tokio::task::spawn_blocking(move || run_capture(capture_hub));
+    }
 
     loop {
         tokio::select! {
+            _ = &mut input_task => break,
             // Frames to the client.
             frame = frames.recv() => {
                 match frame {
@@ -1132,25 +1157,12 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
                             break;
                         }
                     }
-                    // A client that fell behind has gaps in its picture, and a
-                    // diff cannot repair a gap — it assumes every earlier tile
-                    // arrived. So a lagging client gets a whole frame again
-                    // rather than being left to catch up on its own, which it
-                    // cannot do. Without this it shows a permanent mess of old
-                    // and missing tiles, the broken picture seen in the app.
+                    // Drop the backlog and let the capture loop send a whole
+                    // frame in whichever codec it is currently publishing.
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "screen: client lagged, resending the whole frame");
-                        match hub.full_frame() {
-                            Ok(whole) => {
-                                if sink.send(whole).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                tracing::debug!(%err, "screen: could not resend a full frame");
-                                break;
-                            }
-                        }
+                        tracing::debug!(skipped, "screen: client lagged, requesting a whole frame");
+                        frames = frames.resubscribe();
+                        hub.keyframe_wanted.store(true, Ordering::SeqCst);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1158,37 +1170,40 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
         }
     }
     input_task.abort();
-
-    // Leaving decrements the count. Only the last viewer stops the loop, and
-    // only the connection that started it waits for it to finish, so the display
-    // is closed before it is opened again.
-    let remaining = hub.viewers.fetch_sub(1, Ordering::SeqCst) - 1;
-    if let Some(task) = capture {
-        if remaining == 0 {
-            let _ = task.await;
-        }
-    }
+    hub.viewers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .leave();
 }
 
 /// The capture loop: one frame every `1000 / fps` milliseconds while at least
 /// one client is connected.
 fn run_capture(hub: Arc<ScreenHub>) {
     let mut state = FrameState::new();
-    while hub.viewers.load(Ordering::SeqCst) > 0 {
+    loop {
+        let watched = hub
+            .viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_capture();
+        if !watched {
+            break;
+        }
         let settings = hub.settings_now();
         let period = Duration::from_millis((1000 / settings.fps.max(1) as u64).max(1));
         let started = std::time::Instant::now();
 
         hub.announce_cursor(&mut state);
 
-        match hub.publish(&mut state) {
-            Ok(_) => state.force_all = false,
-            Err(err) => {
-                // The display went away (the machine's session ended). Stop
-                // rather than spinning on a dead handle.
-                tracing::warn!(%err, "screen capture stopped");
-                break;
-            }
+        if let Err(err) = hub.publish(&mut state) {
+            // The display went away (the machine's session ended). Stop
+            // rather than spinning on a dead handle.
+            tracing::warn!(%err, "screen capture stopped");
+            hub.viewers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running = false;
+            break;
         }
 
         let spent = started.elapsed();
@@ -1389,20 +1404,20 @@ mod viewer_lifetime {
 
     use super::*;
 
-    /// The rule the loop checks: capture while somebody is watching.
-    fn should_capture(viewers: usize) -> bool {
-        viewers > 0
-    }
-
     #[test]
     fn one_viewer_keeps_the_capture_running() {
-        assert!(should_capture(1));
+        let mut viewers = CaptureViewers::default();
+        viewers.join();
+        assert!(viewers.should_capture());
     }
 
     #[test]
     fn no_viewers_stops_the_capture() {
+        let mut viewers = CaptureViewers::default();
+        viewers.join();
+        viewers.leave();
         assert!(
-            !should_capture(0),
+            !viewers.should_capture(),
             "an engine nobody watches must not encode"
         );
     }
@@ -1412,36 +1427,40 @@ mod viewer_lifetime {
         // The count is what decides. Two viewers are two viewers whatever order
         // they arrived in, and the one that leaves first must not take the
         // loop away from the one that stays.
-        let hub = ScreenHub::new("token");
-        assert_eq!(hub.viewers.load(Ordering::SeqCst), 0);
-
-        hub.viewers.fetch_add(1, Ordering::SeqCst); // first client
-        hub.viewers.fetch_add(1, Ordering::SeqCst); // second client
-        assert!(should_capture(hub.viewers.load(Ordering::SeqCst)));
+        let mut viewers = CaptureViewers::default();
+        assert_eq!(viewers.count, 0);
+        viewers.join(); // first client
+        viewers.join(); // second client
+        assert!(viewers.should_capture());
 
         // The first client leaves; the second is still watching.
-        let remaining = hub.viewers.fetch_sub(1, Ordering::SeqCst) - 1;
-        assert_eq!(remaining, 1);
+        viewers.leave();
+        assert_eq!(viewers.count, 1);
         assert!(
-            should_capture(hub.viewers.load(Ordering::SeqCst)),
+            viewers.should_capture(),
             "the loop must keep running for the client that stayed"
         );
 
         // And when the last one leaves, it stops.
-        let remaining = hub.viewers.fetch_sub(1, Ordering::SeqCst) - 1;
-        assert_eq!(remaining, 0);
-        assert!(!should_capture(hub.viewers.load(Ordering::SeqCst)));
+        viewers.leave();
+        assert_eq!(viewers.count, 0);
+        assert!(!viewers.should_capture());
     }
 
     #[test]
     fn only_the_first_viewer_starts_the_loop() {
-        // Starting a loop per connection would give two capture tasks reading
-        // one display and handing each other half-frames.
-        let hub = ScreenHub::new("token");
-        let first = hub.viewers.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(first, 0, "the first viewer starts the loop");
-        let second = hub.viewers.fetch_add(1, Ordering::SeqCst);
-        assert_ne!(second, 0, "a later viewer must not start a second loop");
+        let mut viewers = CaptureViewers::default();
+        assert!(viewers.join(), "the first viewer starts the loop");
+        assert!(!viewers.join(), "a later viewer reuses the same loop");
+        viewers.leave();
+        viewers.leave();
+        assert!(!viewers.join(), "a quick reopen reuses the loop too");
+        viewers.leave();
+        assert!(!viewers.should_capture());
+        assert!(
+            viewers.join(),
+            "the next viewer starts a loop after it stopped"
+        );
     }
 }
 
@@ -1515,6 +1534,81 @@ mod codec_choice {
         // The loop takes the flag; three requests are still one keyframe.
         assert!(hub.keyframe_wanted.swap(false, Ordering::SeqCst));
         assert!(!hub.keyframe_wanted.load(Ordering::SeqCst));
+    }
+
+    fn received_frame(
+        frames: &mut broadcast::Receiver<Arc<Message>>,
+    ) -> (serde_json::Value, Vec<u8>) {
+        let message = frames.try_recv().expect("a frame was sent");
+        let Message::Binary(bytes) = message.as_ref() else {
+            panic!("screen frames should be binary");
+        };
+        let header_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let end = 4 + header_len;
+        (
+            serde_json::from_slice(&bytes[4..end]).unwrap(),
+            bytes[end..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn h264_recovery_sends_a_frame_a_fresh_decoder_can_read() {
+        let hub = ScreenHub::new("test-token");
+        hub.settings.lock().unwrap().codec = Codec::H264;
+        let mut frames = hub.frames.subscribe();
+        let mut state = FrameState::new();
+        let (width, height) = (320, 240);
+        let pixels = vec![80; (width * height * 4) as usize];
+
+        hub.publish_frame(&pixels, width, height, &mut state)
+            .unwrap();
+        assert_eq!(received_frame(&mut frames).0["keyframe"], true);
+        hub.publish_frame(&pixels, width, height, &mut state)
+            .unwrap();
+        assert_eq!(received_frame(&mut frames).0["keyframe"], false);
+
+        hub.apply(ClientMessage::RequestKeyframe);
+        hub.publish_frame(&pixels, width, height, &mut state)
+            .unwrap();
+        let (header, unit) = received_frame(&mut frames);
+        assert_eq!(header["keyframe"], true);
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        assert!(decoder.decode(&unit).unwrap().is_some());
+
+        state.since_keyframe = KEYFRAME_EVERY - 1;
+        hub.publish_frame(&pixels, width, height, &mut state)
+            .unwrap();
+        let (header, unit) = received_frame(&mut frames);
+        assert_eq!(header["keyframe"], true);
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        assert!(decoder.decode(&unit).unwrap().is_some());
+    }
+
+    #[test]
+    fn switching_back_to_jpeg_sends_the_whole_unchanged_desktop() {
+        let hub = ScreenHub::new("test-token");
+        let mut frames = hub.frames.subscribe();
+        let mut state = FrameState::new();
+        let (width, height) = (320, 240);
+        let pixels = vec![80; (width * height * 4) as usize];
+
+        let tiles = hub
+            .publish_frame(&pixels, width, height, &mut state)
+            .unwrap();
+        assert!(tiles > 0);
+        received_frame(&mut frames);
+        hub.settings.lock().unwrap().codec = Codec::H264;
+        hub.publish_frame(&pixels, width, height, &mut state)
+            .unwrap();
+        assert_eq!(received_frame(&mut frames).0["keyframe"], true);
+
+        hub.settings.lock().unwrap().codec = Codec::Jpeg;
+        assert_eq!(
+            hub.publish_frame(&pixels, width, height, &mut state)
+                .unwrap(),
+            tiles
+        );
+        assert_eq!(received_frame(&mut frames).0["type"], "frame");
     }
 }
 
