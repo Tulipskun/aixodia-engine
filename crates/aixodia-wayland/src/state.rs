@@ -86,6 +86,10 @@ pub enum Object {
         xdg_surface: u32,
         title: String,
         app_id: String,
+        /// The client's declared window bounds, often set before its first
+        /// commit: no window record exists yet, so the geometry waits here for
+        /// reconcile to carry it across.
+        geometry: Option<(i32, i32, u32, u32)>,
     },
     XdgPopup {
         xdg_surface: u32,
@@ -572,6 +576,7 @@ impl State {
                         xdg_surface: object,
                         title: String::new(),
                         app_id: String::new(),
+                        geometry: None,
                     },
                 );
             }
@@ -720,9 +725,15 @@ impl State {
                 let width = args.int();
                 let height = args.int();
                 if x >= 0 && y >= 0 && width > 0 && height > 0 {
-                    if let Some(window) = self.toplevel_window(index, object) {
-                        self.windows[window].geometry = Some((x, y, width as u32, height as u32));
+                    let geometry = Some((x, y, width as u32, height as u32));
+                    if let Some(Object::XdgToplevel { geometry: slot, .. }) =
+                        self.clients[index].objects.get_mut(&object)
+                    {
+                        *slot = geometry;
                         self.dirty = true;
+                    }
+                    if let Some(window) = self.toplevel_window(index, object) {
+                        self.windows[window].geometry = geometry;
                     }
                 }
             }
@@ -1376,7 +1387,12 @@ impl State {
     /// app id across to it.
     pub fn reconcile(&mut self) {
         for index in 0..self.clients.len() {
-            let toplevels: Vec<(u32, String, String)> = self.clients[index]
+            let toplevels: Vec<(
+                u32,
+                String,
+                String,
+                Option<(i32, i32, u32, u32)>,
+            )> = self.clients[index]
                 .objects
                 .values()
                 .filter_map(|object| match object {
@@ -1384,11 +1400,12 @@ impl State {
                         xdg_surface,
                         title,
                         app_id,
-                    } => Some((*xdg_surface, title.clone(), app_id.clone())),
+                        geometry,
+                    } => Some((*xdg_surface, title.clone(), app_id.clone(), *geometry)),
                     _ => None,
                 })
                 .collect();
-            for (xdg_surface, title, app_id) in toplevels {
+            for (xdg_surface, title, app_id, geometry) in toplevels {
                 let surface = match self.clients[index].objects.get(&xdg_surface) {
                     Some(Object::XdgSurface { surface, .. }) => *surface,
                     _ => continue,
@@ -1397,6 +1414,7 @@ impl State {
                     Some(window) => {
                         self.windows[window].title = title;
                         self.windows[window].app_id = app_id;
+                        self.windows[window].geometry = geometry;
                     }
                     None => {
                         // The first window is the display: nothing else is open, so
@@ -1417,7 +1435,7 @@ impl State {
                             title,
                             app_id,
                             mapped: false,
-                            geometry: None,
+                            geometry,
                         });
                         let window = self.windows.len() - 1;
                         if let Some(Object::XdgSurface { window: slot, .. }) =

@@ -522,17 +522,19 @@ mod tests {
         request(&theirs, Writer::new(6, 2).uint(8).object(7).finish());
         request(&theirs, Writer::new(8, 1).uint(9).finish());
         settle(&mut compositor);
-        request(&theirs, Writer::new(7, 6).finish());
-        settle(&mut compositor);
-        assert_eq!(compositor.state.windows.len(), 1);
 
         // The window's real bounds are 6x6 at (2, 2) in the surface: a 2-pixel
         // shadow margin all round, which is what a self-decorating client keeps.
+        // A client says this before its first commit, while no window record
+        // exists, so the geometry has to wait on the toplevel object.
         request(
             &theirs,
             Writer::new(9, 14).int(2).int(2).int(6).int(6).finish(),
         );
         settle(&mut compositor);
+        request(&theirs, Writer::new(7, 6).finish());
+        settle(&mut compositor);
+        assert_eq!(compositor.state.windows.len(), 1);
 
         // A 10x10 buffer: the margin is blue, the window itself is green.
         use std::io::Write;
