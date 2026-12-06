@@ -16,9 +16,13 @@
 //! whether shift has to be held to make that name come out.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aixodia_wayland::{desktop::App, Compositor};
+
+/// How many panes this process has opened, so each one gets a socket of its own.
+static PANE_OPEN_SERIAL: AtomicU32 = AtomicU32::new(0);
 
 use crate::cursor;
 use crate::frame::{Button, Frame, ScreenError};
@@ -120,6 +124,10 @@ fn sweep_stale_dirs() {
         let Some(pid) = name
             .to_str()
             .and_then(|name| name.strip_prefix("aixodia-wayland-"))
+            // The directory name carries an open serial after the pid, so the
+            // pid is only its leading number: a name that no longer parses is
+            // nobody's directory and is left alone.
+            .and_then(|pid| pid.split('-').next())
             .and_then(|pid| pid.parse::<u32>().ok())
         else {
             continue;
@@ -140,7 +148,15 @@ impl Pane {
     /// `XDG_RUNTIME_DIR` follows, and what a client checks before trusting it.
     pub fn open(width: u32, height: u32) -> Result<Self, ScreenError> {
         sweep_stale_dirs();
-        let dir = std::env::temp_dir().join(format!("aixodia-wayland-{}", std::process::id()));
+        // One directory per open, not one per process: tests open more than one
+        // pane at a time in one process, and two compositors bound to one socket
+        // name meant the second open failed with "already in use".
+        let serial = PANE_OPEN_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aixodia-wayland-{}-{}",
+            std::process::id(),
+            serial
+        ));
         std::fs::create_dir_all(&dir)
             .map_err(|e| ScreenError::Open(format!("cannot make {}: {e}", dir.display())))?;
         {
