@@ -204,6 +204,13 @@ pub struct Surface {
     pub window: Option<usize>,
     /// False until the surface has been told which output it is on.
     pub entered: bool,
+    /// Where the committed buffer's own (0, 0) sits on the surface, as the
+    /// client asked with `wl_surface.attach`'s x and y. A client that draws
+    /// its own decorations attaches a buffer wider than the window and a
+    /// negative offset, so the shadow margin hangs outside the surface.
+    pub attach: (i32, i32),
+    /// The attach offset waiting for the next commit.
+    pub pending_attach: (i32, i32),
 }
 
 /// One connection and the objects it holds.
@@ -953,10 +960,14 @@ impl State {
             }
             // attach(buffer, x, y)
             1 => {
-                let buffer = Args::new(body).object();
+                let mut args = Args::new(body);
+                let buffer = args.object();
+                let x = args.int();
+                let y = args.int();
                 if let Some(Object::Surface(surface)) = self.clients[index].objects.get_mut(&object)
                 {
                     surface.pending_buffer = if buffer == 0 { None } else { Some(buffer) };
+                    surface.pending_attach = (x, y);
                 }
             }
             // frame(new_id)
@@ -989,13 +1000,14 @@ impl State {
     fn commit(&mut self, index: usize, surface_id: u32) -> std::io::Result<()> {
         self.commits += 1;
         self.enter_output(index, surface_id)?;
-        let (pending_buffer, callbacks, window) = {
+        let (pending_buffer, pending_attach, callbacks, window) = {
             let Some(Object::Surface(surface)) = self.clients[index].objects.get(&surface_id)
             else {
                 return Ok(());
             };
             (
                 surface.pending_buffer,
+                surface.pending_attach,
                 surface.frame_callbacks.clone(),
                 surface.window,
             )
@@ -1018,6 +1030,9 @@ impl State {
         }
         if let Some(Object::Surface(surface)) = self.clients[index].objects.get_mut(&surface_id) {
             surface.frame_callbacks.clear();
+            // The offset the client asked for travels with the buffer it names:
+            // a later attach without a commit is still pending, not on screen.
+            surface.attach = pending_attach;
         }
 
         let Some(buffer_id) = pending_buffer else {
@@ -1620,14 +1635,16 @@ impl State {
                 continue;
             };
             let (margin_x, margin_y) = window.surface_margin();
+            // The buffer sits where the client asked: its own offset from the
+            // attach, plus the shadow margin the geometry excludes.
             buffer.blit(
                 pool,
                 None,
                 &mut self.frame,
                 self.width,
                 self.height,
-                window.x - margin_x,
-                window.y - margin_y,
+                window.x - margin_x + surface.attach.0,
+                window.y - margin_y + surface.attach.1,
             );
         }
         for index in 0..self.popups.len() {
