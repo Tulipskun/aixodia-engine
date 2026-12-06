@@ -528,7 +528,10 @@ mod tests {
 
         // The window's real bounds are 6x6 at (2, 2) in the surface: a 2-pixel
         // shadow margin all round, which is what a self-decorating client keeps.
-        request(&theirs, Writer::new(9, 14).int(2).int(2).int(6).int(6).finish());
+        request(
+            &theirs,
+            Writer::new(9, 14).int(2).int(2).int(6).int(6).finish(),
+        );
         settle(&mut compositor);
 
         // A 10x10 buffer: the margin is blue, the window itself is green.
@@ -538,8 +541,7 @@ mod tests {
         // SAFETY: a C string literal and the documented memfd flags.
         let fd = unsafe { libc::memfd_create(name, libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
-        let mut file =
-            unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+        let mut file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
         let mut bytes = Vec::new();
         for y in 0..10 {
             for x in 0..10 {

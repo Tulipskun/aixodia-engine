@@ -152,11 +152,8 @@ impl Pane {
         // pane at a time in one process, and two compositors bound to one socket
         // name meant the second open failed with "already in use".
         let serial = PANE_OPEN_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "aixodia-wayland-{}-{}",
-            std::process::id(),
-            serial
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aixodia-wayland-{}-{}", std::process::id(), serial));
         std::fs::create_dir_all(&dir)
             .map_err(|e| ScreenError::Open(format!("cannot make {}: {e}", dir.display())))?;
         {

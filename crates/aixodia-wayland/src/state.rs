@@ -46,7 +46,9 @@ impl Window {
     /// shadow margin a self-decorating client keeps in its buffer, or zero for
     /// a client that does not send a geometry.
     fn surface_margin(&self) -> (i32, i32) {
-        self.geometry.map(|(gx, gy, _, _)| (gx, gy)).unwrap_or((0, 0))
+        self.geometry
+            .map(|(gx, gy, _, _)| (gx, gy))
+            .unwrap_or((0, 0))
     }
 }
 
@@ -719,8 +721,7 @@ impl State {
                 let height = args.int();
                 if x >= 0 && y >= 0 && width > 0 && height > 0 {
                     if let Some(window) = self.toplevel_window(index, object) {
-                        self.windows[window].geometry =
-                            Some((x, y, width as u32, height as u32));
+                        self.windows[window].geometry = Some((x, y, width as u32, height as u32));
                         self.dirty = true;
                     }
                 }
@@ -1117,7 +1118,10 @@ impl State {
                 // and the surface's origin sits a shadow margin away from the
                 // window's top-left when the client draws its own decorations.
                 let (margin_x, margin_y) = self.windows[window].surface_margin();
-                (self.windows[window].x - margin_x, self.windows[window].y - margin_y)
+                (
+                    self.windows[window].x - margin_x,
+                    self.windows[window].y - margin_y,
+                )
             }
             None => (0, 0),
         };
