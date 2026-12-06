@@ -1387,8 +1387,8 @@ impl State {
     /// app id across to it.
     pub fn reconcile(&mut self) {
         for index in 0..self.clients.len() {
-            let toplevels: Vec<(u32, String, String, Option<(i32, i32, u32, u32)>)> =
-                self.clients[index]
+            let toplevels: Vec<(u32, String, String, Option<(i32, i32, u32, u32)>)> = self.clients
+                [index]
                 .objects
                 .values()
                 .filter_map(|object| match object {
