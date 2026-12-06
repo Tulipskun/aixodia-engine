@@ -489,6 +489,97 @@ mod tests {
         assert_eq!((second.x, second.y), (64, 64));
     }
 
+    #[test]
+    fn a_client_s_geometry_sizes_the_window_and_the_shadow_stays_outside() {
+        // A client that draws its own decorations keeps a shadow margin in its
+        // buffer and names the window's real bounds with set_window_geometry.
+        // Sizing the window from the buffer pushed a maximized browser's window
+        // controls past the screen's right edge: the margin travelled with it.
+        let (mut compositor, theirs) = setup(8);
+        request(&theirs, Writer::new(1, 1).uint(2).finish());
+        settle(&mut compositor);
+        for _ in 0..server::GLOBALS.len() {
+            let _ = next_event(&theirs);
+        }
+        for (name, interface, id) in [
+            (1u32, "wl_compositor", 3u32),
+            (2, "wl_shm", 4),
+            (3, "wl_seat", 5),
+            (6, "xdg_wm_base", 6),
+        ] {
+            request(
+                &theirs,
+                Writer::new(2, 0)
+                    .uint(name)
+                    .string(Some(interface))
+                    .uint(4)
+                    .uint(id)
+                    .finish(),
+            );
+        }
+        settle(&mut compositor);
+        request(&theirs, Writer::new(3, 0).uint(7).finish());
+        request(&theirs, Writer::new(6, 2).uint(8).object(7).finish());
+        request(&theirs, Writer::new(8, 1).uint(9).finish());
+        settle(&mut compositor);
+        request(&theirs, Writer::new(7, 6).finish());
+        settle(&mut compositor);
+        assert_eq!(compositor.state.windows.len(), 1);
+
+        // The window's real bounds are 6x6 at (2, 2) in the surface: a 2-pixel
+        // shadow margin all round, which is what a self-decorating client keeps.
+        request(&theirs, Writer::new(9, 14).int(2).int(2).int(6).int(6).finish());
+        settle(&mut compositor);
+
+        // A 10x10 buffer: the margin is blue, the window itself is green.
+        let margin = 0xff00_00ffu32;
+        let body = 0xff00_ff00u32;
+        let name = c"aixodia-margin-pool";
+        // SAFETY: a C string literal and the documented memfd flags.
+        let fd = unsafe { libc::memfd_create(name, libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file =
+            unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+        let mut bytes = Vec::new();
+        for y in 0..10 {
+            for x in 0..10 {
+                let colour = if x < 2 || y < 2 { margin } else { body };
+                bytes.extend_from_slice(&colour.to_le_bytes());
+            }
+        }
+        file.write_all(&bytes).unwrap();
+        let message = Writer::new(4, 0)
+            .uint(10)
+            .int(10 * 10 * 4)
+            .fd(file.as_raw_fd())
+            .finish();
+        request(&theirs, message);
+        request(
+            &theirs,
+            Writer::new(10, 0)
+                .uint(11)
+                .int(0)
+                .int(10)
+                .int(10)
+                .int(10 * 4)
+                .uint(0)
+                .finish(),
+        );
+        settle(&mut compositor);
+        request(&theirs, Writer::new(7, 1).object(11).int(0).int(0).finish());
+        request(&theirs, Writer::new(7, 6).finish());
+        settle(&mut compositor);
+
+        // The geometry decides the window's size, not the buffer's.
+        let window = &compositor.state.windows[0];
+        assert_eq!((window.width, window.height), (6, 6));
+        // The margin hung off the window's top-left: the pixel at the origin is
+        // the window's own, not the margin's, and the visible window covers it
+        // for hit testing.
+        assert_eq!(compositor.state.frame[0], body);
+        assert_eq!(compositor.state.window_under(0.0, 0.0), Some((0, 7)));
+    }
+
     /// A shared-memory pool with every pixel one colour.
     fn tempfile_pool(width: u32, height: u32, colour: u32) -> std::fs::File {
         use std::io::Write;
@@ -562,6 +653,7 @@ mod tests {
             title: "test".into(),
             app_id: "test".into(),
             mapped: true,
+            geometry: None,
         });
         (compositor, theirs)
     }
@@ -1093,6 +1185,7 @@ mod tests {
             title: "test".into(),
             app_id: "test".into(),
             mapped: true,
+            geometry: None,
         });
         compositor.pointer_motion(15.0, 15.0).unwrap();
         assert_eq!(compositor.state.pointer.over, Some((0, 7)));

@@ -31,6 +31,23 @@ pub struct Window {
     pub app_id: String,
     /// False until a buffer has been committed: an unmapped window is not drawn.
     pub mapped: bool,
+    /// The client's own bounds of the visible window, in surface coordinates.
+    ///
+    /// A client that draws its own decorations keeps a shadow margin in its
+    /// buffer, outside the window, and names the window's real bounds with
+    /// `xdg_toplevel.set_window_geometry`. Sizing the window from the buffer
+    /// let the margin travel with it: a maximized browser came out wider than
+    /// the screen and its window controls went past the right edge.
+    pub geometry: Option<(i32, i32, u32, u32)>,
+}
+
+impl Window {
+    /// How far the buffer's own (0, 0) sits from the window's top-left: the
+    /// shadow margin a self-decorating client keeps in its buffer, or zero for
+    /// a client that does not send a geometry.
+    fn surface_margin(&self) -> (i32, i32) {
+        self.geometry.map(|(gx, gy, _, _)| (gx, gy)).unwrap_or((0, 0))
+    }
 }
 
 /// What one object id means on one connection.
@@ -692,6 +709,22 @@ impl State {
                     *slot = app_id;
                 }
             }
+            (Interface::XdgToplevel, 14) => {
+                // set_window_geometry: the visible window's bounds, in surface
+                // coordinates, the client's shadow margin excluded.
+                let mut args = Args::new(body);
+                let x = args.int();
+                let y = args.int();
+                let width = args.int();
+                let height = args.int();
+                if x >= 0 && y >= 0 && width > 0 && height > 0 {
+                    if let Some(window) = self.toplevel_window(index, object) {
+                        self.windows[window].geometry =
+                            Some((x, y, width as u32, height as u32));
+                        self.dirty = true;
+                    }
+                }
+            }
             (Interface::XdgToplevel, 0) => {
                 self.clients[index].objects.remove(&object);
             }
@@ -1015,6 +1048,16 @@ impl State {
         if let Some(window) = window {
             self.windows[window].width = buffer.width / scale as u32;
             self.windows[window].height = buffer.height / scale as u32;
+            // The client's own geometry wins over the buffer's size: the buffer
+            // of a client that draws its own decorations carries a shadow margin
+            // the window does not occupy, and counting it pushed a maximized
+            // browser's window controls past the screen's right edge.
+            if let Some((_, _, gw, gh)) = self.windows[window].geometry {
+                if gw > 0 && gh > 0 {
+                    self.windows[window].width = gw;
+                    self.windows[window].height = gh;
+                }
+            }
             self.windows[window].mapped = true;
         }
         if let Some(popup) = self.popups.iter_mut().find(|p| p.surface == surface_id) {
@@ -1069,7 +1112,13 @@ impl State {
         // in the parent's frame: the client says "the bottom of this field", not
         // "y=812 of the screen".
         let (parent_x, parent_y) = match self.toplevel_window(index, parent) {
-            Some(window) => (self.windows[window].x, self.windows[window].y),
+            Some(window) => {
+                // The anchor travels in the parent surface's own coordinates,
+                // and the surface's origin sits a shadow margin away from the
+                // window's top-left when the client draws its own decorations.
+                let (margin_x, margin_y) = self.windows[window].surface_margin();
+                (self.windows[window].x - margin_x, self.windows[window].y - margin_y)
+            }
             None => (0, 0),
         };
         let width = if asked.size.0 > 0 {
@@ -1364,6 +1413,7 @@ impl State {
                             title,
                             app_id,
                             mapped: false,
+                            geometry: None,
                         });
                         let window = self.windows.len() - 1;
                         if let Some(Object::XdgSurface { window: slot, .. }) =
@@ -1551,14 +1601,15 @@ impl State {
             let Some(Object::ShmPool(pool)) = client.objects.get(&buffer.pool) else {
                 continue;
             };
+            let (margin_x, margin_y) = window.surface_margin();
             buffer.blit(
                 pool,
                 None,
                 &mut self.frame,
                 self.width,
                 self.height,
-                window.x,
-                window.y,
+                window.x - margin_x,
+                window.y - margin_y,
             );
         }
         for index in 0..self.popups.len() {
@@ -1702,7 +1753,8 @@ impl State {
             .iter()
             .find(|window| window.client == client && window.surface == surface)
         {
-            return (window.x as f64, window.y as f64);
+            let (margin_x, margin_y) = window.surface_margin();
+            return ((window.x - margin_x) as f64, (window.y - margin_y) as f64);
         }
         if let Some(popup) = self
             .popups
