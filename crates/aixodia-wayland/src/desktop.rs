@@ -604,7 +604,10 @@ mod tests {
         // The title Chrome reports carries the program's name after the page's;
         // the button is about the page, and the suffix is what cut the label
         // mid-word.
-        assert_eq!(short_title("about:blank - Google Chrome", 144), "ABOUTBLANK");
+        assert_eq!(
+            short_title("about:blank - Google Chrome", 144),
+            "ABOUTBLANK"
+        );
         assert_eq!(short_title("Untitled - Google Chrome", 144), "UNTITLED");
         // A title that is nothing but the browser's name keeps it whole.
         assert_eq!(short_title("Google Chrome", 144), "GOOGLECHROME");
