@@ -535,11 +535,12 @@ mod tests {
         settle(&mut compositor);
 
         // A 10x10 buffer: the margin is blue, the window itself is green.
+        use std::io::Write;
         let margin = 0xff00_00ffu32;
         let body = 0xff00_ff00u32;
         let name = c"aixodia-margin-pool";
         // SAFETY: a C string literal and the documented memfd flags.
-        let fd = unsafe { libc::memfd_create(name, libc::MFD_CLOEXEC) };
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         assert!(fd >= 0);
         let mut file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
         let mut bytes = Vec::new();
