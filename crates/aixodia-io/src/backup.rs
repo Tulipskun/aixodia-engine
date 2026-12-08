@@ -1164,3 +1164,17 @@ mod tests {
         assert!(overlay(base, escaping).is_err());
     }
 }
+
+/// The backup HTTP surface, merged into the gateway router by the binary.
+pub fn router() -> axum::Router<Arc<Gateway>> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/api/backup", get(api_backup_status).post(api_backup_start))
+        .route(
+            "/api/backup/config",
+            get(api_backup_status).put(api_backup_config_put),
+        )
+        .route("/api/backup/restore", post(api_backup_restore))
+        .route("/api/backup/browse", get(api_backup_browse))
+        .route("/api/backup/preview", post(api_backup_preview))
+}

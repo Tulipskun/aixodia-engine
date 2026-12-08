@@ -13,10 +13,6 @@ use tokio_util::sync::CancellationToken;
 /// What cloudflared prints once it has actually joined the Named Tunnel edge.
 pub const REGISTERED_LINE: &str = "Registered tunnel connection";
 
-/// Release tag baked in at build time; the daemon writes it with the start
-/// second so a live service can be identified.
-pub const VERSION_TAG: &str = "aixodia-engine/1.1";
-
 /// How long to wait for the tunnel to register before giving up.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -368,18 +364,6 @@ pub fn boot_time() -> i64 {
     }
 }
 
-/// The version column the daemon writes: the tag, the unix second this process
-/// started, and the unix second the machine booted. The phone reads the uptime it
-/// shows off the boot time and keeps the process start for telling one engine from
-/// the next.
-pub fn version_string() -> String {
-    format!(
-        "{VERSION_TAG} started={} boot={}",
-        started_at(),
-        boot_time()
-    )
-}
-
 /// The current unix second.
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -414,23 +398,6 @@ mod tests {
         assert!(
             (measured - uptime).abs() <= 1,
             "engine read {measured}, the kernel says {uptime}"
-        );
-    }
-
-    #[test]
-    fn the_version_column_carries_both_clocks() {
-        let version = version_string();
-        assert!(version.contains("started="), "{version}");
-        let boot = version
-            .split("boot=")
-            .nth(1)
-            .unwrap_or_default()
-            .parse::<i64>()
-            .expect("a boot time the phone can read");
-        assert!(boot > 0 && boot <= now_unix(), "{version}");
-        assert!(
-            version.find("started=").unwrap() < version.find("boot=").unwrap(),
-            "the reader that stops at the first number must still find the process start"
         );
     }
 
