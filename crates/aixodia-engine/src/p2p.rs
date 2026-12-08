@@ -231,16 +231,26 @@ async fn bridge(
 
     // Dropping the writer ends the framed side, which ends the attach.
     drop(writer);
-    let _ = dc.close().await;
     attach_task.abort();
 
+    // The close is deferred to its own task: send() resolves once the frame
+    // is queued, not once SCTP has carried it, and closing the channel in
+    // the same breath can discard the last engine frame (the ready/error
+    // this bridge exists in the first place to deliver first). Half a
+    // second is several round trips of grace; the session map entry is
+    // removed now, only the close waits.
     let pc = sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id);
-    if let Some(pc) = pc {
-        let _ = pc.close().await;
-    }
+    let dc_close = dc.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = dc_close.close().await;
+        if let Some(pc) = pc {
+            let _ = pc.close().await;
+        }
+    });
     tracing::info!("p2p {id}: bridge ended for terminal {terminal_id}");
 }
 
@@ -334,4 +344,125 @@ async fn offer(State(p2p): State<Arc<P2p>>, Json(request): Json<OfferRequest>) -
     );
 
     (StatusCode::OK, Json(OfferResponse { id, sdp: local.sdp })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    struct NullHandler {
+        gathered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for NullHandler {
+        async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+            if state == RTCIceGatheringState::Complete {
+                self.gathered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The whole exchange, offerer included: a complete offer through the
+    /// signaling route gets a complete answer, the channel opens over ICE,
+    /// and the terminal attach's first frame arrives on it. The attach
+    /// itself may answer ready or an error frame (a test binary cannot
+    /// spawn the term-holder), but either way a text frame proves the
+    /// bridge carried a message from the engine side to the offerer.
+    #[tokio::test]
+    async fn signaling_answer_opens_the_channel_and_carries_a_frame() {
+        let terminal = Arc::new(TerminalServer::new("test-token"));
+        let app = router(terminal);
+
+        let mut media = MediaEngine::default();
+        media.register_default_codecs().unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut media).unwrap();
+        let gathered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(
+                    RTCConfigurationBuilder::new()
+                        .with_ice_servers(vec![RTCIceServer {
+                            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
+                            ..Default::default()
+                        }])
+                        .build(),
+                )
+                .with_media_engine(media)
+                .with_interceptor_registry(registry)
+                .with_handler(Arc::new(NullHandler {
+                    gathered: gathered.clone(),
+                }))
+                .with_udp_addrs(vec!["0.0.0.0:0".to_owned()])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let dc = pc.create_data_channel(TERMINAL_LABEL, None).await.unwrap();
+
+        let offer = pc.create_offer(None).await.unwrap();
+        pc.set_local_description(offer).await.unwrap();
+        let gather_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !gathered.load(std::sync::atomic::Ordering::SeqCst)
+            && tokio::time::Instant::now() < gather_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let offer_sdp = pc.local_description().await.unwrap().sdp;
+
+        let body = serde_json::json!({
+            "sdp": offer_sdp,
+            "terminal_id": format!("p2p-test-{}", std::process::id()),
+            "cols": 80,
+            "rows": 24,
+        })
+        .to_string();
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/p2p/terminal")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let answer_sdp = answer["sdp"].as_str().expect("answer carries an sdp");
+        pc.set_remote_description(RTCSessionDescription::answer(answer_sdp.to_owned()).unwrap())
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut opened = false;
+        let mut first_text: Option<String> = None;
+        while tokio::time::Instant::now() < deadline && first_text.is_none() {
+            match dc.poll().await {
+                Some(DataChannelEvent::OnOpen) => opened = true,
+                Some(DataChannelEvent::OnMessage(msg)) => {
+                    if msg.is_string {
+                        first_text = Some(String::from_utf8_lossy(&msg.data).into_owned());
+                    }
+                }
+                Some(DataChannelEvent::OnClose) | None => break,
+                _ => {}
+            }
+        }
+        let _ = dc.close().await;
+        let _ = pc.close().await;
+
+        assert!(opened, "data channel never opened");
+        let frame = first_text.expect("no frame arrived from the engine side");
+        assert!(
+            frame.contains("\"ready\"") || frame.contains("\"error\""),
+            "unexpected first frame: {frame}"
+        );
+    }
 }
