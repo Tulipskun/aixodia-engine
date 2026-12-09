@@ -18,31 +18,22 @@ default = []
 
 [dependencies]
 aixodia-net = { path = "../aixodia-net" }
+aixodia-p2p = { path = "../aixodia-p2p" }
 aixodia-state = { path = "../aixodia-state" }
-aixodia-config = { path = "../aixodia-config" }
 aixodia-db = { path = "../aixodia-db" }
-aixodia-goals = { path = "../aixodia-goals" }
 aixodia-io = { path = "../aixodia-io" }
-aixodia-mobile = { path = "../aixodia-mobile" }
-aixodia-provider = { path = "../aixodia-provider" }
 aixodia-relay = { path = "../aixodia-relay" }
-aixodia-run = { path = "../aixodia-run" }
 aixodia-selfupdate = { path = "../aixodia-selfupdate" }
-aixodia-session = { path = "../aixodia-session" }
 aixodia-screen = { path = "../aixodia-screen" }
 aixodia-terminal = { path = "../aixodia-terminal" }
-aixodia-tools = { path = "../aixodia-tools" }
 anyhow.workspace = true
-base64.workspace = true
+futures-util.workspace = true
 async-trait.workspace = true
+rusqlite.workspace = true
 chrono.workspace = true
 axum.workspace = true
-futures-util.workspace = true
-hmac.workspace = true
 libc.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
-uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

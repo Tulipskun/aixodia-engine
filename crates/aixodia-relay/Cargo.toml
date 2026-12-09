@@ -8,8 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-aixodia-io = { path = "../aixodia-io" }
-aixodia-mobile = { path = "../aixodia-mobile" }
 aixodia-terminal = { path = "../aixodia-terminal" }
 aixodia-wsock = { path = "../aixodia-wsock" }
 axum.workspace = true
@@ -22,5 +20,3 @@ tokio-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 
-[dev-dependencies]
-aixodia-session = { path = "../aixodia-session" }

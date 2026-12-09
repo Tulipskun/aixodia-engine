@@ -1,10 +1,10 @@
-//! The phone's multiplexed socket: chat, terminal streams and every HTTP call
-//! as rpc frames over one connection.
+//! The multiplexed socket, after the chat removal.
 //!
-//! Port of `io/relay`. The Go package also carries an outbound mode that dials
-//! the Cloudflare relay; this deployment puts a quick tunnel in front of the
-//! engine and phones connect straight to [`handler`], so only that transport is
-//! built here.
+//! The phone used to multiplex chat, terminal streams and every HTTP call as
+//! frames over one WebSocket. Chat is gone. What remains is the part P2P needs:
+//! a multiplexer that routes `rpc`, `term` and `ctl` frames over a byte stream.
+//! It is transport-agnostic — the WebSocket `/room` route and WebRTC
+//! DataChannels both feed the same [`Session`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,6 @@ use tokio::io::{DuplexStream, WriteHalf};
 use tokio::sync::{mpsc, Mutex};
 use tower::ServiceExt;
 
-use aixodia_mobile::ChatFunc;
 use aixodia_terminal::Server as TerminalServer;
 use aixodia_wsock::{MessageWriter, ServerConn, OP_BINARY, OP_CLOSE, OP_PING, OP_TEXT};
 
@@ -32,9 +31,6 @@ pub const CH_TERM: u8 = 0x02;
 #[derive(Clone)]
 pub struct Config {
     pub token: String,
-    pub api_token: String,
-    pub hub: Arc<aixodia_mobile::Hub>,
-    pub chat: ChatFunc,
     pub api: Router,
     pub term: Arc<TerminalServer>,
 }
@@ -45,20 +41,21 @@ struct TermStream {
     writer: MessageWriter<WriteHalf<DuplexStream>>,
 }
 
-struct Session {
+/// One multiplexed session. Every transport (WebSocket or DataChannel) creates
+/// one and feeds it frames through [`Session::text`] / [`Session::binary`],
+/// reading its output from the channel returned by [`Session::new`].
+pub struct Session {
     cfg: Config,
     out: Out,
-    chat: Mutex<Option<MessageWriter<WriteHalf<DuplexStream>>>>,
     terms: Mutex<HashMap<u16, TermStream>>,
     uploads: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl Session {
-    fn new(cfg: Config, out: Out) -> Arc<Self> {
+    pub fn new(cfg: Config, out: Out) -> Arc<Self> {
         Arc::new(Self {
             cfg,
             out,
-            chat: Mutex::new(None),
             terms: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
         })
@@ -72,44 +69,8 @@ impl Session {
         self.send(OP_TEXT, value.to_string().into_bytes());
     }
 
-    async fn chat_writer(self: &Arc<Self>) -> Option<MessageWriter<WriteHalf<DuplexStream>>> {
-        let mut slot = self.chat.lock().await;
-        if let Some(writer) = slot.as_ref() {
-            return Some(writer.clone());
-        }
-        let (hub_side, relay_side) = tokio::io::duplex(1 << 20);
-        let (mut relay_reader, relay_writer) = ServerConn::new(relay_side).split();
-        *slot = Some(relay_writer.clone());
-        drop(slot);
-
-        let hub = self.cfg.hub.clone();
-        let chat = self.cfg.chat.clone();
-        tokio::spawn(async move {
-            hub.serve(ServerConn::new(hub_side), chat).await;
-        });
-
-        let this = self.clone();
-        tokio::spawn(async move {
-            while let Ok((op, payload)) = relay_reader.read_message().await {
-                match op {
-                    OP_TEXT => {
-                        if let Ok(mut map) = serde_json::from_slice::<Map<String, Value>>(&payload)
-                        {
-                            map.insert("ch".to_string(), Value::String("chat".to_string()));
-                            this.send_text(Value::Object(map));
-                        } else {
-                            this.send(OP_TEXT, payload);
-                        }
-                    }
-                    OP_CLOSE => break,
-                    _ => this.send(op, payload),
-                }
-            }
-        });
-        Some(relay_writer)
-    }
-
-    async fn text(self: &Arc<Self>, payload: &[u8]) {
+    /// Routes one text frame by its channel.
+    pub async fn text(self: &Arc<Self>, payload: &[u8]) {
         let envelope: Value = match serde_json::from_slice(payload) {
             Ok(value) => value,
             Err(err) => {
@@ -123,11 +84,6 @@ impl Session {
         }
         let ch = envelope.get("ch").and_then(Value::as_str).unwrap_or("");
         match ch {
-            "" | "chat" => {
-                if let Some(writer) = self.chat_writer().await {
-                    let _ = writer.write_message(OP_TEXT, payload).await;
-                }
-            }
             "ctl" => {
                 let act = envelope.get("act").and_then(Value::as_str).unwrap_or("");
                 self.control(act, &envelope).await;
@@ -150,7 +106,8 @@ impl Session {
         }
     }
 
-    async fn binary(&self, payload: &[u8]) {
+    /// Routes one binary frame. Terminal frames carry their stream id inline.
+    pub async fn binary(&self, payload: &[u8]) {
         if payload.len() < 3 || payload[0] != CH_TERM {
             return;
         }
@@ -177,7 +134,6 @@ impl Session {
                 let rows = envelope.get("rows").and_then(Value::as_i64).unwrap_or(0);
                 let (term_side, relay_side) = tokio::io::duplex(1 << 20);
                 let (mut relay_reader, relay_writer) = ServerConn::new(relay_side).split();
-                let this = self.clone();
                 let term = self.cfg.term.clone();
                 let attach_id = id.clone();
                 tokio::spawn(async move {
@@ -223,7 +179,6 @@ impl Session {
                 if let Some(old) = old {
                     let _ = old.writer.write_message(OP_CLOSE, &[]).await;
                 }
-                let _ = this;
             }
             "close" => {
                 let old = { self.terms.lock().await.remove(&sid) };
@@ -231,16 +186,11 @@ impl Session {
                     let _ = old.writer.write_message(OP_CLOSE, &[]).await;
                 }
             }
-            "bye" => {
-                if let Some(writer) = self.chat_writer().await {
-                    let _ = writer.write_message(OP_TEXT, br#"{"type":"cancel"}"#).await;
-                }
-            }
             _ => {}
         }
     }
 
-    async fn term(self: &Arc<Self>, envelope: &Value) {
+    async fn term(&self, envelope: &Value) {
         let sid = envelope.get("sid").and_then(Value::as_i64).unwrap_or(0) as u16;
         let writer = {
             let terms = self.terms.lock().await;
@@ -351,13 +301,8 @@ impl Session {
                 }
             }
         }
-        let api_token = if self.cfg.api_token.is_empty() {
-            &self.cfg.token
-        } else {
-            &self.cfg.api_token
-        };
         let request = match request
-            .header("authorization", format!("Bearer {api_token}"))
+            .header("authorization", format!("Bearer {}", self.cfg.token))
             .body(Body::from(body))
         {
             Ok(request) => request,
@@ -429,18 +374,10 @@ async fn serve(request: Request, cfg: Arc<Config>) -> Response {
                 }
             }
         });
-        if session.chat_writer().await.is_none() {
-            writer_task.abort();
-            return;
-        }
-        if session
+        session
             .out
             .send((OP_TEXT, br#"{"ctl":"presence","engine":true}"#.to_vec()))
-            .is_err()
-        {
-            writer_task.abort();
-            return;
-        }
+            .ok();
         let ping_session = session.clone();
         let ping = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
