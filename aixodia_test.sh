@@ -113,6 +113,11 @@ setup() {
   bin="$fakebin/aixodia-engine"
   TEST_URL="$DEAD_URL"
   make_gh "$fakebin"
+  # The gateway command checks for cloudflared before it writes a tunnel
+  # choice. A stand-in makes the check pass without depending on what the host
+  # has installed; the engine stub never runs it.
+  printf '#!/bin/sh\nexit 0\n' > "$fakebin/cloudflared"
+  chmod +x "$fakebin/cloudflared"
   GH_FAKE_LOGIN=OWNER
   export GH_FAKE_LOGIN
 }
