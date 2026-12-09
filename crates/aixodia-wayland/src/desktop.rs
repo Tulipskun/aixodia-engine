@@ -603,14 +603,16 @@ mod tests {
     fn a_browser_s_own_name_is_not_the_label_of_its_page() {
         // The title Chrome reports carries the program's name after the page's;
         // the button is about the page, and the suffix is what cut the label
-        // mid-word.
+        // mid-word. The label keeps the title's own case: `columns` uppercases
+        // a glyph when it draws it, so the case is a rendering decision and not
+        // one `short_title` makes.
         assert_eq!(
             short_title("about:blank - Google Chrome", 144),
-            "ABOUTBLANK"
+            "aboutblank"
         );
-        assert_eq!(short_title("Untitled - Google Chrome", 144), "UNTITLED");
+        assert_eq!(short_title("Untitled - Google Chrome", 144), "Untitled");
         // A title that is nothing but the browser's name keeps it whole.
-        assert_eq!(short_title("Google Chrome", 144), "GOOGLECHROME");
+        assert_eq!(short_title("Google Chrome", 144), "Google Chrome");
     }
 
     #[test]
