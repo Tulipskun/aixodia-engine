@@ -39,11 +39,12 @@ use aixodia_terminal::Server as TerminalServer;
 use tunnel::{now_unix, version_string};
 
 fn main() {
-    // `pair` publishes with the blocking GitHub client, and a blocking drop
-    // inside a tokio runtime panics. It is a one-shot command with no async
-    // work at all, so it runs before the runtime exists.
-    if std::env::args().nth(1).as_deref() == Some("pair") {
-        std::process::exit(pair_once());
+    // `publish` runs the blocking GitHub client, and a blocking drop inside a
+    // tokio runtime panics. It is a one-shot command with no async work at all,
+    // so it runs before the runtime exists. `aixodia start` calls it to put the
+    // address of an already-running engine on GitHub again.
+    if std::env::args().nth(1).as_deref() == Some("publish") {
+        std::process::exit(publish_once());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -167,29 +168,38 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     let _ = public_name.set(keys.name().to_string());
 
     // Announce where this engine is, so an app signed in with the same GitHub
-    // account finds it without an address typed in. Refreshed every five
-    // minutes so a lease that has fallen out of DHCP is republished and the
-    // app's view is never far behind. The code is not included here — only
-    // `aixodia pair` publishes one — so this row is just an address.
+    // account finds it without an address typed in. The row includes the live
+    // pairing code `aixodia start` just minted, which is what removes the need
+    // for a separate `aixodia pair`: the app reads the address and the code
+    // together, and the code is dropped from the row as soon as it expires.
+    //
+    // The first publish is awaited, because `aixodia start` reports its result
+    // and would otherwise report before anything had been tried. Later ones are
+    // background: refreshed every five minutes so a lease that has fallen out of
+    // DHCP is republished and the app's view is never far behind.
     {
         let base = daemon_url.to_string();
         let engine = keys.name().to_string();
+        let boot_base = base.clone();
+        let boot_engine = engine.clone();
+        let boot = tokio::task::spawn_blocking(move || publish_row(&boot_base, &boot_engine)).await;
+        match boot {
+            Ok(Ok(())) => tracing::info!("rendezvous: address and pairing code published"),
+            Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
+            Err(err) => tracing::warn!("rendezvous: {err}"),
+        }
         tokio::spawn(async move {
             loop {
-                let row = rendezvous::Rendezvous {
-                    base: base.clone(),
-                    engine: engine.clone(),
-                    pair: String::new(),
-                    expires: 0,
-                    updated_at: now_unix(),
-                };
-                let outcome = tokio::task::spawn_blocking(move || rendezvous::publish(&row)).await;
+                tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+                let row_base = base.clone();
+                let row_engine = engine.clone();
+                let outcome =
+                    tokio::task::spawn_blocking(move || publish_row(&row_base, &row_engine)).await;
                 match outcome {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
                     Err(err) => tracing::warn!("rendezvous: {err}"),
                 }
-                tokio::time::sleep(Duration::from_secs(5 * 60)).await;
             }
         });
     }
@@ -528,74 +538,56 @@ async fn update_once() -> i32 {
     }
 }
 
-/// `aixodia-engine pair`: mints one pairing code and prints the link for it.
+/// `aixodia-engine publish`: announces this machine's address and the live
+/// pairing code now, without starting or restarting anything.
 ///
-/// The code is written into the state directory rather than asked of the
-/// running engine, because minting one is a privileged act: a route that hands
-/// out pairing codes is a route an attacker wants. Only a process that can
-/// write this directory — the owner, through the launcher — can make one, and
-/// the engine spends it from the same file.
-fn pair_once() -> i32 {
-    use rand::RngCore as _;
-
+/// A running engine publishes as its first act and again every five minutes;
+/// this exists for the second `aixodia start`, which mints a fresh code and
+/// wants it on GitHub without waiting for that cycle.
+fn publish_once() -> i32 {
     let Some(base) = host::lan_base(host::PORT) else {
         eprintln!(
-            "pair: this machine has no LAN address; connect from the machine itself \
+            "publish: this machine has no LAN address; connect from the machine itself \
              and set AIXODIA_BIND"
         );
         return 1;
     };
-    let mut bytes = [0u8; 18];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let code: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let expires = now_unix() + auth::PAIR_TTL.as_secs() as i64;
-    let path = aixodia_state::path(auth::PAIR_FILE);
-    if let Some(dir) = path.parent() {
-        if let Err(err) = std::fs::create_dir_all(dir) {
-            eprintln!("pair: cannot create {}: {err}", dir.display());
-            return 1;
+    match publish_row(&base, &instance::machine_name().unwrap_or_default()) {
+        Ok(()) => match rendezvous::repo() {
+            Ok(repo) => {
+                println!("Published to {repo} so a signed-in app can find this engine.");
+                0
+            }
+            Err(err) => {
+                eprintln!("publish: {err}");
+                1
+            }
+        },
+        Err(err) => {
+            eprintln!("publish: {err}");
+            1
         }
     }
-    if let Err(err) = std::fs::write(&path, format!("{code}\n{expires}\n")) {
-        eprintln!("pair: cannot write {}: {err}", path.display());
-        return 1;
-    }
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    let pair = host::pair_url(&base, &code);
-    println!("Open this link on a device on the same network:");
-    println!();
-    println!("  {pair}");
-    println!();
-    println!(
-        "It works once and expires in {} minutes. Run 'aixodia pair' again for a new one.",
-        auth::PAIR_TTL.as_secs() / 60
-    );
+}
 
-    // What the app signed in with the same GitHub account will read: this
-    // engine's address even when the code has expired, and the live code while
-    // it lasts. A write that does not land is not a failed pairing — the link
-    // above still works — so it is a warning, not an exit.
-    let rendezvous = rendezvous::Rendezvous {
-        base: base.clone(),
-        engine: instance::machine_name().unwrap_or_default(),
-        pair: pair
-            .trim_start_matches(base.trim_end_matches('/'))
-            .to_string(),
+/// The row published for a running engine: this address, its name, and the
+/// pairing code if one is still live.
+///
+/// Reading the code from the file the engine already spends is deliberate — the
+/// announcement cannot advertise a code that the engine would refuse, and an
+/// expired code falls out of the row with nothing having to sweep it.
+fn publish_row(base: &str, engine: &str) -> Result<(), String> {
+    let (pair, expires) = match auth::live_pair() {
+        Some((code, expires)) => (auth::pair_path(&code), expires),
+        None => (String::new(), 0),
+    };
+    rendezvous::publish(&rendezvous::Rendezvous {
+        base: base.to_string(),
+        engine: engine.to_string(),
+        pair,
         expires,
         updated_at: now_unix(),
-    };
-    let published_to = rendezvous::repo();
-    match rendezvous::publish(&rendezvous) {
-        Ok(()) => match published_to {
-            Ok(repo) => println!("Published to {repo} so a signed-in app can find this engine."),
-            Err(_) => println!("Published so a signed-in app can find this engine."),
-        },
-        Err(err) => eprintln!("warning: could not publish the address: {err}"),
-    }
-    0
+    })
 }
 
 fn screen_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {

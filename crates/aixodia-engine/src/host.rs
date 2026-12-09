@@ -140,22 +140,9 @@ pub fn owner_hint() -> Option<String> {
     owner_login()
 }
 
-/// The pairing URL to print for a code.
-pub fn pair_url(base: &str, code: &str) -> String {
-    format!("{}/auth/connect?code={}", base.trim_end_matches('/'), code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_pair_url_is_the_exchange_route() {
-        assert_eq!(
-            pair_url("http://192.168.1.5:8787/", "abc"),
-            "http://192.168.1.5:8787/auth/connect?code=abc"
-        );
-    }
 
     #[test]
     fn the_bind_defaults_to_loopback_and_follows_the_launcher() {

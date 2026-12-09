@@ -9,12 +9,12 @@
 //!
 //! Two credentials can answer yes.
 //!
-//! * A pairing link. `aixodia pair` mints a short-lived single-use code into
-//!   the engine's state directory, and the link that carries it is what a
-//!   browser on the same network opens. The exchange endpoint spends the code
-//!   and hands back a signed session cookie. This is the shape OpenCode uses
-//!   for `opencode pair`, and it is the only way in on a fresh install where no
-//!   browser has a credential to send.
+//! * A pairing link. `aixodia start` mints a short-lived single-use code into
+//!   the engine's state directory, the engine announces it beside its address,
+//!   and the link that carries it is what a browser on the same network opens.
+//!   The exchange endpoint spends the code and hands back a signed session
+//!   cookie. This is the shape OpenCode uses for `opencode pair`, and it is the
+//!   only way in on a fresh install where no browser has a credential to send.
 //! * That session cookie, on every request after.
 //!
 //! Both are checked here rather than in a router layer so that nothing is
@@ -41,11 +41,6 @@ use crate::host;
 /// The cookie a browser holds once it has exchanged a pairing code.
 pub const SESSION_COOKIE: &str = "aixodia_session";
 
-/// How long a pairing code stays usable. A single-use link that works for five
-/// minutes is long enough to copy onto a phone on the same desk, and short
-/// enough that a leaked terminal scrollback is not a permanent door.
-pub const PAIR_TTL: Duration = Duration::from_secs(5 * 60);
-
 /// How long a browser session earned through a pairing link lasts. This is the
 /// engine's own credential, not a third-party session: the owner is on the same
 /// LAN, and asking them to pair again every few minutes would make the link the
@@ -55,7 +50,7 @@ pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The path a browser is sent to before it is given the dashboard.
 pub const PAIR_PATH: &str = "/auth/connect";
 
-/// The file `aixodia pair` writes its code and expiry into.
+/// The file `aixodia start` writes its code and expiry into.
 pub const PAIR_FILE: &str = "pair.code";
 
 /// Where the app trades the GitHub token it signed in with for this engine's
@@ -168,7 +163,7 @@ impl Auth {
     /// Spends a pairing code, answering whether it was live.
     ///
     /// The code lives in a file the launcher wrote, not in this process's
-    /// memory: `aixodia pair` and the engine are two processes, and the code
+    /// memory: `aixodia start` and the engine are two processes, and the code
     /// has to survive both of them. A live code is removed as it is spent, so
     /// a link works once even if two browsers race for it.
     pub fn spend_code(&self, code: &str) -> bool {
@@ -196,6 +191,35 @@ impl Auth {
 
 fn pair_file() -> PathBuf {
     aixodia_state::path(PAIR_FILE)
+}
+
+/// The code and expiry `aixodia start` last minted, or none when there is no
+/// live code on this machine.
+///
+/// This is what the rendezvous publishes, so the address and the code always
+/// come from the same place: the file the engine already reads. A code that has
+/// expired is not returned, which is how it disappears from the repository
+/// without anything having to remember to delete it.
+pub fn live_pair() -> Option<(String, i64)> {
+    live_pair_in(&pair_file())
+}
+
+/// [`live_pair`] for a named file, so the rule can be checked without moving
+/// this process's state directory.
+fn live_pair_in(path: &std::path::Path) -> Option<(String, i64)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut lines = raw.lines();
+    let code = lines.next()?.trim().to_string();
+    let expires = lines.next()?.trim().parse::<i64>().ok()?;
+    if code.is_empty() || expires <= crate::tunnel::now_unix() {
+        return None;
+    }
+    Some((code, expires))
+}
+
+/// The path a pairing code is spent at, relative to this engine's address.
+pub fn pair_path(code: &str) -> String {
+    format!("{PAIR_PATH}?code={code}")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -230,10 +254,10 @@ pub fn read_owner() -> anyhow::Result<OwnerFile> {
 
 // --- the pairing exchange ------------------------------------------------
 
-/// Query of the exchange endpoint, and of the launcher's pair command.
+/// Query of the exchange endpoint.
 #[derive(Debug, Deserialize)]
 pub struct ConnectQuery {
-    /// The code `aixodia pair` minted.
+    /// The code `aixodia start` minted.
     pub code: String,
     /// Where to go once the code has been spent.
     #[serde(default)]
@@ -484,13 +508,12 @@ fn sign_in_page() -> String {
     if let Some(login) = host::owner_hint() {
         page.push_str(&format!(
             "<p>Sign in as <strong>{login}</strong> on the machine that runs the engine, then \
-             open the pairing link it printed:</p><p><code>aixodia pair</code></p>"
+             open the pairing link it printed:</p><p><code>aixodia start</code></p>"
         ));
     } else {
         page.push_str(
             "<p>No owner is recorded. On the machine that runs the engine run \
-             <code>aixodia start</code>, then <code>aixodia pair</code> and open the link it \
-             prints.</p>",
+             <code>aixodia start</code> and open the pairing link it prints.</p>",
         );
     }
     page.push_str("</body>");
@@ -698,6 +721,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opened.status(), StatusCode::OK);
+    }
+
+    /// The announcement must only ever name a code the engine would still
+    /// accept, because the app takes the code from it.
+    #[test]
+    fn only_a_live_pairing_code_is_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(PAIR_FILE);
+        let now = crate::tunnel::now_unix();
+
+        std::fs::write(&file, format!("live\n{}\n", now + 300)).unwrap();
+        assert_eq!(
+            live_pair_in(&file),
+            Some(("live".to_string(), now + 300)),
+            "a live code is published with its expiry"
+        );
+
+        std::fs::write(&file, format!("old\n{}\n", now - 1)).unwrap();
+        assert_eq!(
+            live_pair_in(&file),
+            None,
+            "an expired code is not advertised"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(live_pair_in(&file), None, "no file is no announcement");
+
+        assert_eq!(pair_path("abc"), "/auth/connect?code=abc");
     }
 
     #[test]

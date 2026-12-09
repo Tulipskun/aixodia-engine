@@ -87,8 +87,10 @@ second engine.
 `stop` sends SIGTERM to the process reported by the local `/healthz` endpoint,
 falling back to `~/.aixodia/aixodia.pid` when the engine is not answering; the
 pid is checked against `/proc` first, so a recycled pid is never signalled.
-`logs` reads the engine's local `/api/logs` endpoint, or `engine.log` when the
-engine is not answering. `update` sends SIGUSR1
+`start` checks for a published build first and installs it when the engine is
+not yet running, then starts the engine. `logs` reads the engine's local
+`/api/logs` endpoint, or `engine.log` when the engine is not answering.
+`update` sends SIGUSR1
 to the running process; the engine waits for active work to finish, installs
 the published build and execs the new image in the same process. Its output
 keeps going to the log file it opened at start.
@@ -140,11 +142,13 @@ current profile.
 
 There are exactly two credentials, and both are decided by this machine:
 
-* **A pairing link.** `aixodia pair` writes a random code and a five-minute
+* **A pairing link.** `aixodia start` writes a random code and a five-minute
   expiry into `~/.aixodia/pair.code` and prints
   `http://<lan-ip>:8787/auth/connect?code=<code>`. Opening it spends the code
   and sets a signed session cookie lasting thirty days. A code works once; a
-  second attempt after it has been spent is refused.
+  second attempt after it has been spent is refused. There is no separate
+  pairing command: every start mints a fresh code, and a second start on a
+  running engine mints one and announces it without restarting anything.
 * **The session cookie** that exchange sets, on every request afterwards.
 
 `/healthz`, `/auth/connect`, `/auth/token` and a socket dial carrying a
@@ -162,16 +166,20 @@ so an offline LAN never has to call GitHub to answer.
 
 ## Finding this engine from the app
 
-`aixodia pair` writes this engine's LAN address and its one-time code into the
+`aixodia start` writes this engine's LAN address and its one-time code into the
 `AIXODIA_RENDEZVOUS` variable of `aixodia-pair` **under the GitHub account that
 owns this engine** — a private repository that holds announcements and no code.
-The same account creates it on first publish; nothing is shared between two
-people who install this, because each one publishes into their own namespace.
+`aixodia start` creates the repository, and sets the variable, with the `gh`
+CLI: it installs `gh` when it is missing (asking first), signs it in with
+`gh auth login --scopes repo`, and refuses to record an owner whose token lacks
+`repo`. Nothing is shared between two people who install this, because each one
+publishes into their own namespace.
+
 The app signs in with GitHub, asks GitHub who it is, reads
-`<that login>/aixodia-pair`, and dials the address directly. The variable write
-uses the token `gh auth token` already holds, and a machine with no `gh` simply
-pairs by hand with the printed link. The engine also republishes its address
-every five minutes while running, so a DHCP lease that changed is picked up.
+`<that login>/aixodia-pair`, and dials the address directly. A machine with no
+`gh` simply pairs by hand with the printed link. The running engine republishes
+every five minutes, so a DHCP lease that changed is picked up and an expired
+code drops out of the row. `aixodia publish` announces again on demand, and
 `AIXODIA_PAIR_REPO=owner/name` overrides the whole repository, for a team that
 wants several machines in one place.
 

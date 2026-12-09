@@ -19,8 +19,12 @@
 - **repo ต่อบัญชี**: ไม่มี repo กลาง — engine เขียน `AIXODIA_RENDEZVOUS` ลง `<owner>/aixodia-pair`
   โดย `owner` คือ login ใน `owner.json`; ถ้ายังไม่มี repo จะสร้างเป็น private ให้อัตโนมัติ
   (422 = มีอยู่แล้ว) คนละคนที่ติดตั้งจึงไม่เห็น/ไม่เขียนทับกัน
-- **engine**: `aixodia pair` เขียน variable ผ่าน token จาก `gh auth token`; engine ที่รันอยู่
-  republish ทุก 5 นาที (`src/rendezvous.rs`)
+- **ไม่มี `aixodia pair` แล้ว**: `aixodia start` ทำครบในคำสั่งเดียว — check update (ติดตั้งถ้ามีใหม่
+  และ engine ยังไม่รัน) → ตรวจ/ติดตั้ง gh → `gh auth login --scopes repo` ถ้ายังไม่มี `repo` scope
+  → บันทึก owner → mint `pair.code` อายุ 5 นาที → engine boot → republish address+code ครั้งแรกแบบรอผล
+  แล้วทุก 5 นาที (`src/rendezvous.rs`)
+- **publish ผ่าน gh CLI** (`gh repo create --private`, `gh variable set`) ไม่ยิง HTTP เอง
+- **engine**: `aixodia-engine publish` (เดิม `pair`) สำหรับ `start` ครั้งที่สองบน engine ที่รันอยู่
 - **app**: `findEngine()` ถาม `GET /user` เอา login ก่อน แล้วอ่าน `<login>/aixodia-pair` —
   address จึงชี้ไป repo ของคนอื่นไม่ได้
 - **engine**: เพิ่ม `POST /auth/token` — app ส่ง GitHub token ครั้งเดียว engine ถาม `GET api.github.com/user`

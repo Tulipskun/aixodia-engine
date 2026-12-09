@@ -1,18 +1,23 @@
 //! Where the app finds this engine.
 //!
-//! A phone on the same Wi-Fi cannot guess `172.16.0.2:8787`, and the pairing
-//! link the engine prints is only useful to whoever is standing at the
-//! terminal. So the engine publishes the address, and the one-time pairing
-//! code, into a repository variable on a repository the owner controls:
-//! `AIXODIA_RENDEZVOUS` in [`repo`]. The app reads that variable with the
-//! GitHub token it signed in with and dials the engine directly, on the LAN.
+//! A phone on the same Wi-Fi cannot guess `172.16.0.2:8787`, so the engine
+//! announces itself where the same GitHub account can read it: the
+//! `AIXODIA_RENDEZVOUS` variable of `<owner>/aixodia-pair`, a private
+//! repository under the account `aixodia start` recorded. The app signs in with
+//! GitHub, asks who it is, and reads that account's announcement.
 //!
-//! The variable is not a secret channel and is not treated as one. It lives in
-//! a private repository whose collaborators are exactly the people who may use
-//! the engine, and the code in it expires in five minutes and is spent on the
-//! first use. Publishing is best-effort: an engine with no `gh`, no network, or
-//! a repository that refuses the write still pairs by hand, with the link the
-//! operator copied.
+//! There is no repository in the source tree and no fixed owner: every install
+//! publishes into its own account's namespace, so two people running this never
+//! see one another's engine. `aixodia start` creates the repository and sets the
+//! variable with the `gh` CLI it already required; the `gh` token, the request
+//! and its retries are the CLI's business, not this process's.
+//!
+//! The variable is not a secret channel and is not treated as one. It lives in a
+//! private repository whose collaborators are exactly the people who may use the
+//! engine, and the pairing code in it expires in five minutes and is spent on
+//! the first use. Publishing is best-effort: an engine with no `gh`, no network,
+//! or a repository that refuses the write still pairs by hand with the link the
+//! launcher printed.
 
 use serde::Serialize;
 use serde_json::json;
@@ -20,12 +25,7 @@ use serde_json::json;
 /// The repository variable the app reads. One name, one place.
 pub const VAR_NAME: &str = "AIXODIA_RENDEZVOUS";
 
-/// The repository the variable lives in, under whichever account publishes.
-///
-/// The repository is never a fixed one: every install publishes under its own
-/// GitHub account, so two people who run this engine never meet in each
-/// other's mailbox. The name is the only fixed part; the owner is the login the
-/// launcher recorded, which is also the login the app signed in as.
+/// The repository name, under whichever account publishes.
 pub const REPO_NAME: &str = "aixodia-pair";
 
 /// What the app learns from the variable.
@@ -36,8 +36,7 @@ pub struct Rendezvous {
     /// The engine's instance name, so a phone that remembers one machine can
     /// tell it from another.
     pub engine: String,
-    /// The pairing path with its code, or empty when the engine published
-    /// only its address.
+    /// The pairing path with its code, or empty when no live code exists.
     pub pair: String,
     /// Unix seconds after which `pair` is worthless.
     pub expires: i64,
@@ -84,150 +83,66 @@ pub fn repo() -> Result<String, String> {
 
 /// Creates `aixodia-pair` as a private repository when it does not exist yet.
 ///
-/// Every install does this once, on first publish. A repository that already
-/// exists answers `422`, which is the success of "the namespace is ready".
-/// Private is the point: the variable is readable by anyone with a token on
-/// the repository, and the collaborators of this repository are exactly the
-/// people who may use this engine.
-fn ensure_repository(
-    agent: &reqwest::blocking::Client,
-    token: &str,
-    repo: &str,
-) -> Result<(), String> {
-    let response = agent
-        .post("https://api.github.com/user/repos")
-        .header("User-Agent", "aixodia-engine")
-        .bearer_auth(token)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(&json!({
-            "name": repo.rsplit('/').next().unwrap_or(REPO_NAME),
-            "private": true,
-            "description": "AIxodia rendezvous: where an app finds its engine (no source)",
-            "auto_init": true,
-        }))
-        .send()
-        .map_err(|err| format!("cannot reach GitHub: {err}"))?;
-    match response.status().as_u16() {
-        201 | 422 => Ok(()),
-        status => Err(format!(
-            "GitHub refused to create {repo} ({status}): {}",
-            response.text().unwrap_or_default()
-        )),
+/// A repository that already exists makes `gh repo create` fail with "Name
+/// already exists", which is the success of "the namespace is ready". Private is
+/// the point: the variable is readable by anyone with a token on the repository,
+/// and the collaborators of this repository are exactly the people who may use
+/// this engine.
+fn ensure_repository(repo: &str) -> Result<(), String> {
+    match gh(&[
+        "repo",
+        "create",
+        repo,
+        "--private",
+        "--description",
+        "AIxodia rendezvous: where an app finds its engine (no source)",
+    ]) {
+        Ok(_) => Ok(()),
+        Err(err) if err.contains("already exists") => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
-/// The token to publish with: the one `gh` already holds. `aixodia start`
-/// required a `gh` login to record the owner, so this is normally present.
-pub fn token() -> Option<String> {
+/// Runs `gh` with the given arguments and returns its stdout, or its stderr as
+/// the error. One place, so a missing CLI is one message everywhere.
+fn gh(args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new("gh")
-        .args(["auth", "token"])
+        .args(args)
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .map_err(|err| format!("cannot run gh: {err}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if message.is_empty() {
+            format!("gh {} exited with {}", args.join(" "), output.status)
+        } else {
+            message
+        })
     }
-    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!token.is_empty()).then_some(token)
 }
 
 /// Writes the rendezvous into the repository variable.
 ///
-/// GitHub answers `201` for a create and `204` for an update; the variable is
-/// created once and then updated, so both are success. Everything else is
-/// reported as text for the operator, never retried: a wrong token or a wrong
-/// repository is not fixed by asking again.
+/// This is called by `aixodia start` once the engine is up: the browser the
+/// launcher would have told to run `aixodia pair` is not there, and a phone
+/// signed in with the same account is. The repository is created on the first
+/// publish and the variable is set over it every time — `gh variable set`
+/// creates a variable that is absent and replaces one that is present, which is
+/// the whole of the publish policy.
 pub fn publish(rendezvous: &Rendezvous) -> Result<(), String> {
-    let Some(token) = token() else {
-        return Err("gh is not signed in, so the app cannot be told where this engine is".into());
-    };
     let repo = repo()?;
-    let payload = rendezvous.to_json();
-    let url = format!("https://api.github.com/repos/{repo}/actions/variables/{VAR_NAME}");
-    let agent = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|err| format!("cannot build the GitHub client: {err}"))?;
-
-    // A clear of the one-time code only: the address stays, because the app
-    // still needs somewhere to dial after the code has been spent.
-    let patch = agent
-        .patch(&url)
-        .header("User-Agent", "aixodia-engine")
-        .bearer_auth(&token)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(&json!({"name": VAR_NAME, "value": payload}))
-        .send()
-        .map_err(|err| format!("cannot reach GitHub: {err}"))?;
-
-    match patch.status().as_u16() {
-        204 => Ok(()),
-        // Either the variable does not exist yet (no row) or the repository has
-        // never been created (a fresh account). Both are first-run states: make
-        // the namespace, then the variable.
-        404 | 403 => {
-            if repo_is_missing(&agent, &token, &repo)? {
-                ensure_repository(&agent, &token, &repo)?;
-            }
-            create(&agent, &token, &repo, &payload)
-        }
-        status => Err(format!(
-            "GitHub refused the update ({status}): {}",
-            patch.text().unwrap_or_default()
-        )),
-    }
-}
-
-/// True when the repository itself is absent, rather than only its variable.
-fn repo_is_missing(
-    agent: &reqwest::blocking::Client,
-    token: &str,
-    repo: &str,
-) -> Result<bool, String> {
-    let response = agent
-        .get(format!("https://api.github.com/repos/{repo}"))
-        .header("User-Agent", "aixodia-engine")
-        .bearer_auth(token)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .map_err(|err| format!("cannot reach GitHub: {err}"))?;
-    match response.status().as_u16() {
-        200 => Ok(false),
-        404 => Ok(true),
-        status => Err(format!(
-            "GitHub refused to look up {repo} ({status}): {}",
-            response.text().unwrap_or_default()
-        )),
-    }
-}
-
-/// The first publish of a fresh repository: the variable does not exist yet,
-/// so the update answers 404 and a create is what is wanted.
-fn create(
-    agent: &reqwest::blocking::Client,
-    token: &str,
-    repo: &str,
-    payload: &str,
-) -> Result<(), String> {
-    let url = format!("https://api.github.com/repos/{repo}/actions/variables");
-    let response = agent
-        .post(&url)
-        .header("User-Agent", "aixodia-engine")
-        .bearer_auth(token)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(&json!({"name": VAR_NAME, "value": payload}))
-        .send()
-        .map_err(|err| format!("cannot reach GitHub: {err}"))?;
-    match response.status().as_u16() {
-        201 => Ok(()),
-        status => Err(format!(
-            "GitHub refused the create ({status}): {}",
-            response.text().unwrap_or_default()
-        )),
-    }
+    ensure_repository(&repo)?;
+    gh(&[
+        "variable",
+        "set",
+        VAR_NAME,
+        "--repo",
+        &repo,
+        "--body",
+        &rendezvous.to_json(),
+    ])
+    .map(|_| ())
 }
 
 #[cfg(test)]

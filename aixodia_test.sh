@@ -20,12 +20,36 @@ make_gh() {
 #!/usr/bin/env bash
 # The login the launcher asks gh for. GH_FAKE_LOGIN is set by the tests that
 # care which account owns the engine; a test that wants "not signed in" leaves
-# it empty and gh exits non-zero, as the real one does.
+# it empty and gh exits non-zero, as the real one does. Every call that touches
+# GitHub is written down in GH_LOG so a test can assert what was published.
+if [ -n "${GH_LOG:-}" ]; then printf '%s\n' "$*" >> "$GH_LOG"; fi
 case "$1" in
   api) [ -n "${GH_FAKE_LOGIN:-}" ] || exit 1; printf '%s\n' "$GH_FAKE_LOGIN" ;;
   auth)
+    if [ "${2:-}" = "status" ]; then
+      [ -n "${GH_FAKE_LOGIN:-}" ] || exit 1
+      printf 'github.com\n  \u2713 Logged in to github.com account %s (GH_TOKEN)\n' "$GH_FAKE_LOGIN" >&2
+      if [ "${GH_FAKE_REPO_SCOPE:-1}" = "1" ]; then
+        printf "  - Token scopes: 'gist', 'repo', 'workflow'\n" >&2
+      else
+        printf "  - Token scopes: 'gist'\n" >&2
+      fi
+      exit 0
+    fi
+    # `gh auth login`: accepted, so the caller can ask for the login again. The
+    # real command asks for the scope the rendezvous needs; GH_LOG records it.
+    printf 'aixodia-test: gh auth login accepted\n'
+    exit 0 ;;
+  repo)
+    # `gh repo create` — an existing repository is a failed create.
+    if [ "${GH_FAKE_REPO_EXISTS:-0}" = "1" ]; then
+      echo "GraphQL: Name already exists on this account (createRepository)" >&2
+      exit 1
+    fi
+    printf 'https://github.com/%s\n' "${4:-owner/repo}"
+    exit 0 ;;
+  variable)
     [ -n "${GH_FAKE_LOGIN:-}" ] || exit 1
-    printf 'github.com\n  \u2713 Logged in to github.com account %s (GH_TOKEN)\n' "$GH_FAKE_LOGIN" >&2
     exit 0 ;;
 esac
 GH
@@ -56,6 +80,12 @@ STUB
 make_resident_engine() {
   cat > "$1" <<'STUB'
 #!/usr/bin/env bash
+# `update` and `publish` are one-shot commands, not a boot: a start that ran
+# the update check against this stub must not make it serve forever.
+case "${1:-}" in
+  update) echo "already the published build"; exit 0 ;;
+  publish) echo "fake publish called"; exit 0 ;;
+esac
 mkdir -p "$(dirname "$ENGINE_HEALTH_FILE")"
 printf '%s\n' "$$" > "$ENGINE_PID_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_CWD_FILE"
@@ -551,25 +581,54 @@ fi
 pid="$(cat "$home/pid" 2>/dev/null || true)"
 [ -n "$pid" ] && stop_engine "$pid"
 
-# `pair` is the engine's own subcommand; the launcher only points it at the same
-# state directory, which is where the code and the owner file live.
+# `start` checks for a published build before booting, so a machine that has
+# never been updated does not stay on the old one. A running engine is left
+# alone: replacing its image is `aixodia update`'s job, not a side effect of a
+# second start.
 setup
 bin="$fakebin/aixodia-engine"
-cat > "$bin" <<'STUB'
-#!/usr/bin/env bash
-if [ "$1" = "pair" ]; then
-  echo "pair-code-dir=$AIXODIA_STATE_DIR"
-  exit 0
-fi
-exit 0
-STUB
-chmod +x "$bin"
-out=$(run_launcher pair 2>&1)
-if printf '%s' "$out" | grep -q "pair-code-dir=$home/state"; then
-  pass "pair runs the engine against the launcher's state directory"
+make_resident_engine "$bin"
+live_url
+out=$(AIXODIA_SKIP_UPDATE=0 run_launcher start 2>&1)
+if printf '%s' "$out" | grep -q "already the published build"; then
+  pass "start checks for an update before booting the engine"
 else
-  fail "pair state directory (output=$out)"
+  fail "start did not check for an update (output=$out)"
 fi
+pid="$(cat "$home/pid" 2>/dev/null || true)"
+out=$(AIXODIA_SKIP_UPDATE=0 run_launcher start 2>&1)
+if printf '%s' "$out" | grep -q "engine already running (pid $pid)" &&
+   ! printf '%s' "$out" | grep -q "already the published build"; then
+  pass "a running engine is not updated by a second start"
+else
+  fail "second start tried to update a running engine (output=$out)"
+fi
+[ -n "$pid" ] && stop_engine "$pid"
+
+# There is no separate pairing command: `start` mints the code, and the engine
+# publishes the address and the code together when it boots.
+setup
+bin="$fakebin/aixodia-engine"
+make_resident_engine "$bin"
+live_url
+out=$(run_launcher start 2>&1)
+if grep -q "^aixodia: pair this phone: http://.*/auth/connect?code=" <<<"$out"; then
+  pass "start prints a one-time pairing link without a separate pair command"
+else
+  fail "start did not print a pairing link (output=$out)"
+fi
+if [ -s "$home/state/pair.code" ]; then
+  pass "start writes the pairing code where the engine spends it"
+else
+  fail "no pairing code was written"
+fi
+if ! grep -q "aixodia pair" "$LAUNCHER"; then
+  pass "the launcher no longer mentions a separate pair command"
+else
+  fail "the launcher still asks for 'aixodia pair'"
+fi
+pid="$(cat "$home/pid" 2>/dev/null || true)"
+[ -n "$pid" ] && stop_engine "$pid"
 
 # The owner is a decision, not a side effect: once recorded, a different active
 # gh account must not silently take the machine over.

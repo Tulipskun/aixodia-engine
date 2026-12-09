@@ -4,8 +4,8 @@
 #
 # The engine has no cloud dependency: it answers on this machine's LAN address,
 # and the person who may use it is the GitHub account `gh` is signed in as. That
-# owner is recorded once, here, and `aixodia pair` prints a one-time link into
-# the engine for whichever browser on the same network is to be let in.
+# owner is recorded once, here, and `start` mints the one-time link into the
+# engine for whichever browser on the same network is to be let in.
 set -euo pipefail
 
 AIXODIA_HOME="${AIXODIA_HOME:-$HOME/.aixodia}"
@@ -267,9 +267,24 @@ install_gh() {
   echo "aixodia: installed gh to $HOME/.local/bin/gh"
 }
 
-# Records who owns this engine: the GitHub login `gh` is signed in as. An owner
-# file that already names one is kept, because an owner is a decision, not a
-# side effect of whichever account happened to be active at boot.
+# True when the active gh token carries the `repo` scope, which is what reading
+# (and writing) the rendezvous variable needs. `gh auth status` lists the scopes
+# in a line of the form: - Token scopes: 'gist', 'repo', 'workflow'
+gh_has_repo_scope() {
+  gh auth status 2>&1 </dev/null | grep -i 'Token scopes' | grep -q "'repo'"
+}
+
+# Signs gh in with the scope the rendezvous needs. The default `gh auth login`
+# asks for a small scope set and would leave the variable unreadable, so the
+# scope is requested explicitly.
+gh_login_with_repo() {
+  gh auth login --hostname github.com --git-protocol https --web --scopes repo </dev/null
+}
+
+# Installs gh when it is absent (with the operator's agreement), makes sure it
+# is signed in with `repo`, and records the owner. Called by every path that can
+# start the engine, because the owner is what makes the rendezvous keyed to the
+# right account.
 ensure_owner() {
   local file login allowed want
   file="$(owner_file)"
@@ -278,7 +293,18 @@ ensure_owner() {
 
   if [ -z "$want" ] && [ -s "$file" ]; then
     login="$(sed -n 's/.*"login"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -1)"
-    [ -n "$login" ] && return 0
+    if [ -n "$login" ]; then
+      # The file records the owner, but gh may have been signed out since. The
+      # rendezvous is written with gh, so a stale file would mean an engine that
+      # never announces itself.
+      if command -v gh >/dev/null 2>&1 && ! gh_has_repo_scope; then
+        if interactive; then
+          echo "aixodia: gh is not signed in with the repo scope"
+          gh_login_with_repo && echo "aixodia: gh is signed in" || true
+        fi
+      fi
+      return 0
+    fi
   fi
 
   if [ -z "$want" ]; then
@@ -300,9 +326,20 @@ ensure_owner() {
     if [ -z "$login" ] && command -v gh >/dev/null 2>&1; then
       if interactive; then
         echo "aixodia: gh is installed but not signed in"
-        if gh auth login; then login="$(gh_login || true)"; fi
+        if gh_login_with_repo; then login="$(gh_login || true)"; fi
       elif [ "${AIXODIA_ASSUME_YES:-}" = "1" ]; then
-        echo "aixodia: gh is not signed in; run 'gh auth login' and 'aixodia start' again" >&2
+        echo "aixodia: gh is not signed in; run 'gh auth login --scopes repo' and 'aixodia start' again" >&2
+      fi
+    elif [ -n "$login" ]; then
+      # Signed in, but possibly without `repo`: a scoped-down login can read
+      # nothing of the rendezvous, so it is asked for the scope it needs.
+      if ! gh_has_repo_scope; then
+        if interactive; then
+          echo "aixodia: gh is signed in as $login without the repo scope"
+          gh_login_with_repo && login="$(gh_login || true)" || true
+        elif [ "${AIXODIA_ASSUME_YES:-}" = "1" ]; then
+          echo "aixodia: gh token is missing the repo scope; run 'gh auth refresh -s repo'" >&2
+        fi
       fi
     fi
   else
@@ -323,9 +360,63 @@ ensure_owner() {
   echo "aixodia: owner $login (allowed: ${allowed:-just $login})"
 }
 
+# Installs the published build when there is a newer one and the engine is not
+# running. A running engine updates in place through `aixodia update`, which
+# this does not repeat on every start: a boot that silently replaced the image
+# would also silently restart whatever the image was serving.
+#
+# Best-effort by design: a machine with no network starts the build it has.
+maybe_update() {
+  [ "${AIXODIA_SKIP_UPDATE:-}" = "1" ] && return 0
+  [ -n "$(live_pid || true)" ] && return 0
+  "$ENGINE_RESOLVED" update || echo "aixodia: update check skipped ($?); starting the installed build"
+  return 0
+}
+
+# Mints the one-time pairing code the rendezvous will carry, before the engine
+# boots. A phone that signs in with the same GitHub account has no terminal to
+# run a second command in, so the code is minted here and published with the
+# address instead.
+mint_pair_code() {
+  local dir code expires tmp
+  dir="$(state_dir)"
+  mkdir -p "$dir" || die "cannot create $dir"
+  code="$(od -An -N18 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  [ "${#code}" -ge 32 ] || die "cannot read a random pairing code from /dev/urandom"
+  # The engine spends a code this long after it was minted; auth::PAIR_TTL holds
+  # the same number.
+  expires=$(( $(date +%s) + 300 ))
+  tmp="$(mktemp "$dir/.pair.XXXXXX")" || die "cannot write $dir/pair.code"
+  printf '%s\n%s\n' "$code" "$expires" > "$tmp"
+  chmod 600 "$tmp" || die "cannot protect $dir/pair.code"
+  mv "$tmp" "$dir/pair.code" || die "cannot write $dir/pair.code"
+  PAIR_CODE="$code"
+}
+
+# This machine's LAN address, for the link printed after a start, or nothing.
+lan_ip() {
+  local ip
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
+  [ -n "$ip" ] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  printf '%s\n' "$ip"
+}
+
+# The one-time link for the code `mint_pair_code` just wrote.
+print_pair_link() {
+  local ip
+  ip="$(lan_ip)"
+  if [ -z "$ip" ] || [ -z "${PAIR_CODE:-}" ]; then
+    echo "aixodia: this machine has no LAN address; a phone cannot reach it" >&2
+    return 0
+  fi
+  echo "aixodia: pair this phone: http://$ip:8787/auth/connect?code=$PAIR_CODE"
+  echo "aixodia: it works once and expires in 5 minutes"
+}
+
 cmd_start() {
   local file pid raw waited gone
   require_prerequisites
+  maybe_update
   file="$(pid_path)"
   gone=0
 
@@ -334,8 +425,15 @@ cmd_start() {
     printf '%s\n' "$pid" > "$file"
     echo "aixodia: engine already running (pid $pid)"
     echo "aixodia: log $(log_path)"
+    # A second start asks for a fresh link, so a new code is minted and
+    # announced without restarting the engine that is already healthy.
+    mint_pair_code
+    "$ENGINE_RESOLVED" publish >/dev/null 2>&1 || echo "aixodia: could not announce the new code" >&2
+    print_pair_link
     return 0
   fi
+
+  mint_pair_code
 
   pid="$(pidfile_pid)"
   if [ -n "$pid" ]; then
@@ -385,6 +483,9 @@ cmd_start() {
     if [ -n "$(live_pid)" ]; then
       pid="$(pidfile_pid)"
       echo "aixodia: engine running (pid ${pid:-$(raw_pid)}), log $(log_path)"
+      # The engine publishes the address and the code itself as its first act;
+      # this repeats the link so the operator has it in the terminal too.
+      print_pair_link
       return 0
     fi
     raw="$(raw_pid)"
@@ -490,14 +591,14 @@ cmd_update() {
   "$resolved" update
 }
 
-# Prints a one-time pairing link for a browser on this network. The engine mints
-# and spends the code, so this only has to reach it: a short flag to the binary,
-# which writes the code beside the owner file the engine reads.
-cmd_pair() {
+# Announces the current address and the live code now, for a second start or
+# after a lease changed. The engine does this itself at boot; this is the
+# operator asking again.
+cmd_publish() {
   local engine
   engine="$(engine_path)"
   mkdir -p "$(state_dir)" || die "cannot create $(state_dir)"
-  AIXODIA_STATE_DIR="$(state_dir)" exec "$engine" pair
+  AIXODIA_STATE_DIR="$(state_dir)" exec "$engine" publish
 }
 
 # Foreground mode, for a supervisor that wants to own the process. It execs the
@@ -616,21 +717,24 @@ usage() {
   cat <<'USAGE'
 usage: aixodia <command>
 
-  start          run the engine detached in its own session, then return
+  start          check for an update, sign gh in with the repo scope, run the
+                 engine, and announce its address and a one-time link
   status         print the running engine's health
   logs [n]       print the latest n log-table entries (default 40), or the
                  engine log file when the engine is not answering
   stop           send SIGTERM to the running engine and clear the pid file
-  pair           print a one-time link to let a browser on this network in
   update         update the running engine in place, or install when stopped
+  publish        announce the current address and the live pairing code again
   autostart on   start the engine whenever a shell opens
   autostart off  forget it and remove that hook
   autostart      report whether the hook is installed
   serve          run the engine in this process, for a supervisor to own
 
-The owner is the GitHub account `gh` is signed in as; `aixodia start` records it
-once and `aixodia pair` lets a browser on the same network in. Nothing here needs
-a Cloudflare account. AIXODIA_BIND sets the address the engine listens on
+The owner is the GitHub account `gh` is signed in as; `aixodia start` records it,
+mints a one-time pairing code, and the engine publishes both into
+`<owner>/aixodia-pair` so an app signed in with the same account finds it.
+Nothing here needs a Cloudflare account or a separate pairing command.
+AIXODIA_BIND sets the address the engine listens on
 (default 0.0.0.0; set 127.0.0.1 for this machine only).
 State, pid file (aixodia.pid) and log (engine.log) live in AIXODIA_HOME, by default ~/.aixodia.
 USAGE
@@ -641,7 +745,7 @@ case "${1:-start}" in
   status) cmd_status ;;
   logs) cmd_logs "${2:-40}" ;;
   stop) cmd_stop ;;
-  pair) cmd_pair ;;
+  publish) cmd_publish ;;
   update) cmd_update ;;
   autostart) cmd_autostart "${2:-}" ;;
   serve) cmd_serve ;;
