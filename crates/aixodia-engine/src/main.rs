@@ -15,6 +15,7 @@ mod http;
 mod instance;
 mod p2p_service;
 mod registry;
+mod rendezvous;
 mod screen;
 mod tunnel;
 mod update_api;
@@ -38,6 +39,12 @@ use aixodia_terminal::Server as TerminalServer;
 use tunnel::{now_unix, version_string};
 
 fn main() {
+    // `pair` publishes with the blocking GitHub client, and a blocking drop
+    // inside a tokio runtime panics. It is a one-shot command with no async
+    // work at all, so it runs before the runtime exists.
+    if std::env::args().nth(1).as_deref() == Some("pair") {
+        std::process::exit(pair_once());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -54,7 +61,6 @@ async fn async_main() {
 
     match std::env::args().nth(1).as_deref() {
         Some("update") => std::process::exit(update_once().await),
-        Some("pair") => std::process::exit(pair_once()),
         Some("term-holder") => {
             let arg = |n: usize| std::env::args().nth(n);
             let id = arg(2).unwrap_or_default();
@@ -159,6 +165,34 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         host::lan_base(host::PORT).unwrap_or_else(|| format!("http://127.0.0.1:{}", host::PORT)),
     );
     let _ = public_name.set(keys.name().to_string());
+
+    // Announce where this engine is, so an app signed in with the same GitHub
+    // account finds it without an address typed in. Refreshed every five
+    // minutes so a lease that has fallen out of DHCP is republished and the
+    // app's view is never far behind. The code is not included here — only
+    // `aixodia pair` publishes one — so this row is just an address.
+    {
+        let base = daemon_url.to_string();
+        let engine = keys.name().to_string();
+        tokio::spawn(async move {
+            loop {
+                let row = rendezvous::Rendezvous {
+                    base: base.clone(),
+                    engine: engine.clone(),
+                    pair: String::new(),
+                    expires: 0,
+                    updated_at: now_unix(),
+                };
+                let outcome = tokio::task::spawn_blocking(move || rendezvous::publish(&row)).await;
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
+                    Err(err) => tracing::warn!("rendezvous: {err}"),
+                }
+                tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+            }
+        });
+    }
 
     d1log::start()?;
     d1log::info("engine started");
@@ -530,14 +564,36 @@ fn pair_once() -> i32 {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
+    let pair = host::pair_url(&base, &code);
     println!("Open this link on a device on the same network:");
     println!();
-    println!("  {}", host::pair_url(&base, &code));
+    println!("  {pair}");
     println!();
     println!(
         "It works once and expires in {} minutes. Run 'aixodia pair' again for a new one.",
         auth::PAIR_TTL.as_secs() / 60
     );
+
+    // What the app signed in with the same GitHub account will read: this
+    // engine's address even when the code has expired, and the live code while
+    // it lasts. A write that does not land is not a failed pairing — the link
+    // above still works — so it is a warning, not an exit.
+    let rendezvous = rendezvous::Rendezvous {
+        base: base.clone(),
+        engine: instance::machine_name().unwrap_or_default(),
+        pair: pair
+            .trim_start_matches(base.trim_end_matches('/'))
+            .to_string(),
+        expires,
+        updated_at: now_unix(),
+    };
+    match rendezvous::publish(&rendezvous) {
+        Ok(()) => println!(
+            "Published to {} so a signed-in app can find this engine.",
+            rendezvous::repo()
+        ),
+        Err(err) => eprintln!("warning: could not publish the address: {err}"),
+    }
     0
 }
 

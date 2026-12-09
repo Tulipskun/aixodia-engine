@@ -14,6 +14,19 @@
 
 ---
 
+## 0.6 การพบกันระหว่าง app กับ engine: GitHub → repo variable
+
+- **engine**: `aixodia pair` เขียน `AIXODIA_RENDEZVOUS` ลง repo `Tulipskun/aixodia-pair` (private, ไม่มี source)
+  ผ่าน token จาก `gh auth token`; engine ที่รันอยู่ republish ทุก 5 นาที (`src/rendezvous.rs`)
+- **engine**: เพิ่ม `POST /auth/token` — app ส่ง GitHub token ครั้งเดียว engine ถาม `GET api.github.com/user`
+  แล้วเทียบกับ allowlist ตอบกลับเป็น session cookie value ของตัว engine เอง
+- **app**: `data/remote/GitHubLogin.kt` แทน `DeviceFlow` (ลบ Worker auth ออก)
+  GitHub device flow → อ่าน rendezvous variable → `POST /auth/token` → เก็บ session
+- `aixodia pair` รันก่อน tokio runtime เพราะ blocking reqwest drop ใน async panic
+- `AIXODIA_PAIR_REPO` override repo ได้; ไม่มี gh ก็ยัง pair ด้วยลิงก์มือได้
+
+---
+
 ## 0.5 อัปเดตล่าสุด: ตัด Cloudflare ออก เหลือ LAN-only + pairing
 
 commit `p2p: replace chat and the tunnel with direct WebRTC` (305eab6) ลบ tunnel/chat ออกแล้ว

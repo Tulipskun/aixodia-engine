@@ -147,8 +147,10 @@ There are exactly two credentials, and both are decided by this machine:
   second attempt after it has been spent is refused.
 * **The session cookie** that exchange sets, on every request afterwards.
 
-`/healthz`, `/auth/connect` and a socket dial carrying a handler-minted ticket
-are the only unauthenticated routes. Everything else — files, settings, logs,
+`/healthz`, `/auth/connect`, `/auth/token` and a socket dial carrying a
+handler-minted ticket are the only unauthenticated routes. `/auth/token` trades
+the GitHub token an app signed in with for this engine's session, so the phone
+does not have to be standing at the terminal to pair. Everything else — files, settings, logs,
 backup, devices, terminal, screen, `/room` — answers only the owner. A browser
 that asks for HTML without a session gets a sign-in page that says which login
 to use and to run `aixodia pair`; anything else gets
@@ -157,6 +159,18 @@ to use and to run `aixodia pair`; anything else gets
 A bearer naming the owner's GitHub login is also accepted, which is what a CLI
 or a paired phone presents. It is compared as a login, not verified as a token,
 so an offline LAN never has to call GitHub to answer.
+
+## Finding this engine from the app
+
+`aixodia pair` writes this engine's LAN address and its one-time code into the
+`AIXODIA_RENDEZVOUS` variable of `Tulipskun/aixodia-pair` — a private
+repository that holds announcements and no code. The app signs in with GitHub
+(the same account `gh` is signed in as), reads that variable, and dials the
+address directly. Override the repository with `AIXODIA_PAIR_REPO=owner/repo`;
+the variable write uses the token `gh auth token` already holds, and a machine
+with no `gh` simply pairs by hand with the printed link. The engine also
+republishes its address every five minutes while running, so a DHCP lease that
+changed is picked up.
 
 The machine's own state (settings, backup config, MCP upstream and device list,
 handover note) lives in `aixodia-local.db` in that same directory: the engine no

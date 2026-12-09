@@ -58,6 +58,11 @@ pub const PAIR_PATH: &str = "/auth/connect";
 /// The file `aixodia pair` writes its code and expiry into.
 pub const PAIR_FILE: &str = "pair.code";
 
+/// Where the app trades the GitHub token it signed in with for this engine's
+/// own session. Public, because holding a valid GitHub token *is* the
+/// credential; the answer is a cookie value, not a GitHub token.
+pub const TOKEN_PATH: &str = "/auth/token";
+
 /// The owner's GitHub login and the extra logins allowed beside it, as the
 /// launcher recorded them.
 #[derive(Debug, Clone, Deserialize)]
@@ -292,11 +297,90 @@ fn next_path(next: &str) -> String {
     }
 }
 
+/// Body of the token exchange: the GitHub access token the app holds.
+#[derive(Debug, Deserialize)]
+pub struct TokenBody {
+    /// A `gho_`/`ghu_`/`ghp_` token, or the login itself when the caller has
+    /// already proved who it is some other way (the CLI).
+    pub token: String,
+}
+
+/// Answers with this engine's session value for a caller who can prove they
+/// are the owner.
+///
+/// The proof is a GitHub token: `GET https://api.github.com/user` with it names
+/// an account, and that account has to be on the allowlist. The token is not
+/// stored and never leaves this function — what the app keeps is the signed
+/// session value, which the engine can check without any network at all. So
+/// signing in needs GitHub once, and every request afterwards is offline.
+async fn exchange(State(auth): State<Arc<Auth>>, Json(body): Json<TokenBody>) -> Response {
+    let presented = body.token.trim().to_string();
+    if presented.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "a token is required"})),
+        )
+            .into_response();
+    }
+
+    // A login (not a token) is accepted directly: the CLI signs in with `gh`
+    // and already knows who it is.
+    if auth.is_owner(&presented) {
+        return session_answer(&auth, &presented);
+    }
+
+    match github_login(&presented).await {
+        Ok(login) if auth.is_owner(&login) => session_answer(&auth, &login),
+        Ok(login) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "not the owner", "login": login})),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "GitHub refused the token", "detail": err})),
+        )
+            .into_response(),
+    }
+}
+
+fn session_answer(auth: &Auth, login: &str) -> Response {
+    let expires = crate::tunnel::now_unix() + SESSION_TTL.as_secs() as i64;
+    Json(json!({
+        "login": login.to_ascii_lowercase(),
+        "token": auth.session_cookie(login, expires),
+        "expires_at": expires,
+    }))
+    .into_response()
+}
+
+/// The GitHub login a token belongs to, or the reason it could not be asked.
+async fn github_login(token: &str) -> Result<String, String> {
+    let response = reqwest::Client::new()
+        .get("https://api.github.com/user")
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "aixodia-engine")
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|err| err.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|err| err.to_string())?;
+    body.get("login")
+        .and_then(|value| value.as_str())
+        .map(|login| login.to_string())
+        .ok_or_else(|| "the answer did not name a login".to_string())
+}
+
 /// The router the pairing exchange is mounted on. It is merged before the
 /// guard so it can be reached without a session.
 pub fn router(auth: Arc<Auth>) -> Router {
     Router::new()
         .route(PAIR_PATH, get(connect))
+        .route(TOKEN_PATH, axum::routing::post(exchange))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(auth)
 }
@@ -332,7 +416,7 @@ fn bearer(headers: &HeaderMap) -> &str {
 /// credential. A socket dial that carries a ticket is let through here because
 /// only the handler that minted the ticket can spend it.
 fn is_public(path: &str, query: Option<&str>) -> bool {
-    if path == "/healthz" || path == PAIR_PATH {
+    if path == "/healthz" || path == PAIR_PATH || path == TOKEN_PATH {
         return true;
     }
     matches!(path, "/terminal" | "/api/screen") && query.is_some_and(|q| q.contains("ticket="))
@@ -556,10 +640,74 @@ mod tests {
         std::env::remove_var("AIXODIA_STATE_DIR");
     }
 
+    /// The exchange the app uses: the login it proved is traded for a cookie,
+    /// and that cookie opens the door. A login outside the allowlist is
+    /// refused before any cookie is minted.
+    #[tokio::test]
+    async fn a_proven_login_is_traded_for_a_cookie_that_opens_the_door() {
+        use tower::ServiceExt as _;
+
+        let auth = Arc::new(auth(&["owner"]));
+        let door = Router::new()
+            .route("/secret", axum::routing::get(|| async { "open" }))
+            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard))
+            .merge(router(auth.clone()));
+
+        let refused = door
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(TOKEN_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"stranger"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+        let granted = door
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(TOKEN_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"owner"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(granted.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(granted.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let session = json["token"].as_str().unwrap();
+        assert_eq!(json["login"], "owner");
+
+        let opened = door
+            .oneshot(
+                Request::builder()
+                    .uri("/secret")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+    }
+
     #[test]
     fn healthz_and_the_exchange_are_reachable_without_a_session() {
         assert!(is_public("/healthz", None));
         assert!(is_public(PAIR_PATH, Some("code=x")));
+        assert!(
+            is_public(TOKEN_PATH, None),
+            "the token exchange is the door"
+        );
         assert!(is_public("/terminal", Some("ticket=abc")));
         assert!(!is_public("/api/settings", None));
         assert!(!is_public("/terminal", Some("cols=80")));
