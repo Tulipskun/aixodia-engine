@@ -99,7 +99,6 @@ dependencies = [
  "aixodia-io",
  "aixodia-local",
  "aixodia-net",
- "aixodia-p2p",
  "aixodia-relay",
  "aixodia-screen",
  "aixodia-selfupdate",
@@ -213,11 +212,15 @@ dependencies = [
 name = "aixodia-relay"
 version = "0.1.0"
 dependencies = [
+ "aixodia-p2p",
+ "aixodia-screen",
  "aixodia-terminal",
  "aixodia-wsock",
+ "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",

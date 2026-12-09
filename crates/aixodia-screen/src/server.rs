@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -968,19 +968,11 @@ async fn socket(
     if !hub.tickets.admits(&request, &hub.token) {
         return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
     }
-    // Apply the same limits to query parameters and settings sent over the
-    // socket. Dimensions are used only if we are opening a new pane.
-    let query = request.uri().query().unwrap_or_default();
-    let asked = ClientMessage::Settings {
-        width: query_param(query, "width"),
-        height: query_param(query, "height"),
-        fps: query_param(query, "fps"),
-        tile: query_param(query, "tile"),
-        quality: query_param::<u32>(query, "quality").map(|v| v as u8),
-        codec: query_param(query, "codec"),
-    };
-    hub.update(&asked);
-    ws.on_upgrade(move |socket| connection(socket, hub))
+    let query = request.uri().query().unwrap_or_default().to_owned();
+    ws.on_upgrade(move |socket| async move {
+        let (sink, source) = socket.split();
+        attach(hub, &query, sink, source).await;
+    })
 }
 
 /// The cursor, as a viewer reads it: its pixels, its hot spot, and what it says
@@ -1016,12 +1008,25 @@ fn query_param<T: std::str::FromStr>(query: &str, name: &str) -> Option<T> {
         .and_then(|(_, value)| value.parse().ok())
 }
 
-async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
+/// Serves an authenticated viewer over either screen transport.
+pub async fn attach<S, R, E>(hub: Arc<ScreenHub>, query: &str, mut sink: S, mut source: R)
+where
+    S: futures_util::Sink<Message> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    hub.update(&ClientMessage::Settings {
+        width: query_param(query, "width"),
+        height: query_param(query, "height"),
+        fps: query_param(query, "fps"),
+        tile: query_param(query, "tile"),
+        quality: query_param::<u32>(query, "quality").map(|v| v as u8),
+        codec: query_param(query, "codec"),
+    });
     if let Err(reason) = hub.ensure_screen() {
         // Nothing to show. Say why once and stop, rather than streaming a black
         // rectangle the client cannot tell from a broken socket.
         let message = serde_json::json!({ "type": "error", "reason": reason });
-        let _ = socket.send(Message::Text(message.to_string().into())).await;
+        let _ = sink.send(Message::Text(message.to_string().into())).await;
         return;
     }
 
@@ -1037,7 +1042,7 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
         shm,
         codec: settings.codec.as_str(),
     };
-    if socket
+    if sink
         .send(Message::Text(
             serde_json::to_string(&hello).unwrap_or_default().into(),
         ))
@@ -1054,7 +1059,7 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
         // The greeting's width and height are the picture this client is about to
         // be shown, so the shape arrives with a place in those same pixels.
         let message = cursor_message(&cursor, hub.cursor_position());
-        if socket
+        if sink
             .send(Message::Text(message.to_string().into()))
             .await
             .is_err()
@@ -1063,19 +1068,18 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
         }
     }
 
-    // Input is read by a task of its own, not by the loop that sends pictures.
+    // Input is read independently of the loop that sends pictures.
     //
     // One loop served both at first, and the pointer then arrived at the speed
     // the pictures left: measured from the phone, a 200-pixel drag went on
     // moving the desktop's pointer for five seconds after the finger had left,
     // because sixty small messages sat behind a few hundred kilobytes of frames
     // in the same task. A mouse cannot be slower than the picture it moves on.
-    let (mut sink, mut source) = socket.split();
     let viewer = ViewerInput {
         hub: Arc::clone(&hub),
         id: hub.next_viewer_id.fetch_add(1, Ordering::Relaxed),
     };
-    let mut input_task = tokio::spawn(async move {
+    let input = async move {
         while let Some(message) = source.next().await {
             let Ok(message) = message else { break };
             match message {
@@ -1089,8 +1093,18 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
                 _ => {}
             }
         }
-    });
+    };
 
+    tokio::select! {
+        _ = input => {}
+        _ = pictures(hub, sink, settings) => {}
+    }
+}
+
+async fn pictures<S>(hub: Arc<ScreenHub>, mut sink: S, settings: Settings)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
     // Subscribe before the first frame, not after it.
     //
     // The capture loop publishes a diff against the previous frame and moves its
@@ -1111,7 +1125,6 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     if settings.codec == Codec::Jpeg {
         if let Ok(first) = hub.full_frame() {
             if sink.send(first).await.is_err() {
-                input_task.abort();
                 return;
             }
         }
@@ -1128,39 +1141,40 @@ async fn connection(mut socket: WebSocket, hub: Arc<ScreenHub>) {
     // viewers rather than letting the first connection own the loop is what
     // keeps it alive for the others when that first connection leaves.
     let start_capture = hub.viewers.lock().unwrap_or_else(|e| e.into_inner()).join();
+    let _viewing = CaptureGuard(&hub);
     if start_capture {
         let capture_hub = Arc::clone(&hub);
         tokio::task::spawn_blocking(move || run_capture(capture_hub));
     }
 
     loop {
-        tokio::select! {
-            _ = &mut input_task => break,
-            // Frames to the client.
-            frame = frames.recv() => {
-                match frame {
-                    Ok(message) => {
-                        if sink.send((*message).clone()).await.is_err() {
-                            break;
-                        }
-                    }
-                    // Drop the backlog and let the capture loop send a whole
-                    // frame in whichever codec it is currently publishing.
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "screen: client lagged, requesting a whole frame");
-                        frames = frames.resubscribe();
-                        hub.keyframe_wanted.store(true, Ordering::SeqCst);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+        match frames.recv().await {
+            Ok(message) => {
+                if sink.send((*message).clone()).await.is_err() {
+                    break;
                 }
             }
+            // Drop the backlog and let the capture loop send a whole frame.
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::debug!(skipped, "screen: client lagged, requesting a whole frame");
+                frames = frames.resubscribe();
+                hub.keyframe_wanted.store(true, Ordering::SeqCst);
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
-    input_task.abort();
-    hub.viewers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .leave();
+}
+
+struct CaptureGuard<'a>(&'a ScreenHub);
+
+impl Drop for CaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leave();
+    }
 }
 
 /// The capture loop: one frame every `1000 / fps` milliseconds while at least

@@ -18,7 +18,6 @@ default = []
 
 [dependencies]
 aixodia-net = { path = "../aixodia-net" }
-aixodia-p2p = { path = "../aixodia-p2p" }
 aixodia-state = { path = "../aixodia-state" }
 aixodia-db = { path = "../aixodia-db" }
 aixodia-local = { path = "../aixodia-local" }

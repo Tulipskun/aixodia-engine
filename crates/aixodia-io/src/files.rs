@@ -24,6 +24,18 @@ use crate::gateway::{write_error, write_json};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+struct PendingUpload(PathBuf);
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.0) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%err, path = %self.0.display(), "could not remove temporary upload");
+            }
+        }
+    }
+}
+
 pub fn router<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -295,11 +307,12 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
     }
     let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(".aixodia-upload-{}-{seq}.part", std::process::id()));
-    let mut file = match tokio::fs::OpenOptions::new()
+    // Establish ownership of the temporary path before the first suspension,
+    // so cancellation cannot leave a file created by a detached open task.
+    let file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
-        .await
     {
         Ok(file) => file,
         Err(err) => {
@@ -310,22 +323,20 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
             )
         }
     };
+    let temp = PendingUpload(temp);
+    let mut file = tokio::fs::File::from_std(file);
     let mut written = 0u64;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(err) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&temp).await;
                 return write_error(StatusCode::BAD_GATEWAY, "upload_error", &err.to_string());
             }
         };
         written = match written.checked_add(chunk.len() as u64) {
             Some(size) => size,
             None => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&temp).await;
                 return write_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "too_large",
@@ -334,8 +345,6 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
             }
         };
         if let Err(err) = file.write_all(&chunk).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(&temp).await;
             return write_error(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "filesystem_error",
@@ -344,8 +353,6 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
         }
     }
     if let Err(err) = file.flush().await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&temp).await;
         return write_error(
             StatusCode::INSUFFICIENT_STORAGE,
             "filesystem_error",
@@ -353,21 +360,12 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
         );
     }
     drop(file);
-    if !query.overwrite && tokio::fs::symlink_metadata(&destination).await.is_ok() {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return write_error(
-            StatusCode::CONFLICT,
-            "already_exists",
-            "destination appeared during upload",
-        );
-    }
     let publish = if query.overwrite {
-        tokio::fs::rename(&temp, &destination).await
+        std::fs::rename(&temp.0, &destination)
     } else {
-        tokio::fs::hard_link(&temp, &destination).await
+        std::fs::hard_link(&temp.0, &destination)
     };
     if let Err(err) = publish {
-        let _ = tokio::fs::remove_file(&temp).await;
         let status = if err.kind() == std::io::ErrorKind::AlreadyExists {
             StatusCode::CONFLICT
         } else {
@@ -375,7 +373,6 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
         };
         return write_error(status, "filesystem_error", &err.to_string());
     }
-    let _ = tokio::fs::remove_file(&temp).await;
     let mime = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())

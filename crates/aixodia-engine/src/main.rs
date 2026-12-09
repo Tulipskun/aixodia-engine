@@ -14,7 +14,6 @@ mod handover;
 mod host;
 mod http;
 mod instance;
-mod p2p_service;
 mod registry;
 mod rendezvous;
 mod screen;
@@ -297,33 +296,23 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
 
     let update_wake = Arc::new(tokio::sync::Notify::new());
 
-    let rpc = gateway
+    let api = gateway
         .router()
         .merge(screen::router(screen.clone()))
         .merge(terminal.router())
-        .merge(update_api::router(update_wake.clone()));
-    let relay_cfg = Arc::new(aixodia_relay::Config {
-        token: daemon_url.to_string(),
-        api: rpc,
+        .merge(update_api::router(update_wake.clone()))
+        .merge(devices::Devices::new(store.clone()).await?.router());
+    let room = aixodia_relay::router(aixodia_relay::Config {
+        api: api.clone(),
         term: terminal.clone(),
+        screen,
+        shutdown: cancel.clone(),
     });
 
-    // Direct phone ↔ engine transport. Enabled when a signaling Worker URL is
-    // configured; it carries the same RPC/terminal/files API over WebRTC
-    // DataChannels. This is a deployment choice, not a data-path fallback.
-    spawn_p2p(relay_cfg.clone(), cancel.clone());
-
-    let mut mux = gateway
-        .router()
-        .merge(screen::router(screen.clone()))
-        .merge(terminal.router())
-        .merge(aixodia_relay::router(relay_cfg))
-        .merge(update_api::router(update_wake.clone()))
-        .merge(devices::Devices::new(store.clone()).await?.router())
-        // The pairing exchange has to be reachable before any session exists,
-        // so it is merged ahead of the guard rather than behind it.
-        .merge(auth::router(auth.clone()));
-    mux = mux.layer(middleware::from_fn_with_state(auth.clone(), auth::guard));
+    let mux = api
+        .merge(room)
+        .merge(auth::router(auth.clone()))
+        .layer(middleware::from_fn_with_state(auth, auth::guard));
 
     handover::set_put_handover_state(Some(Arc::new(store.clone())));
     if let Some(base) = host::lan_base(host::PORT) {
@@ -367,41 +356,6 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Start the direct P2P transport when it is configured. A missing signaling
-/// URL means the operator has not opted into P2P yet, so the service is simply
-/// not started; any other configuration error is fatal and logged as such.
-fn spawn_p2p(relay_cfg: Arc<aixodia_relay::Config>, cancel: CancellationToken) {
-    let config = match aixodia_p2p::Config::from_env() {
-        Ok(config) => config,
-        Err(err) if err.to_string().contains("AIXODIA_P2P_SIGNAL_URL") => {
-            tracing::info!("P2P transport not configured (no AIXODIA_P2P_SIGNAL_URL)");
-            return;
-        }
-        Err(err) => {
-            tracing::error!("invalid P2P configuration: {err}");
-            return;
-        }
-    };
-    let (identity, allowlist) = match aixodia_p2p::load_identity_and_allowlist(&config) {
-        Ok(pair) => pair,
-        Err(err) => {
-            tracing::error!("cannot load P2P identity/allowlist: {err}");
-            return;
-        }
-    };
-    let ctx = p2p_service::P2pContext {
-        config,
-        relay_cfg,
-        identity,
-        allowlist,
-    };
-    tokio::spawn(async move {
-        if let Err(err) = p2p_service::run(ctx, cancel).await {
-            tracing::error!("p2p service stopped: {err}");
-        }
-    });
 }
 
 /// The router the listening socket dispatches to, empty until it is built.

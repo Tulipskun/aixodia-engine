@@ -1,6 +1,6 @@
 [package]
 name = "aixodia-p2p"
-description = "WebRTC DataChannel transport, signaling and device pairing"
+description = "WebRTC DataChannel transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

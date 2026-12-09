@@ -1,73 +1,32 @@
 //! A WebRTC peer connection carrying the engine's channels over DataChannels.
 //!
-//! The engine is the offerer: a phone asks to connect through the signaling
-//! Worker, the engine creates an offer, and the answer comes back the same way.
-//! ICE candidates are trickled through the same mailbox. Once the connection is
-//! up, each application channel (`rpc`, `term`, `screen`, `files`) is a
-//! DataChannel; `screen` is deliberately unordered and lossy so a stale frame
-//! is dropped rather than queued.
+//! The phone offers and the engine answers. SDP and ICE travel through the
+//! authenticated room socket. Screen deltas and input share the same ordered,
+//! reliable delivery contract as terminal, RPC and files.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer,
+    RTCIceServer, RTCPeerConnectionState,
 };
 
-pub use webrtc::data_channel::{DataChannel as DataChannelHandle, RTCDataChannelInit};
+pub use webrtc::data_channel::{
+    DataChannel as DataChannelHandle, DataChannelEvent as ChannelEvent, RTCDataChannelInit,
+    RTCDataChannelState,
+};
 pub use webrtc::peer_connection::{
-    RTCIceCandidateInit, RTCIceGatheringState, RTCPeerConnectionIceEvent, RTCSdpType,
-    RTCSessionDescription,
+    RTCIceCandidateInit, RTCPeerConnectionIceEvent, RTCSdpType, RTCSessionDescription,
 };
 
 /// The channels the engine exposes. Kept in one place so the phone and the
 /// engine agree on labels.
-pub const CHANNELS: &[Channel] = &[
-    Channel::new("rpc", Reliability::Reliable),
-    Channel::new("term", Reliability::Reliable),
-    Channel::new("screen", Reliability::Lossy),
-    Channel::new("files", Reliability::Reliable),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Channel {
-    pub label: &'static str,
-    pub reliability: Reliability,
-}
-
-impl Channel {
-    const fn new(label: &'static str, reliability: Reliability) -> Self {
-        Self { label, reliability }
-    }
-
-    fn init(self) -> RTCDataChannelInit {
-        let mut init = RTCDataChannelInit::default();
-        match self.reliability {
-            Reliability::Reliable => {
-                init.ordered = true;
-            }
-            Reliability::Lossy => {
-                init.ordered = false;
-                init.max_retransmits = Some(0);
-            }
-        }
-        init
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reliability {
-    /// Every byte arrives, in order: terminal, files, RPC.
-    Reliable,
-    /// Late frames are dropped: screen pixels.
-    Lossy,
-}
+pub const CHANNELS: [&str; 4] = ["rpc", "term", "screen", "files"];
 
 /// An ICE server as configured by the operator. A `turn:` URL needs a username
 /// and credential; a `stun:` URL does not.
@@ -90,9 +49,8 @@ impl IceServer {
     }
 }
 
-/// STUN servers used when the operator has not configured any. Google's public
-/// STUN is the conventional default; a deployment with symmetric NAT must add
-/// a TURN server explicitly — there is no silent tunnel fallback.
+/// The room uses STUN only. When ICE can't find a direct path the room's
+/// WebSocket continues to carry application traffic.
 pub fn default_ice_servers() -> Vec<IceServer> {
     vec![IceServer {
         urls: vec!["stun:stun.l.google.com:19302".to_string()],
@@ -108,12 +66,10 @@ pub struct Message {
     pub data: BytesMut,
 }
 
-/// The event handler receives ICE candidates, DataChannel opens and gathering
-/// completion, then pushes events to channels the caller drains.
 struct Handler {
     candidates: mpsc::UnboundedSender<RTCIceCandidateInit>,
     channels: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
-    gather_done: mpsc::UnboundedSender<()>,
+    disconnected: watch::Sender<bool>,
 }
 
 #[async_trait]
@@ -127,10 +83,14 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
 
-    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        if state == RTCIceGatheringState::Complete {
-            info!("ice gathering complete");
-            let _ = self.gather_done.send(());
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Disconnected
+                | RTCPeerConnectionState::Failed
+                | RTCPeerConnectionState::Closed
+        ) {
+            self.disconnected.send_replace(true);
         }
     }
 
@@ -141,8 +101,7 @@ impl PeerConnectionEventHandler for Handler {
 
 /// A connected peer. The caller drives the signaling exchange with
 /// [`create_offer`](Self::create_offer), [`accept_offer`](Self::accept_offer)
-/// and [`add_candidate`](Self::add_candidate), then reads opened DataChannels
-/// from [`next_channel`](Self::next_channel).
+/// and [`add_candidate`](Self::add_candidate), then drives the event streams.
 ///
 /// The concrete connection type is an opaque `impl PeerConnection` from the
 /// builder, so this struct is generic over it rather than boxing the trait
@@ -154,29 +113,15 @@ where
     connection: C,
     candidate_rx: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
     channel_rx: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
-    gather_rx: mpsc::UnboundedReceiver<()>,
+    disconnected: watch::Receiver<bool>,
 }
 
 impl<C> Peer<C>
 where
     C: PeerConnection,
 {
-    fn wrap(
-        connection: C,
-        candidate_rx: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
-        channel_rx: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
-        gather_rx: mpsc::UnboundedReceiver<()>,
-    ) -> Self {
-        Self {
-            connection,
-            candidate_rx,
-            channel_rx,
-            gather_rx,
-        }
-    }
-
     /// Produces an SDP offer and installs it as the local description. The
-    /// candidates are trickled separately through [`next_candidate`](Self::next_candidate).
+    /// candidates are trickled separately through the event stream.
     pub async fn create_offer(&self) -> anyhow::Result<String> {
         let mut offer = self.connection.create_offer(None).await?;
         offer.sdp_type = RTCSdpType::Offer;
@@ -211,37 +156,12 @@ where
         Ok(())
     }
 
-    /// Waits until ICE gathering has completed (with a safety timeout).
-    ///
-    /// After this returns, [`local_sdp`](Self::local_sdp) contains all candidates
-    /// and can be sent as a single message — useful when the signaling mailbox
-    /// is a simple one-shot store rather than a live trickle channel.
-    pub async fn wait_gather_complete(&mut self) {
-        let _ = tokio::time::timeout(Duration::from_secs(10), self.gather_rx.recv()).await;
-    }
-
-    /// Returns the current local SDP description.
-    pub async fn local_sdp(&self) -> anyhow::Result<String> {
-        self.connection
-            .local_description()
-            .await
-            .map(|d| d.sdp)
-            .ok_or_else(|| anyhow::anyhow!("no local description"))
-    }
-
-    /// Waits for the next locally gathered candidate, if any.
-    pub async fn next_candidate(&mut self) -> Option<RTCIceCandidateInit> {
-        self.candidate_rx.recv().await
-    }
-
-    /// Waits for the next DataChannel the remote peer opened.
-    pub async fn next_channel(&mut self) -> Option<Arc<dyn DataChannel>> {
-        self.channel_rx.recv().await
+    pub fn disconnects(&self) -> watch::Receiver<bool> {
+        self.disconnected.clone()
     }
 
     /// Hand out the candidate and channel receivers as owned values, for callers
-    /// that need to drive both streams concurrently in one `select!`. After
-    /// this, `next_candidate`/`next_channel` on this peer will return `None`.
+    /// that need to drive both streams concurrently in one `select!`.
     pub fn take_event_streams(
         &mut self,
     ) -> (
@@ -296,41 +216,22 @@ pub async fn send_binary(dc: &dyn DataChannel, bytes: &[u8]) -> anyhow::Result<(
 
 /// Creates an engine-side peer that opens all four channels.
 pub async fn offer(servers: Vec<IceServer>) -> anyhow::Result<Peer<impl PeerConnection>> {
-    let (candidate_tx, candidate_rx) = mpsc::unbounded_channel();
-    let (channel_tx, channel_rx) = mpsc::unbounded_channel();
-    let (gather_tx, gather_rx) = mpsc::unbounded_channel();
-    let handler = Arc::new(Handler {
-        candidates: candidate_tx,
-        channels: channel_tx.clone(),
-        gather_done: gather_tx,
-    });
-    let config = RTCConfigurationBuilder::default()
-        .with_ice_servers(servers.into_iter().map(IceServer::into_rtc).collect())
-        .build();
-    let connection = PeerConnectionBuilder::new()
-        .with_configuration(config)
-        .with_handler(handler)
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
-        .build()
-        .await?;
-    // Keep every handle we open. The offerer does NOT get on_data_channel
-    // callbacks for its own channels — only the answering peer does — so the
-    // handles must be queued here for the caller to drive.
-    for channel in CHANNELS {
-        let dc = connection
-            .create_data_channel(channel.label, Some(channel.init()))
-            .await?;
-        let _ = channel_tx.send(dc);
-    }
-    Ok(Peer::wrap(connection, candidate_rx, channel_rx, gather_rx))
+    build(servers, &CHANNELS).await
 }
 
 /// Creates a peer that answers an offer. The phone opens the channels; the
 /// engine only receives them.
 pub async fn answer(servers: Vec<IceServer>) -> anyhow::Result<Peer<impl PeerConnection>> {
+    build(servers, &[]).await
+}
+
+async fn build(
+    servers: Vec<IceServer>,
+    labels: &[&str],
+) -> anyhow::Result<Peer<impl PeerConnection>> {
     let (candidate_tx, candidate_rx) = mpsc::unbounded_channel();
     let (channel_tx, channel_rx) = mpsc::unbounded_channel();
-    let (gather_tx, gather_rx) = mpsc::unbounded_channel();
+    let (disconnected_tx, disconnected) = watch::channel(false);
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(servers.into_iter().map(IceServer::into_rtc).collect())
         .build();
@@ -338,32 +239,32 @@ pub async fn answer(servers: Vec<IceServer>) -> anyhow::Result<Peer<impl PeerCon
         .with_configuration(config)
         .with_handler(Arc::new(Handler {
             candidates: candidate_tx,
-            channels: channel_tx,
-            gather_done: gather_tx,
+            channels: channel_tx.clone(),
+            disconnected: disconnected_tx,
         }))
+        .with_data_channel_send_buffer_limit(1024 * 1024)
         .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
         .build()
         .await?;
-    Ok(Peer::wrap(connection, candidate_rx, channel_rx, gather_rx))
+    for label in labels {
+        let init = RTCDataChannelInit {
+            ordered: true,
+            ..Default::default()
+        };
+        let dc = connection.create_data_channel(label, Some(init)).await?;
+        let _ = channel_tx.send(dc);
+    }
+    Ok(Peer {
+        connection,
+        candidate_rx,
+        channel_rx,
+        disconnected,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn screen_is_lossy_and_the_other_channels_are_reliable() {
-        let screen = CHANNELS.iter().find(|c| c.label == "screen").unwrap();
-        assert_eq!(screen.reliability, Reliability::Lossy);
-        let init = screen.init();
-        assert!(!init.ordered);
-        assert_eq!(init.max_retransmits, Some(0));
-
-        for channel in CHANNELS.iter().filter(|c| c.label != "screen") {
-            assert_eq!(channel.reliability, Reliability::Reliable);
-            assert!(channel.init().ordered);
-        }
-    }
 
     #[test]
     fn default_ice_uses_only_stun() {
