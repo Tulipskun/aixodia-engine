@@ -587,11 +587,12 @@ fn pair_once() -> i32 {
         expires,
         updated_at: now_unix(),
     };
+    let published_to = rendezvous::repo();
     match rendezvous::publish(&rendezvous) {
-        Ok(()) => println!(
-            "Published to {} so a signed-in app can find this engine.",
-            rendezvous::repo()
-        ),
+        Ok(()) => match published_to {
+            Ok(repo) => println!("Published to {repo} so a signed-in app can find this engine."),
+            Err(_) => println!("Published so a signed-in app can find this engine."),
+        },
         Err(err) => eprintln!("warning: could not publish the address: {err}"),
     }
     0

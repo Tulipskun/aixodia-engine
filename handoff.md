@@ -16,14 +16,19 @@
 
 ## 0.6 การพบกันระหว่าง app กับ engine: GitHub → repo variable
 
-- **engine**: `aixodia pair` เขียน `AIXODIA_RENDEZVOUS` ลง repo `Tulipskun/aixodia-pair` (private, ไม่มี source)
-  ผ่าน token จาก `gh auth token`; engine ที่รันอยู่ republish ทุก 5 นาที (`src/rendezvous.rs`)
+- **repo ต่อบัญชี**: ไม่มี repo กลาง — engine เขียน `AIXODIA_RENDEZVOUS` ลง `<owner>/aixodia-pair`
+  โดย `owner` คือ login ใน `owner.json`; ถ้ายังไม่มี repo จะสร้างเป็น private ให้อัตโนมัติ
+  (422 = มีอยู่แล้ว) คนละคนที่ติดตั้งจึงไม่เห็น/ไม่เขียนทับกัน
+- **engine**: `aixodia pair` เขียน variable ผ่าน token จาก `gh auth token`; engine ที่รันอยู่
+  republish ทุก 5 นาที (`src/rendezvous.rs`)
+- **app**: `findEngine()` ถาม `GET /user` เอา login ก่อน แล้วอ่าน `<login>/aixodia-pair` —
+  address จึงชี้ไป repo ของคนอื่นไม่ได้
 - **engine**: เพิ่ม `POST /auth/token` — app ส่ง GitHub token ครั้งเดียว engine ถาม `GET api.github.com/user`
   แล้วเทียบกับ allowlist ตอบกลับเป็น session cookie value ของตัว engine เอง
 - **app**: `data/remote/GitHubLogin.kt` แทน `DeviceFlow` (ลบ Worker auth ออก)
   GitHub device flow → อ่าน rendezvous variable → `POST /auth/token` → เก็บ session
 - `aixodia pair` รันก่อน tokio runtime เพราะ blocking reqwest drop ใน async panic
-- `AIXODIA_PAIR_REPO` override repo ได้; ไม่มี gh ก็ยัง pair ด้วยลิงก์มือได้
+- `AIXODIA_PAIR_REPO` override เป็น `owner/name` ทั้งก้อนได้ (ทีมที่ใช้หลายเครื่องร่วมกัน); ไม่มี gh ก็ยัง pair ด้วยลิงก์มือได้
 
 ---
 

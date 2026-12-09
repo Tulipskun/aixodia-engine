@@ -163,14 +163,17 @@ so an offline LAN never has to call GitHub to answer.
 ## Finding this engine from the app
 
 `aixodia pair` writes this engine's LAN address and its one-time code into the
-`AIXODIA_RENDEZVOUS` variable of `Tulipskun/aixodia-pair` — a private
-repository that holds announcements and no code. The app signs in with GitHub
-(the same account `gh` is signed in as), reads that variable, and dials the
-address directly. Override the repository with `AIXODIA_PAIR_REPO=owner/repo`;
-the variable write uses the token `gh auth token` already holds, and a machine
-with no `gh` simply pairs by hand with the printed link. The engine also
-republishes its address every five minutes while running, so a DHCP lease that
-changed is picked up.
+`AIXODIA_RENDEZVOUS` variable of `aixodia-pair` **under the GitHub account that
+owns this engine** — a private repository that holds announcements and no code.
+The same account creates it on first publish; nothing is shared between two
+people who install this, because each one publishes into their own namespace.
+The app signs in with GitHub, asks GitHub who it is, reads
+`<that login>/aixodia-pair`, and dials the address directly. The variable write
+uses the token `gh auth token` already holds, and a machine with no `gh` simply
+pairs by hand with the printed link. The engine also republishes its address
+every five minutes while running, so a DHCP lease that changed is picked up.
+`AIXODIA_PAIR_REPO=owner/name` overrides the whole repository, for a team that
+wants several machines in one place.
 
 The machine's own state (settings, backup config, MCP upstream and device list,
 handover note) lives in `aixodia-local.db` in that same directory: the engine no

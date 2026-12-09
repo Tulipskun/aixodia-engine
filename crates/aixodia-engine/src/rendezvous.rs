@@ -20,10 +20,13 @@ use serde_json::json;
 /// The repository variable the app reads. One name, one place.
 pub const VAR_NAME: &str = "AIXODIA_RENDEZVOUS";
 
-/// The repository the variable lives in, unless `AIXODIA_PAIR_REPO` names
-/// another. Deliberately not the source repository: the rendezvous is a
-/// per-install announcement, not a thing to commit beside the code.
-pub const DEFAULT_REPO: &str = "Tulipskun/aixodia-pair";
+/// The repository the variable lives in, under whichever account publishes.
+///
+/// The repository is never a fixed one: every install publishes under its own
+/// GitHub account, so two people who run this engine never meet in each
+/// other's mailbox. The name is the only fixed part; the owner is the login the
+/// launcher recorded, which is also the login the app signed in as.
+pub const REPO_NAME: &str = "aixodia-pair";
 
 /// What the app learns from the variable.
 #[derive(Debug, Clone, Serialize)]
@@ -57,13 +60,61 @@ impl Rendezvous {
     }
 }
 
-/// The repository this install publishes to.
-pub fn repo() -> String {
-    std::env::var("AIXODIA_PAIR_REPO")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+/// The repository this install publishes to: `aixodia-pair` under the owner.
+///
+/// The owner is the GitHub login `aixodia start` recorded, read without a
+/// network call. `AIXODIA_PAIR_REPO` still overrides the whole `owner/name`
+/// for an install that wants one repository shared by several machines.
+pub fn repo() -> Result<String, String> {
+    if let Ok(value) = std::env::var("AIXODIA_PAIR_REPO") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    match crate::host::owner_login() {
+        Some(login) => Ok(format!("{login}/{REPO_NAME}")),
+        None => Err(
+            "no owner is recorded, so there is nobody to publish to; run 'aixodia start' \
+             with gh signed in"
+                .into(),
+        ),
+    }
+}
+
+/// Creates `aixodia-pair` as a private repository when it does not exist yet.
+///
+/// Every install does this once, on first publish. A repository that already
+/// exists answers `422`, which is the success of "the namespace is ready".
+/// Private is the point: the variable is readable by anyone with a token on
+/// the repository, and the collaborators of this repository are exactly the
+/// people who may use this engine.
+fn ensure_repository(
+    agent: &reqwest::blocking::Client,
+    token: &str,
+    repo: &str,
+) -> Result<(), String> {
+    let response = agent
+        .post("https://api.github.com/user/repos")
+        .header("User-Agent", "aixodia-engine")
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(&json!({
+            "name": repo.rsplit('/').next().unwrap_or(REPO_NAME),
+            "private": true,
+            "description": "AIxodia rendezvous: where an app finds its engine (no source)",
+            "auto_init": true,
+        }))
+        .send()
+        .map_err(|err| format!("cannot reach GitHub: {err}"))?;
+    match response.status().as_u16() {
+        201 | 422 => Ok(()),
+        status => Err(format!(
+            "GitHub refused to create {repo} ({status}): {}",
+            response.text().unwrap_or_default()
+        )),
+    }
 }
 
 /// The token to publish with: the one `gh` already holds. `aixodia start`
@@ -90,7 +141,7 @@ pub fn publish(rendezvous: &Rendezvous) -> Result<(), String> {
     let Some(token) = token() else {
         return Err("gh is not signed in, so the app cannot be told where this engine is".into());
     };
-    let repo = repo();
+    let repo = repo()?;
     let payload = rendezvous.to_json();
     let url = format!("https://api.github.com/repos/{repo}/actions/variables/{VAR_NAME}");
     let agent = reqwest::blocking::Client::builder()
@@ -112,10 +163,42 @@ pub fn publish(rendezvous: &Rendezvous) -> Result<(), String> {
 
     match patch.status().as_u16() {
         204 => Ok(()),
-        404 => create(&agent, &token, &repo, &payload),
+        // Either the variable does not exist yet (no row) or the repository has
+        // never been created (a fresh account). Both are first-run states: make
+        // the namespace, then the variable.
+        404 | 403 => {
+            if repo_is_missing(&agent, &token, &repo)? {
+                ensure_repository(&agent, &token, &repo)?;
+            }
+            create(&agent, &token, &repo, &payload)
+        }
         status => Err(format!(
             "GitHub refused the update ({status}): {}",
             patch.text().unwrap_or_default()
+        )),
+    }
+}
+
+/// True when the repository itself is absent, rather than only its variable.
+fn repo_is_missing(
+    agent: &reqwest::blocking::Client,
+    token: &str,
+    repo: &str,
+) -> Result<bool, String> {
+    let response = agent
+        .get(format!("https://api.github.com/repos/{repo}"))
+        .header("User-Agent", "aixodia-engine")
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .map_err(|err| format!("cannot reach GitHub: {err}"))?;
+    match response.status().as_u16() {
+        200 => Ok(false),
+        404 => Ok(true),
+        status => Err(format!(
+            "GitHub refused to look up {repo} ({status}): {}",
+            response.text().unwrap_or_default()
         )),
     }
 }
@@ -167,14 +250,36 @@ mod tests {
         assert_eq!(json["updated_at"], 50);
     }
 
+    /// The repository is found under the account that signed in, so two people
+    /// running this engine never publish into one another's namespace.
     #[test]
-    fn the_repository_is_the_dedicated_one_unless_overridden() {
+    fn the_repository_belongs_to_whoever_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("AIXODIA_STATE_DIR", dir.path());
         std::env::remove_var("AIXODIA_PAIR_REPO");
-        assert_eq!(repo(), DEFAULT_REPO);
-        std::env::set_var("AIXODIA_PAIR_REPO", "someone/elsewhere");
-        assert_eq!(repo(), "someone/elsewhere");
-        std::env::set_var("AIXODIA_PAIR_REPO", "  ");
-        assert_eq!(repo(), DEFAULT_REPO);
+        std::fs::write(
+            dir.path().join("owner.json"),
+            r#"{"login":"alice","allowed":""}"#,
+        )
+        .unwrap();
+        assert_eq!(repo().unwrap(), "alice/aixodia-pair");
+
+        std::fs::write(
+            dir.path().join("owner.json"),
+            r#"{"login":"bob","allowed":""}"#,
+        )
+        .unwrap();
+        assert_eq!(repo().unwrap(), "bob/aixodia-pair");
+
+        // Nobody recorded means nowhere to publish, which is a report to the
+        // operator rather than a fallback into somebody else's repository.
+        std::fs::write(dir.path().join("owner.json"), "{}").unwrap();
+        assert!(repo().is_err());
+
+        // An explicit repository still wins, for a machine shared by a team.
+        std::env::set_var("AIXODIA_PAIR_REPO", "team/poby");
+        assert_eq!(repo().unwrap(), "team/poby");
         std::env::remove_var("AIXODIA_PAIR_REPO");
+        std::env::remove_var("AIXODIA_STATE_DIR");
     }
 }
