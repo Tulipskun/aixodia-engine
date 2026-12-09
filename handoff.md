@@ -26,7 +26,10 @@
 - **publish ผ่าน gh CLI** (`gh repo create --private`, `gh variable set`) ไม่ยิง HTTP เอง
 - **engine**: `aixodia-engine publish` (เดิม `pair`) สำหรับ `start` ครั้งที่สองบน engine ที่รันอยู่
 - **app**: `findEngine()` ถาม `GET /user` เอา login ก่อน แล้วอ่าน `<login>/aixodia-pair` —
-  address จึงชี้ไป repo ของคนอื่นไม่ได้
+  address จึงชี้ไป repo ของคนอื่นไม่ได้; เก็บ GitHub token แบบเข้ารหัสไว้ ใช้ renew session เงียบ ๆ
+  ตอนเปิดแอปถ้า session หมด/ย้าย LAN ไม่ต้อง login ใหม่
+- **guard รับ bearer ได้ทั้ง session ที่เซ็นแล้ว และ login เปล่า ๆ** — สำคัญเพราะ transport ของแอป
+  ส่ง session เป็น `Authorization: Bearer` (ถ้าไม่รับ จะ login สำเร็จแต่ทุก request 401)
 - **engine**: เพิ่ม `POST /auth/token` — app ส่ง GitHub token ครั้งเดียว engine ถาม `GET api.github.com/user`
   แล้วเทียบกับ allowlist ตอบกลับเป็น session cookie value ของตัว engine เอง
 - **app**: `data/remote/GitHubLogin.kt` แทน `DeviceFlow` (ลบ Worker auth ออก)

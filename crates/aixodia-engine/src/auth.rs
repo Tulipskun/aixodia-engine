@@ -483,11 +483,18 @@ fn allowed_caller(auth: &Auth, headers: &HeaderMap) -> bool {
             return true;
         }
     }
-    // A bearer naming the owner's GitHub login. This is what the CLI and the
-    // phone app present, and it is checked as a login rather than a token so
-    // nothing has to call GitHub to answer.
+    // A bearer can carry either of the two things this engine mints.
+    //
+    // The session value is what `/auth/token` answers with, and every transport
+    // in the app sends it as `Authorization: Bearer`. It is the same signed
+    // value the cookie holds, so it is checked the same way — signature,
+    // expiry, allowlist — and a token issued for a browser cannot outlive the
+    // account it names.
+    //
+    // A bare login is what the CLI presents. It is compared as a login rather
+    // than verified as a token, so nothing has to call GitHub to answer.
     let presented = bearer(headers);
-    !presented.is_empty() && auth.is_owner(presented)
+    !presented.is_empty() && (auth.session_login(presented).is_some() || auth.is_owner(presented))
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
@@ -711,6 +718,7 @@ mod tests {
         assert_eq!(json["login"], "owner");
 
         let opened = door
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/secret")
@@ -721,6 +729,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opened.status(), StatusCode::OK);
+
+        // The app's transports carry the same value as a bearer, so it has to
+        // be accepted there too — otherwise a sign-in succeeds and every
+        // request after it is refused.
+        let as_bearer = door
+            .oneshot(
+                Request::builder()
+                    .uri("/secret")
+                    .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            as_bearer.status(),
+            StatusCode::OK,
+            "the session the exchange answers with has to work as a bearer"
+        );
     }
 
     /// The announcement must only ever name a code the engine would still

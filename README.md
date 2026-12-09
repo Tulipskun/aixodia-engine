@@ -160,9 +160,12 @@ that asks for HTML without a session gets a sign-in page that says which login
 to use and to run `aixodia pair`; anything else gets
 `401 {"error":"unauthorized","code":"PAIR_REQUIRED"}`.
 
-A bearer naming the owner's GitHub login is also accepted, which is what a CLI
-or a paired phone presents. It is compared as a login, not verified as a token,
-so an offline LAN never has to call GitHub to answer.
+A bearer is accepted too, and holds either of the two things this engine mints:
+the signed session value `/auth/token` answers with — which is what every app
+transport sends — or a bare login, which is what the CLI presents. The session
+is checked exactly like the cookie (signature, expiry, allowlist); a bare login
+is compared as a login, not verified as a token, so an offline LAN never has to
+call GitHub to answer.
 
 ## Finding this engine from the app
 
