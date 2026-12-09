@@ -3,8 +3,13 @@
 The AIxodia engine: serves the operator surface (files, screen, terminal, logs,
 backup) on this machine's **LAN address**, with no Cloudflare account and no
 third-party dependency. Whoever owns the engine is the GitHub account `gh` is
-signed in as; `aixodia pair` hands a browser on the same network a one-time link
-to sign in with.
+signed in as; `aixodia start` mints a one-time link so a browser or the app can
+sign in with that account.
+
+A phone on another network can still reach it: `aixodia gateway quick` gives the
+engine a public `trycloudflare.com` address without an account, and
+`aixodia gateway named` uses a tunnel the operator created in Cloudflare. A LAN
+install runs neither and is a complete install.
 
 ## Remote filesystem API
 
@@ -43,8 +48,8 @@ curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/insta
 ```
 
 Installs to `/usr/local/bin`: `aixodia-engine` and `aixodia`. Linux x86_64 and
-arm64. `cloudflared` is also fetched when absent, for the optional P2P/backup
-paths; the engine never requires it.
+arm64. `cloudflared` is also fetched when absent: the LAN engine does not need
+it, but `aixodia gateway` uses it for quick and named tunnels.
 
 Updating replaces the published binary without stopping or restarting the
 running engine. The engine swaps its executable image in place with `execve`,
@@ -55,7 +60,7 @@ intact.
 
 ```bash
 aixodia start     # record the GitHub owner (from gh) and start the engine
-aixodia pair      # print a one-time link for a browser on this network
+aixodia gateway   # pick lan, quick (trycloudflare.com) or named (your hostname)
 ```
 
 `aixodia start` checks for the GitHub CLI, offers to install it into
@@ -77,19 +82,44 @@ Ctrl-C in it does not stop the engine; use `aixodia stop`.
 ```bash
 aixodia status      # read the running engine's health
 aixodia logs        # fetch recent engine logs from its local API
-aixodia pair        # mint a single-use link (5 minutes, one browser)
+aixodia start       # mint another single-use link (5 minutes, one browser)
+aixodia gateway     # choose lan / quick / named, and show the public address
 aixodia stop        # send SIGTERM to the running engine
 aixodia update      # update the running engine in place
 ```
 
-`status`, `logs`, `stop`, `pair` and `update` are control commands; none starts a
-second engine.
+`status`, `logs`, `stop`, `gateway` and `update` are control commands; none
+starts a second engine.
 `stop` sends SIGTERM to the process reported by the local `/healthz` endpoint,
 falling back to `~/.aixodia/aixodia.pid` when the engine is not answering; the
 pid is checked against `/proc` first, so a recycled pid is never signalled.
 `start` checks for a published build first and installs it when the engine is
 not yet running, then starts the engine. `logs` reads the engine's local
 `/api/logs` endpoint, or `engine.log` when the engine is not answering.
+
+### Public addresses
+
+A LAN install publishes the machine's own address. To reach the engine from
+another network, choose a gateway:
+
+```bash
+aixodia gateway                     # interactive picker
+aixodia gateway lan                 # back to the LAN only
+aixodia gateway quick               # account-less trycloudflare.com address
+aixodia gateway named \
+  --hostname engine.example.com \
+  --token-file ~/.cloudflared/tunnel-token
+aixodia gateway status              # current mode and public address
+```
+
+`quick` and `named` start cloudflared under the engine, which keeps it running,
+republishes the address whenever the tunnel restarts, and stops it with the
+engine. A quick tunnel's hostname changes on every start; a named tunnel's
+hostname is the one configured in Cloudflare. The token may also be passed with
+`--token` or `AIXODIA_TUNNEL_TOKEN`, and the hostname with
+`AIXODIA_TUNNEL_HOSTNAME`. Changing the choice signals a running engine to
+reload; no restart is needed.
+
 `update` sends SIGUSR1
 to the running process; the engine waits for active work to finish, installs
 the published build and execs the new image in the same process. Its output
@@ -100,7 +130,9 @@ queues one immediately. Either way the swap is an in-place exec, not a
 background restart, so the pid never changes.
 
 Local state lives in `~/.aixodia/`: the SQLite state database `aixodia-local.db`,
-`aixodia-logs.db`, `uploads/`, `owner.json`, `session.secret`, the engine pid
+`aixodia-logs.db`, `uploads/`, `owner.json`, `session.secret`, `pair.code`,
+`gateway.json` (the chosen mode and any named-tunnel token, mode 600),
+`gateway.url` (the address a live tunnel printed), the engine pid
 file `aixodia.pid`, the engine log `engine.log` (plus one rotated generation,
 `engine.log.1`), and the optional display settings file `screen.conf`.
 Everything the engine stores is in that directory; nothing is fetched from a
@@ -116,6 +148,8 @@ The engine reads a few optional variables:
 | `AIXODIA_STATE_DIR` | `~/.aixodia` | Moves one engine's state elsewhere; the launcher exports it |
 | `AIXODIA_OWNER` | — | Force the owner login instead of reading `gh` |
 | `AIXODIA_ALLOWED_USERS` | — | Extra logins allowed in, comma-separated |
+| `AIXODIA_CLOUDFLARED` | `cloudflared` | cloudflared binary used by `aixodia gateway` |
+| `AIXODIA_TUNNEL_WAIT` | `60` | Seconds `aixodia start` waits for a tunnel address |
 | `AIXODIA_LOG` | `info` | `tracing` filter for the engine log |
 | `CF_TOKEN` | — | Optional; only for the P2P/backup paths that use Cloudflare |
 
@@ -144,7 +178,8 @@ There are exactly two credentials, and both are decided by this machine:
 
 * **A pairing link.** `aixodia start` writes a random code and a five-minute
   expiry into `~/.aixodia/pair.code` and prints
-  `http://<lan-ip>:8787/auth/connect?code=<code>`. Opening it spends the code
+  `<address>/auth/connect?code=<code>` — the LAN address by default, or the
+  public tunnel address when a gateway is configured. Opening it spends the code
   and sets a signed session cookie lasting thirty days. A code works once; a
   second attempt after it has been spent is refused. There is no separate
   pairing command: every start mints a fresh code, and a second start on a
@@ -157,7 +192,7 @@ the GitHub token an app signed in with for this engine's session, so the phone
 does not have to be standing at the terminal to pair. Everything else — files, settings, logs,
 backup, devices, terminal, screen, `/room` — answers only the owner. A browser
 that asks for HTML without a session gets a sign-in page that says which login
-to use and to run `aixodia pair`; anything else gets
+to use and to start the engine to print a link; anything else gets
 `401 {"error":"unauthorized","code":"PAIR_REQUIRED"}`.
 
 A bearer is accepted too, and holds either of the two things this engine mints:
@@ -165,13 +200,17 @@ the signed session value `/auth/token` answers with — which is what every app
 transport sends — or a bare login, which is what the CLI presents. The session
 is checked exactly like the cookie (signature, expiry, allowlist); a bare login
 is compared as a login, not verified as a token, so an offline LAN never has to
-call GitHub to answer.
+call GitHub to answer. **A bare login is refused while a tunnel is up**: on the
+internet it is public knowledge, not proof, so a public engine accepts only a
+signed session or a GitHub token verified with GitHub.
 
 ## Finding this engine from the app
 
-`aixodia start` writes this engine's LAN address and its one-time code into the
+`aixodia start` writes this engine's address and its one-time code into the
 `AIXODIA_RENDEZVOUS` variable of `aixodia-pair` **under the GitHub account that
 owns this engine** — a private repository that holds announcements and no code.
+The address is the LAN one by default, or the public tunnel address when
+`aixodia gateway quick` or `aixodia gateway named` is configured.
 `aixodia start` creates the repository, and sets the variable, with the `gh`
 CLI: it installs `gh` when it is missing (asking first), signs it in with
 `gh auth login --scopes repo`, and refuses to record an owner whose token lacks

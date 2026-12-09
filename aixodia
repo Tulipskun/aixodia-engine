@@ -401,15 +401,100 @@ lan_ip() {
   printf '%s\n' "$ip"
 }
 
-# The one-time link for the code `mint_pair_code` just wrote.
-print_pair_link() {
-  local ip
-  ip="$(lan_ip)"
-  if [ -z "$ip" ] || [ -z "${PAIR_CODE:-}" ]; then
-    echo "aixodia: this machine has no LAN address; a phone cannot reach it" >&2
+# The gateway choice the engine reads, and the public address a live tunnel
+# last printed. The launcher writes the first and reads the second; the engine
+# is the one that owns cloudflared and writes the address.
+gateway_file() { printf '%s/gateway.json\n' "$(state_dir)"; }
+gateway_url_file() { printf '%s/gateway.url\n' "$(state_dir)"; }
+
+# "lan", "quick" or "named" as last written; LAN when nothing was chosen.
+gateway_mode() {
+  local file mode
+  file="$(gateway_file)"
+  [ -r "$file" ] || { printf 'lan\n'; return 0; }
+  mode="$(sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -1)"
+  printf '%s\n' "${mode:-lan}"
+}
+
+# A JSON string body for a value the operator typed. Tokens are base64-ish and
+# may contain any printable character; a quote or a backslash must not end the
+# object the engine reads.
+json_escape() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s' "$value"
+}
+
+# Writes the gateway choice, replacing the previous one. The token in a named
+# choice is a secret, so the file is created with mode 600 like the env file.
+write_gateway_config() {
+  local mode="$1" token="${2:-}" hostname="${3:-}" file tmp
+  file="$(gateway_file)"
+  mkdir -p "$(dirname "$file")" || die "cannot create $(dirname "$file")"
+  tmp="$(mktemp "$(dirname "$file")/.gateway.XXXXXX")" || die "cannot write $file"
+  case "$mode" in
+    lan) printf '{"mode":"lan"}\n' > "$tmp" ;;
+    quick) printf '{"mode":"quick"}\n' > "$tmp" ;;
+    named)
+      printf '{"mode":"named","token":"%s","hostname":"%s"}\n' \
+        "$(json_escape "$token")" "$(json_escape "$hostname")" > "$tmp"
+      ;;
+    *) rm -f "$tmp"; die "unknown gateway mode '$mode'" ;;
+  esac
+  chmod 600 "$tmp" || die "cannot protect $file"
+  mv "$tmp" "$file" || die "cannot write $file"
+}
+
+# Waits for the tunnel the engine just started to print its address. A LAN
+# install never writes this file, so only tunnel modes call it.
+wait_gateway_url() {
+  local file waited limit
+  file="$(gateway_url_file)"
+  limit="${AIXODIA_TUNNEL_WAIT:-60}"
+  for (( waited = 0; waited < limit * 5; waited++ )); do
+    [ -s "$file" ] && { head -1 "$file"; return 0; }
+    sleep 0.2
+  done
+  return 1
+}
+
+# Tells a running engine to re-read the gateway choice. The keeper in the
+# engine ends its current cloudflared and starts the one the new file names, so
+# no process restart (and no dropped terminal) is needed.
+reload_gateway() {
+  local pid
+  pid="$(live_pid)"
+  if [ -z "$pid" ]; then
+    echo "aixodia: the choice applies the next time the engine starts"
     return 0
   fi
-  echo "aixodia: pair this phone: http://$ip:8787/auth/connect?code=$PAIR_CODE"
+  if kill -HUP "$pid" 2>/dev/null; then
+    echo "aixodia: asked the running engine (pid $pid) to reload the gateway"
+  else
+    echo "aixodia: could not signal the running engine; the choice applies at the next start" >&2
+  fi
+}
+
+# The one-time link for the code `mint_pair_code` just wrote.
+print_pair_link() {
+  local ip base mode
+  [ -n "${PAIR_CODE:-}" ] || return 0
+  mode="$(gateway_mode)"
+  if [ "$mode" != "lan" ]; then
+    if ! base="$(wait_gateway_url)"; then
+      echo "aixodia: the $mode tunnel is not answering yet; run 'aixodia gateway status' in a moment" >&2
+      return 0
+    fi
+  else
+    ip="$(lan_ip)"
+    if [ -z "$ip" ]; then
+      echo "aixodia: this machine has no LAN address; a phone cannot reach it" >&2
+      return 0
+    fi
+    base="http://$ip:8787"
+  fi
+  echo "aixodia: pair this phone: $base/auth/connect?code=$PAIR_CODE"
   echo "aixodia: it works once and expires in 5 minutes"
 }
 
@@ -435,6 +520,11 @@ cmd_start() {
 
   mint_pair_code
 
+  # A URL file from the previous boot names a tunnel that is no longer up.
+  # The engine writes a fresh one once this boot's tunnel registers; until then
+  # the address is not announced.
+  rm -f "$(gateway_url_file)"
+
   pid="$(pidfile_pid)"
   if [ -n "$pid" ]; then
     echo "aixodia: pid $pid is an engine but does not answer healthz; stopping it first"
@@ -452,6 +542,7 @@ cmd_start() {
       engine="$AIXODIA_LAUNCH_ENGINE"
       state_dir="$AIXODIA_CHILD_STATE"
       bind="$AIXODIA_CHILD_BIND"
+      cloudflared="${AIXODIA_CLOUDFLARED:-}"
       cd "$state_dir" || exit 1
       while IFS= read -r variable; do unset "$variable"; done < <(compgen -A variable AIXODIA_)
       unset HF_TOKEN AUTH_WORKER_URL AUTH_SYNC_SECRET ACCESS_TEAM_DOMAIN ACCESS_APP_AUD \
@@ -461,6 +552,9 @@ cmd_start() {
       # Two variables are the engine'"'"'s own and are handed back after the
       # strip above: where its state lives, and which address it listens on.
       export AIXODIA_STATE_DIR="$state_dir" AIXODIA_BIND="$bind"
+      # A chosen cloudflared binary is a deployment choice too, so it survives
+      # the strip when the operator set one.
+      [ -n "$cloudflared" ] && export AIXODIA_CLOUDFLARED="$cloudflared"
       # The engine is given a session of its own and waited for, rather than
       # reached through exec, so that its death is written down. It vanished once
       # without a line in this log —
@@ -554,6 +648,7 @@ cmd_stop() {
     exit 1
   fi
   rm -f "$file"
+  rm -f "$(gateway_url_file)"
   echo "aixodia: engine stopped (pid $pid, found via $source)"
 }
 
@@ -599,6 +694,119 @@ cmd_publish() {
   engine="$(engine_path)"
   mkdir -p "$(state_dir)" || die "cannot create $(state_dir)"
   AIXODIA_STATE_DIR="$(state_dir)" exec "$engine" publish
+}
+
+# Chooses how phones reach this engine: on this network only, through a
+# Cloudflare quick tunnel (no account), or through a named tunnel the operator
+# created. Interactive with no argument, or given the mode directly for a
+# script or a machine with no terminal.
+cmd_gateway() {
+  local mode="" token="${AIXODIA_TUNNEL_TOKEN:-}" hostname="${AIXODIA_TUNNEL_HOSTNAME:-}"
+  local choice file running base ip
+
+  case "${1:-}" in
+    lan | quick | named | status) mode="$1"; shift ;;
+  esac
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token)
+        [ $# -ge 2 ] || die "--token needs a value"
+        token="$2"; shift 2 ;;
+      --token=*) token="${1#*=}"; shift ;;
+      --token-file)
+        [ $# -ge 2 ] || die "--token-file needs a path"
+        [ -r "$2" ] || die "cannot read $2"
+        token="$(tr -d '\r\n' < "$2")"; shift 2 ;;
+      --token-file=*)
+        file="${1#*=}"; [ -r "$file" ] || die "cannot read $file"
+        token="$(tr -d '\r\n' < "$file")"; shift ;;
+      --hostname)
+        [ $# -ge 2 ] || die "--hostname needs a value"
+        hostname="$2"; shift 2 ;;
+      --hostname=*) hostname="${1#*=}"; shift ;;
+      -h | --help) usage; return 0 ;;
+      *) die "usage: aixodia gateway [lan|quick|named [--hostname HOST] [--token TOKEN|--token-file FILE]]" ;;
+    esac
+  done
+
+  if [ "$mode" = "status" ]; then
+    printf 'aixodia: gateway mode %s\n' "$(gateway_mode)"
+    if file="$(gateway_url_file)" && [ -s "$file" ]; then
+      printf 'aixodia: public address %s\n' "$(head -1 "$file")"
+    elif [ "$(gateway_mode)" != "lan" ]; then
+      echo "aixodia: no public address yet; the tunnel is not up"
+    else
+      ip="$(lan_ip)"
+      [ -n "$ip" ] && printf 'aixodia: phones on this network use http://%s:8787\n' "$ip"
+    fi
+    [ -n "$(live_pid)" ] || echo "aixodia: the engine is not running"
+    return 0
+  fi
+
+  if [ -z "$mode" ]; then
+    if ! interactive; then
+      die "no mode given; use 'aixodia gateway lan|quick|named' (the picker needs a terminal)"
+    fi
+    echo "aixodia: how should phones reach this engine?"
+    echo "  1) This network only (LAN)                    [default]"
+    echo "  2) Quick tunnel (trycloudflare.com, no account)"
+    echo "  3) Named tunnel (your own Cloudflare hostname)"
+    printf 'choose [1-3]: '
+    read -r choice || choice=""
+    case "${choice:-1}" in
+      1) mode=lan ;;
+      2) mode=quick ;;
+      3)
+        mode=named
+        [ -n "$hostname" ] || { printf 'hostname (e.g. engine.example.com): '; read -r hostname || hostname=""; }
+        if [ -z "$token" ]; then
+          printf 'tunnel token (hidden; or set AIXODIA_TUNNEL_TOKEN): '
+          read -rs token || token=""
+          echo
+        fi
+        ;;
+      *) die "no gateway mode chosen" ;;
+    esac
+  fi
+
+  case "$token$hostname" in
+    *$'\n'* | *$'\r'*) die "the tunnel token and hostname must be a single line" ;;
+  esac
+
+  if [ "$mode" != "lan" ]; then
+    if ! command -v "${AIXODIA_CLOUDFLARED:-cloudflared}" >/dev/null 2>&1; then
+      die "cloudflared is not installed — reinstall with the install script, which fetches it"
+    fi
+  fi
+  if [ "$mode" = "named" ]; then
+    [ -n "$hostname" ] || die "a named tunnel needs --hostname engine.example.com"
+    [ -n "$token" ] || die "a named tunnel needs --token, --token-file, or AIXODIA_TUNNEL_TOKEN"
+  fi
+
+  write_gateway_config "$mode" "$token" "$hostname"
+  echo "aixodia: gateway mode $mode"
+
+  # The engine owns cloudflared. A fresh file plus SIGHUP makes the keeper end
+  # its current tunnel and start the one just chosen, without a restart.
+  running="$(live_pid)"
+  rm -f "$(gateway_url_file)"
+  reload_gateway
+
+  if [ "$mode" = "lan" ]; then
+    ip="$(lan_ip)"
+    [ -n "$ip" ] && echo "aixodia: phones on this network use http://$ip:8787"
+    return 0
+  fi
+  if [ -z "$running" ]; then
+    echo "aixodia: start the engine with 'aixodia start' to bring the tunnel up"
+    return 0
+  fi
+  if base="$(wait_gateway_url)"; then
+    echo "aixodia: public address $base"
+  else
+    echo "aixodia: cloudflared has not printed an address yet; run 'aixodia gateway status'" >&2
+  fi
 }
 
 # Foreground mode, for a supervisor that wants to own the process. It execs the
@@ -725,6 +933,9 @@ usage: aixodia <command>
   stop           send SIGTERM to the running engine and clear the pid file
   update         update the running engine in place, or install when stopped
   publish        announce the current address and the live pairing code again
+  gateway        choose how phones reach the engine: lan, quick, or named
+                 (no argument opens a picker; 'gateway status' reports the
+                 current mode and public address)
   autostart on   start the engine whenever a shell opens
   autostart off  forget it and remove that hook
   autostart      report whether the hook is installed
@@ -734,6 +945,9 @@ The owner is the GitHub account `gh` is signed in as; `aixodia start` records it
 mints a one-time pairing code, and the engine publishes both into
 `<owner>/aixodia-pair` so an app signed in with the same account finds it.
 Nothing here needs a Cloudflare account or a separate pairing command.
+'aixodia gateway quick' gives the engine a public trycloudflare.com address
+without an account; 'aixodia gateway named --hostname HOST --token-file FILE'
+uses a tunnel the operator created in Cloudflare.
 AIXODIA_BIND sets the address the engine listens on
 (default 0.0.0.0; set 127.0.0.1 for this machine only).
 State, pid file (aixodia.pid) and log (engine.log) live in AIXODIA_HOME, by default ~/.aixodia.
@@ -746,6 +960,7 @@ case "${1:-start}" in
   logs) cmd_logs "${2:-40}" ;;
   stop) cmd_stop ;;
   publish) cmd_publish ;;
+  gateway) shift || true; cmd_gateway "$@" ;;
   update) cmd_update ;;
   autostart) cmd_autostart "${2:-}" ;;
   serve) cmd_serve ;;

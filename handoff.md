@@ -37,8 +37,36 @@
   แล้วเทียบกับ allowlist ตอบกลับเป็น session cookie value ของตัว engine เอง
 - **app**: `data/remote/GitHubLogin.kt` แทน `DeviceFlow` (ลบ Worker auth ออก)
   GitHub device flow → อ่าน rendezvous variable → `POST /auth/token` → เก็บ session
-- `aixodia pair` รันก่อน tokio runtime เพราะ blocking reqwest drop ใน async panic
+- `aixodia-engine publish` รันก่อน tokio runtime เพราะ blocking reqwest/gh drop ใน async panic
 - `AIXODIA_PAIR_REPO` override เป็น `owner/name` ทั้งก้อนได้ (ทีมที่ใช้หลายเครื่องร่วมกัน); ไม่มี gh ก็ยัง pair ด้วยลิงก์มือได้
+
+---
+
+## 0.7 gateway: LAN / quick tunnel / named tunnel
+
+- **`aixodia gateway`** — ไม่ใส่ argument = interact ให้เลือก; ใส่โหมดตรง ๆ ได้สำหรับเครื่องที่ไม่มี terminal:
+  - `aixodia gateway lan` — กลับไปประกาศแค่ LAN address (ค่าเริ่มต้น, cloudflared ไม่รัน)
+  - `aixodia gateway quick` — quick tunnel ของ Cloudflare ไม่ต้องมีบัญชี; ได้
+    `https://<สุ่ม>.trycloudflare.com` ใหม่ทุกครั้งที่ tunnel เริ่ม
+  - `aixodia gateway named --hostname engine.example.com --token-file FILE`
+    (หรือ `--token`, `AIXODIA_TUNNEL_TOKEN`, `AIXODIA_TUNNEL_HOSTNAME`) — tunnel ที่ operator
+    สร้างเองใน Cloudflare; hostname คือของบัญชีนั้น
+  - `aixodia gateway status` — แสดง mode + public address ปัจจุบัน
+- **ไฟล์**: `<state>/gateway.json` (mode + token ของ named, mode 600) และ `<state>/gateway.url`
+  (address ที่ cloudflared พิมพ์ล่าสุด) — engine เป็นเจ้าของ cloudflared แต่ผู้เดียว
+- **engine**: `src/gateway.rs` เปิด cloudflared, รอ address + `Registered tunnel connection`,
+  เขียน `gateway.url`, แล้ว rendezvous publisher ส่ง address นั้นทันทีที่เปลี่ยน (ไม่รอรอบ 5 นาที);
+  cloudflared ตาย = restart เอง, engine ถูก `execve` update = reap ตัวเก่าด้วย `cloudflared.pid`
+- **SIGHUP**: `aixodia gateway ...` เขียนไฟล์แล้วส่ง HUP ให้ engine ที่รันอยู่ reload mode
+  โดยไม่ต้อง restart (ไม่ตัด terminal/session)
+- **launcher**: `aixodia start` ลบ `gateway.url` เก่าก่อน boot, รอ address ใหม่ (สูงสุด
+  `AIXODIA_TUNNEL_WAIT`, default 60s) แล้วพิมพ์ pairing link เป็น address สาธารณะ;
+  `aixodia publish` ใช้ `gateway.url` ถ้ามี ไม่งั้น fallback เป็น LAN
+- **security ไม่เปลี่ยน**: tunnel เป็นแค่ที่อยู่; guard ยังต้องมี session/GitHub owner เหมือนเดิม
+  — แต่เมื่อ tunnel ขึ้น (public) จะ **ไม่รับ bare GitHub login** เป็น credential อีก เพราะ login
+  เป็นข้อมูลสาธารณะ; ต้องเป็น session ที่เซ็นแล้ว หรือ GitHub token ที่ engine เอาไปถาม GitHub จริง
+  (กันคนที่รู้ login เจ้าของเรียก `POST /auth/token {"token":"<login>"}` จากอินเทอร์เน็ต)
+- `install.sh` ติดตั้ง cloudflared ไว้ให้อยู่แล้ว; LAN-only ไม่ต้องใช้มันเลย
 
 ---
 

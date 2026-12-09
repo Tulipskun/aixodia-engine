@@ -347,9 +347,11 @@ async fn exchange(State(auth): State<Arc<Auth>>, Json(body): Json<TokenBody>) ->
             .into_response();
     }
 
-    // A login (not a token) is accepted directly: the CLI signs in with `gh`
-    // and already knows who it is.
-    if auth.is_owner(&presented) {
+    // A login (not a token) is accepted directly on the engine's own network:
+    // the CLI signs in with `gh` and already knows who it is. Once a tunnel
+    // makes the engine public, a login is a name anyone can read from GitHub,
+    // so only a real token — checked against GitHub below — is proof.
+    if !crate::gateway::is_public() && auth.is_owner(&presented) {
         return session_answer(&auth, &presented);
     }
 
@@ -452,7 +454,7 @@ pub async fn guard(State(auth): State<Arc<Auth>>, mut request: Request, next: Ne
     if is_public(request.uri().path(), request.uri().query()) {
         return next.run(request).await;
     }
-    if allowed_caller(&auth, request.headers()) {
+    if allowed_caller(&auth, request.headers(), crate::gateway::is_public()) {
         request
             .headers_mut()
             .insert(VERIFIED_HEADER, HeaderValue::from_static("1"));
@@ -477,7 +479,7 @@ pub async fn guard(State(auth): State<Arc<Auth>>, mut request: Request, next: Ne
 }
 
 /// Whether the request carries a credential this engine accepts.
-fn allowed_caller(auth: &Auth, headers: &HeaderMap) -> bool {
+fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
     if let Some(session) = cookie(headers, SESSION_COOKIE) {
         if auth.session_login(&session).is_some() {
             return true;
@@ -491,10 +493,15 @@ fn allowed_caller(auth: &Auth, headers: &HeaderMap) -> bool {
     // expiry, allowlist — and a token issued for a browser cannot outlive the
     // account it names.
     //
-    // A bare login is what the CLI presents. It is compared as a login rather
-    // than verified as a token, so nothing has to call GitHub to answer.
+    // A bare login is what the CLI presents on a LAN. It is compared as a login
+    // rather than verified as a token, so nothing has to call GitHub to answer
+    // — and for that same reason it is not accepted while a tunnel exposes the
+    // engine, where the login is public knowledge rather than a secret.
     let presented = bearer(headers);
-    !presented.is_empty() && (auth.session_login(presented).is_some() || auth.is_owner(presented))
+    if presented.is_empty() {
+        return false;
+    }
+    auth.session_login(presented).is_some() || (!public && auth.is_owner(presented))
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
@@ -510,7 +517,7 @@ fn sign_in_page() -> String {
          <style>body{font:16px system-ui;max-width:36rem;margin:12vh auto;padding:0 1.5rem;color:#111}\
          code{background:#f4f4f5;padding:.15rem .35rem;border-radius:.25rem}\
          a{color:#2563eb}</style>\
-         <h1>Sign in to aixodia</h1><p>This engine answers on your local network only.</p>",
+         <h1>Sign in to aixodia</h1><p>This engine is private. Sign in with the account that owns it.</p>",
     );
     if let Some(login) = host::owner_hint() {
         page.push_str(&format!(
@@ -567,6 +574,35 @@ mod tests {
         let cookie = auth.session_cookie("other", crate::tunnel::now_unix() + 60);
         assert_eq!(auth.session_login(&cookie), None);
         assert!(!auth.is_owner("other"));
+    }
+
+    #[test]
+    fn a_bare_login_opens_the_lan_but_not_a_tunnel() {
+        let auth = auth(&["owner"]);
+        let mut bare = HeaderMap::new();
+        bare.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer owner"),
+        );
+        assert!(
+            allowed_caller(&auth, &bare, false),
+            "the CLI's login is enough on the machine's own network"
+        );
+        assert!(
+            !allowed_caller(&auth, &bare, true),
+            "a public GitHub login proves nothing once a tunnel exposes the engine"
+        );
+
+        let cookie = auth.session_cookie("owner", crate::tunnel::now_unix() + 60);
+        let mut signed = HeaderMap::new();
+        signed.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {cookie}")).unwrap(),
+        );
+        assert!(
+            allowed_caller(&auth, &signed, true),
+            "the session the exchange mints still opens a tunnel"
+        );
     }
 
     #[test]

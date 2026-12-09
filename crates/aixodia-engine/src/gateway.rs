@@ -1,0 +1,759 @@
+//! How this engine is reached from outside the LAN.
+//!
+//! A phone on the same Wi-Fi dials the machine's LAN address, and nothing here
+//! runs. A phone on another network needs a public address, and Cloudflare's
+//! tunnel is how this engine gets one without owning a server: either a `quick`
+//! tunnel, which needs no account and gets a fresh `trycloudflare.com` name on
+//! every start, or a `named` tunnel, which is the operator's own hostname and a
+//! token from their Cloudflare dashboard.
+//!
+//! The choice lives in `gateway.json` in the state directory, written by
+//! `aixodia gateway`. This module is the only thing that starts cloudflared:
+//! the launcher writes the choice and signals the running engine, and the
+//! keeper here (re)starts the process and republishes the address it printed.
+//! That keeps one source of truth for the address — the tunnel itself — instead
+//! of a launcher and an engine each believing their own copy.
+//!
+//! Nothing about the engine's own guard changes: a tunnel carries the same
+//! bytes to the same listener, and a caller still has to hold the owner's
+//! session. A tunnel is an address, not a second way in.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::anyhow;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::host;
+
+/// Whether a tunnel is up right now.
+///
+/// The guard uses this to tell an operator on the machine's own network from a
+/// stranger on the internet: a bare GitHub login is a fine name to type on a
+/// LAN, but a public login proves nothing once the engine is reachable from
+/// anywhere. A signed session or a real GitHub token is required then.
+static PUBLIC: AtomicBool = AtomicBool::new(false);
+
+pub fn is_public() -> bool {
+    PUBLIC.load(Ordering::Relaxed)
+}
+
+fn set_public(up: bool) {
+    PUBLIC.store(up, Ordering::SeqCst);
+}
+
+/// The file `aixodia gateway` writes the operator's choice into.
+pub const CONFIG_FILE: &str = "gateway.json";
+
+/// The public address this engine last learned from cloudflared. Written here
+/// so `aixodia start` and `aixodia publish` can announce the same address the
+/// running keeper is using without talking to it.
+pub const URL_FILE: &str = "gateway.url";
+
+/// The cloudflared pid, recorded so the next process image can end a tunnel
+/// that an `execve` update left running.
+pub const PID_FILE: &str = "cloudflared.pid";
+
+/// What cloudflared prints once it has joined an edge.
+const REGISTERED_LINE: &str = "Registered tunnel connection";
+
+/// How long cloudflared gets to print an address and register before the
+/// attempt is abandoned and retried.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Delay before restarting a tunnel that exited on its own.
+const RESTART_DELAY: Duration = Duration::from_secs(5);
+
+/// How long a tunnel left by a previous process image gets to leave after
+/// SIGTERM before it is killed outright.
+const STALE_REAP_WAIT: Duration = Duration::from_millis(1500);
+
+/// Which kind of address the engine publishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// The LAN address only; cloudflared does not run.
+    Lan,
+    /// An account-less tunnel with a fresh `trycloudflare.com` hostname.
+    Quick,
+    /// A tunnel the operator created in Cloudflare, under their own hostname.
+    Named { token: String, hostname: String },
+}
+
+impl Mode {
+    /// A short name for logs and the launcher's report.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Lan => "lan",
+            Mode::Quick => "quick",
+            Mode::Named { .. } => "named",
+        }
+    }
+
+    pub fn is_tunnel(&self) -> bool {
+        !matches!(self, Mode::Lan)
+    }
+}
+
+/// The operator's choice, as `gateway.json` holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub mode: Mode,
+}
+
+impl Config {
+    /// The configured mode, or LAN when there is no file or no answer in it.
+    ///
+    /// A missing file is a LAN install, which is what every install was before
+    /// the command existed. A file that cannot be understood is also a LAN
+    /// install, with a warning: an engine that refuses to boot because a
+    /// gateway choice is malformed would be harder to fix than one that still
+    /// answers on the network it is on.
+    pub fn load() -> Config {
+        let path = config_path();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::lan(),
+            Err(err) => {
+                tracing::warn!("gateway: cannot read {}: {err}", path.display());
+                return Config::lan();
+            }
+        };
+        match Config::from_json(&raw) {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::warn!("gateway: ignoring {}: {err}", path.display());
+                Config::lan()
+            }
+        }
+    }
+
+    pub fn lan() -> Config {
+        Config { mode: Mode::Lan }
+    }
+
+    /// Parses the one object the launcher writes.
+    pub fn from_json(raw: &str) -> Result<Config, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|err| format!("not JSON: {err}"))?;
+        let mode = value
+            .get("mode")
+            .and_then(|mode| mode.as_str())
+            .unwrap_or_default();
+        let mode = match mode {
+            "" | "lan" => Mode::Lan,
+            "quick" => Mode::Quick,
+            "named" => {
+                let token = value
+                    .get("token")
+                    .and_then(|token| token.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if token.is_empty() {
+                    return Err("a named tunnel needs a token".into());
+                }
+                let hostname = value
+                    .get("hostname")
+                    .and_then(|host| host.as_str())
+                    .unwrap_or_default();
+                let hostname = normalize_hostname(hostname)?;
+                Mode::Named { token, hostname }
+            }
+            other => return Err(format!("unknown mode '{other}'")),
+        };
+        Ok(Config { mode })
+    }
+}
+
+/// A hostname a tunnel could actually serve, without a scheme or a path.
+fn normalize_hostname(raw: &str) -> Result<String, String> {
+    let host = raw.trim().trim_end_matches('/');
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(host)
+        .trim_end_matches('/');
+    if host.is_empty() {
+        return Err("a named tunnel needs a hostname".into());
+    }
+    if host.contains('/') || host.contains(':') || host.contains(char::is_whitespace) {
+        return Err(format!("'{host}' is not a hostname"));
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(format!("'{host}' is not a hostname"));
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+pub fn config_path() -> PathBuf {
+    aixodia_state::path(CONFIG_FILE)
+}
+
+pub fn url_path() -> PathBuf {
+    aixodia_state::path(URL_FILE)
+}
+
+fn pid_path() -> PathBuf {
+    aixodia_state::path(PID_FILE)
+}
+
+/// The address last learned from a tunnel, if there is one on disk.
+///
+/// This is what a second `aixodia start` and `aixodia publish` announce. An
+/// engine that has never run a tunnel leaves no file, and the caller falls back
+/// to the LAN address.
+pub fn published_base() -> Option<String> {
+    let raw = std::fs::read_to_string(url_path()).ok()?;
+    let base = raw.lines().next()?.trim().trim_end_matches('/').to_string();
+    let usable = base.starts_with("https://") || base.starts_with("http://");
+    usable.then_some(base)
+}
+
+fn write_url(base: &str) {
+    set_public(true);
+    if let Err(err) = std::fs::write(url_path(), format!("{base}\n")) {
+        tracing::warn!("gateway: cannot write {}: {err}", url_path().display());
+    }
+}
+
+fn clear_url() {
+    set_public(false);
+    let path = url_path();
+    if path.exists() {
+        if let Err(err) = std::fs::remove_file(&path) {
+            tracing::warn!("gateway: cannot remove {}: {err}", path.display());
+        }
+    }
+}
+
+/// Starts the keeper that owns cloudflared and returns the address it has now.
+///
+/// The receiver starts on the LAN address and changes whenever the tunnel is
+/// (re)started, so the rendezvous publisher never keeps naming a hostname whose
+/// tunnel has died. Nothing is awaited here: the keeper announces its first
+/// address through the receiver, and the caller decides how long to wait.
+pub fn start(
+    lan_base: String,
+    cancel: CancellationToken,
+) -> (watch::Receiver<String>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = watch::channel(lan_base.clone());
+    let task = tokio::spawn(async move { keep(lan_base, tx, cancel).await });
+    (rx, task)
+}
+
+/// Waits for the keeper's first tunnel address, or for `limit` to pass.
+pub async fn await_first(base: &mut watch::Receiver<String>, limit: Duration) -> bool {
+    tokio::time::timeout(limit, base.changed())
+        .await
+        .map(|changed| changed.is_ok())
+        .unwrap_or(false)
+}
+
+/// Owns the tunnel for the life of the engine.
+///
+/// Each pass reads the config again, so an `aixodia gateway` change followed by
+/// SIGHUP picks the new mode without restarting the engine. A mode of LAN sends
+/// the LAN address and waits; a tunnel mode starts cloudflared, announces what it
+/// printed, and restarts it when it exits.
+async fn keep(lan_base: String, base: watch::Sender<String>, cancel: CancellationToken) {
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    if let Some(pid) = reap_stale_tunnel(&pid_path()) {
+        tracing::info!("gateway: ended cloudflared {pid} left by the previous image");
+    }
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let config = Config::load();
+        if !config.mode.is_tunnel() {
+            clear_url();
+            let _ = base.send(lan_base.clone());
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = wait_hup(&mut hup) => continue,
+            }
+        }
+
+        // A configured tunnel makes this engine public even before cloudflared
+        // prints an address: from here on a bare login is no longer accepted.
+        set_public(true);
+        match start_tunnel(&cloudflared_path(), &config.mode, cancel.clone()).await {
+            Ok(tunnel) => {
+                let url = tunnel.url().to_string();
+                record_pid(tunnel.pid);
+                write_url(&url);
+                tracing::info!("gateway: {} tunnel reachable at {url}", config.mode.label());
+                let _ = base.send(url);
+                let reloaded = tokio::select! {
+                    _ = cancel.cancelled() => false,
+                    _ = wait_hup(&mut hup) => true,
+                    _ = tunnel.done() => {
+                        tracing::warn!("gateway: cloudflared exited; restarting");
+                        false
+                    }
+                };
+                shutdown(&tunnel).await;
+                clear_url();
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if reloaded {
+                    continue;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("gateway: {err}");
+                let _ = base.send(lan_base.clone());
+                if !retry_after(&cancel, &mut hup).await {
+                    break;
+                }
+            }
+        }
+    }
+
+    clear_url();
+    let _ = base.send(lan_base);
+}
+
+/// The cloudflared binary, from the environment when a test or an unusual
+/// install names one, otherwise the one on PATH.
+fn cloudflared_path() -> PathBuf {
+    std::env::var_os("AIXODIA_CLOUDFLARED")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cloudflared"))
+}
+
+async fn wait_hup(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            // A closed signal stream never means "reload now"; staying pending
+            // keeps the caller from spinning on it.
+            if signal.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Waits before another tunnel attempt, ending instead when the engine is
+/// stopping. A reload wakes it early so a corrected config is tried at once.
+async fn retry_after(
+    cancel: &CancellationToken,
+    hup: &mut Option<tokio::signal::unix::Signal>,
+) -> bool {
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(RESTART_DELAY) => true,
+        _ = wait_hup(hup) => true,
+    }
+}
+
+/// One running cloudflared.
+struct Tunnel {
+    url: String,
+    /// The cloudflared process. Recorded so the next process image can end a
+    /// tunnel that an `execve` update left running.
+    pid: Option<u32>,
+    done: watch::Receiver<bool>,
+    kill: watch::Sender<bool>,
+}
+
+impl Tunnel {
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    #[cfg(test)]
+    fn alive(&self) -> bool {
+        !*self.done.borrow()
+    }
+
+    /// Resolves once cloudflared has exited.
+    async fn done(&self) {
+        let mut done = self.done.clone();
+        let _ = done.changed().await;
+    }
+
+    fn kill(&self) {
+        let _ = self.kill.send(true);
+    }
+}
+
+/// Ends the child and waits a moment for it to leave, so a reload does not
+/// stack a second cloudflared on the first.
+async fn shutdown(tunnel: &Tunnel) {
+    tunnel.kill();
+    let mut done = tunnel.done.clone();
+    let _ = tokio::time::timeout(Duration::from_secs(3), done.changed()).await;
+}
+
+/// Starts one cloudflared and waits until it has both an address and a live
+/// edge connection.
+async fn start_tunnel(
+    path: &Path,
+    mode: &Mode,
+    cancel: CancellationToken,
+) -> anyhow::Result<Tunnel> {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .env_remove("CF_TOKEN")
+        .kill_on_drop(true);
+
+    let expected = match mode {
+        Mode::Lan => return Err(anyhow!("the LAN mode has no tunnel")),
+        Mode::Quick => {
+            let target = format!("http://127.0.0.1:{}", host::PORT);
+            command.args([
+                "tunnel",
+                "--no-autoupdate",
+                "--metrics",
+                "127.0.0.1:0",
+                "--url",
+                &target,
+            ]);
+            None
+        }
+        Mode::Named { token, hostname } => {
+            if token.trim().is_empty() {
+                return Err(anyhow!("a named tunnel needs a token"));
+            }
+            command
+                .args([
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--metrics",
+                    "127.0.0.1:0",
+                    "run",
+                ])
+                .env("TUNNEL_TOKEN", token);
+            Some(format!("https://{hostname}"))
+        }
+    };
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| anyhow!("cannot run {}: {err}", path.display()))?;
+    let pid = child.id();
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("cloudflared: no stderr pipe"))?;
+
+    let (ready_tx, ready_rx) = oneshot::channel::<String>();
+    tokio::spawn(async move {
+        let mut lines = BufReader::with_capacity(64 * 1024, stderr).lines();
+        let mut printed: Option<String> = None;
+        let mut ready_tx = Some(ready_tx);
+        while let Ok(Some(line)) = lines.next_line().await {
+            if printed.is_none() {
+                printed = quick_url(&line);
+            }
+            if !line.contains(REGISTERED_LINE) {
+                continue;
+            }
+            let url = match &printed {
+                // A named tunnel's address is configured, not printed; a quick
+                // tunnel's address is the one cloudflared just generated.
+                Some(_) if expected.is_none() => printed.clone(),
+                _ => expected.clone(),
+            };
+            if let (Some(url), Some(tx)) = (url, ready_tx.take()) {
+                let _ = tx.send(url);
+            }
+        }
+    });
+
+    let (done_tx, done_rx) = watch::channel(false);
+    let (kill_tx, mut kill_rx) = watch::channel(false);
+    let done_task = done_tx.clone();
+    tokio::spawn(async move {
+        let mut child = child;
+        tokio::select! {
+            _ = child.wait() => {}
+            _ = kill_rx.changed() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+        }
+        let _ = done_task.send(true);
+    });
+
+    let mut done_wait = done_rx.clone();
+    let url = tokio::select! {
+        biased;
+        ready = ready_rx => ready.ok(),
+        _ = done_wait.changed() => None,
+        _ = tokio::time::sleep(READY_TIMEOUT) => {
+            let _ = kill_tx.send(true);
+            return Err(anyhow!("timed out waiting for the tunnel to register"));
+        }
+        _ = cancel.cancelled() => {
+            let _ = kill_tx.send(true);
+            return Err(anyhow!("cloudflared was cancelled"));
+        }
+    };
+    let Some(url) = url else {
+        let _ = kill_tx.send(true);
+        return Err(anyhow!(
+            "cloudflared exited before the tunnel registered; is cloudflared installed?"
+        ));
+    };
+
+    Ok(Tunnel {
+        url,
+        pid,
+        done: done_rx,
+        kill: kill_tx,
+    })
+}
+
+/// The `trycloudflare.com` address in one line of cloudflared output.
+///
+/// The line is drawn inside a box (`|  https://…  |`), so the token is taken
+/// whole and stripped of the punctuation cloudflared adds around it.
+fn quick_url(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != ':' && c != '/' && c != '.' && c != '-'
+            })
+        })
+        .find(|word| word.starts_with("https://") && word.ends_with(".trycloudflare.com"))
+        .map(str::to_string)
+}
+
+/// Whether `pid` is a cloudflared tunnel this engine started. A zombie has an
+/// empty command line and a recycled pid names whatever took its place, so both
+/// read false. Every argument is matched rather than only the first so that a
+/// `#!/bin/sh` stand-in in a test reads as the binary it is named for.
+fn is_stale_tunnel(pid: u32) -> bool {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let argv: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    let names_cloudflared = argv.iter().any(|arg| {
+        Path::new(arg)
+            .file_name()
+            .map(|name| name == "cloudflared")
+            .unwrap_or(false)
+    });
+    names_cloudflared && argv.iter().any(|arg| arg == "tunnel")
+}
+
+fn recorded_pid(pidfile: &Path) -> Option<u32> {
+    std::fs::read_to_string(pidfile).ok()?.trim().parse().ok()
+}
+
+fn signal(pid: u32, sig: i32) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+/// Ends the cloudflared a previous process image left behind, so neither an
+/// `execve` handover nor a crash can keep a tunnel whose address nobody
+/// publishes any more.
+fn reap_stale_tunnel(pidfile: &Path) -> Option<u32> {
+    let pid = recorded_pid(pidfile)?;
+    if pid <= 1 || pid == std::process::id() || !is_stale_tunnel(pid) {
+        return None;
+    }
+    signal(pid, libc::SIGTERM);
+    let deadline = Instant::now() + STALE_REAP_WAIT;
+    while is_stale_tunnel(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if is_stale_tunnel(pid) {
+        signal(pid, libc::SIGKILL);
+    }
+    // Take the exit so the dead tunnel does not sit as a zombie: after a
+    // handover it is a child of this same pid.
+    unsafe {
+        libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
+    }
+    Some(pid)
+}
+
+fn record_pid(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    if let Some(dir) = pid_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(err) = std::fs::write(pid_path(), format!("{pid}\n")) {
+        tracing::warn!("gateway: cannot record cloudflared pid: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_cloudflared(script: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cloudflared");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}")).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        (dir, path)
+    }
+
+    #[test]
+    fn the_three_modes_are_read_from_the_file_the_launcher_writes() {
+        assert_eq!(
+            Config::from_json(r#"{"mode":"lan"}"#).unwrap().mode,
+            Mode::Lan
+        );
+        assert_eq!(
+            Config::from_json(r#"{"mode":"quick"}"#).unwrap().mode,
+            Mode::Quick
+        );
+        assert_eq!(
+            Config::from_json(r#"{"mode":"named","token":"tok","hostname":"engine.example.com"}"#)
+                .unwrap()
+                .mode,
+            Mode::Named {
+                token: "tok".into(),
+                hostname: "engine.example.com".into()
+            }
+        );
+        assert_eq!(
+            Config::from_json("{}").unwrap().mode,
+            Mode::Lan,
+            "an empty object is the LAN install it has always been"
+        );
+    }
+
+    #[test]
+    fn a_named_tunnel_refuses_a_configuration_it_could_not_dial() {
+        assert!(Config::from_json(r#"{"mode":"named","hostname":"x"}"#).is_err());
+        assert!(Config::from_json(r#"{"mode":"named","token":"tok"}"#).is_err());
+        assert!(
+            Config::from_json(r#"{"mode":"named","token":"t","hostname":"bad/path"}"#).is_err()
+        );
+        assert!(Config::from_json(r#"{"mode":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn a_hostname_may_arrive_as_a_url_and_is_stored_bare() {
+        assert_eq!(
+            normalize_hostname("https://Engine.Example.com/").unwrap(),
+            "engine.example.com"
+        );
+        assert_eq!(
+            normalize_hostname(" engine.example.com ").unwrap(),
+            "engine.example.com"
+        );
+    }
+
+    #[test]
+    fn the_quick_tunnel_address_is_read_from_the_box_cloudflared_draws() {
+        let line = "2026-12-09T09:05:59Z INF |  https://replacement-sociology-muscles-cash.trycloudflare.com                              |";
+        assert_eq!(
+            quick_url(line).as_deref(),
+            Some("https://replacement-sociology-muscles-cash.trycloudflare.com")
+        );
+        assert_eq!(
+            quick_url("INF Registered tunnel connection connIndex=0"),
+            None
+        );
+        assert_eq!(
+            quick_url("INF https://example.com is not a quick tunnel"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_quick_tunnel_announces_the_address_cloudflared_printed() {
+        let (_dir, path) = fake_cloudflared(
+            "echo 'INF |  https://unit-test-words.trycloudflare.com  |' >&2\n\
+             echo 'INF Registered tunnel connection connIndex=0' >&2\n\
+             sleep 30\n",
+        );
+        let cancel = CancellationToken::new();
+        let tunnel = start_tunnel(&path, &Mode::Quick, cancel)
+            .await
+            .expect("a quick tunnel");
+        assert_eq!(tunnel.url(), "https://unit-test-words.trycloudflare.com");
+        assert!(tunnel.alive());
+        tunnel.kill();
+    }
+
+    #[tokio::test]
+    async fn a_named_tunnel_waits_for_registration_and_uses_its_hostname() {
+        let (_dir, path) = fake_cloudflared(
+            "[ \"$TUNNEL_TOKEN\" = tok ] || exit 3\n\
+             echo 'INF |  https://ignored.trycloudflare.com  |' >&2\n\
+             sleep 0.2\n\
+             echo 'INF Registered tunnel connection connIndex=0' >&2\n\
+             sleep 30\n",
+        );
+        let cancel = CancellationToken::new();
+        let mode = Mode::Named {
+            token: "tok".into(),
+            hostname: "engine.example.com".into(),
+        };
+        let tunnel = start_tunnel(&path, &mode, cancel)
+            .await
+            .expect("a named tunnel");
+        assert_eq!(
+            tunnel.url(),
+            "https://engine.example.com",
+            "the configured hostname wins over anything printed"
+        );
+        assert!(tunnel.alive());
+        tunnel.kill();
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_exits_before_registering_is_an_error() {
+        let (_dir, path) = fake_cloudflared(
+            "echo 'ERR no more connections active and exiting' >&2\n\
+             exit 1\n",
+        );
+        let cancel = CancellationToken::new();
+        assert!(start_tunnel(&path, &Mode::Quick, cancel).await.is_err());
+    }
+
+    #[test]
+    fn a_pidfile_naming_anything_else_is_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join(PID_FILE);
+
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        std::fs::write(&pidfile, format!("{}\n", other.id())).expect("record the pid");
+        assert_eq!(
+            reap_stale_tunnel(&pidfile),
+            None,
+            "a pid recycled onto an unrelated process must never be signalled"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+
+        std::fs::write(&pidfile, "not a pid\n").expect("write garbage");
+        assert_eq!(reap_stale_tunnel(&pidfile), None, "garbage is not a pid");
+        assert_eq!(
+            reap_stale_tunnel(&dir.path().join("absent.pid")),
+            None,
+            "a first boot has nothing to reap"
+        );
+    }
+}

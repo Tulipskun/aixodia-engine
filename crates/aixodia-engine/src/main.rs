@@ -3,12 +3,13 @@
 //! This binary serves the operator surface — the root-capable file manager,
 //! the screen compositor, the terminal, logs and backup — on a LAN address,
 //! with no third-party account required. `aixodia start` decides who owns the
-//! machine, `aixodia pair` hands a browser a one-time link, and everything the
-//! engine stores is kept in its own state directory.
+//! machine and mints a browser's one-time link, and everything the engine
+//! stores is kept in its own state directory.
 
 mod auth;
 mod d1log;
 mod devices;
+mod gateway;
 mod handover;
 mod host;
 mod http;
@@ -162,25 +163,39 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         );
     }
 
-    let daemon_url = Arc::new(
-        host::lan_base(host::PORT).unwrap_or_else(|| format!("http://127.0.0.1:{}", host::PORT)),
-    );
+    let lan_base =
+        host::lan_base(host::PORT).unwrap_or_else(|| format!("http://127.0.0.1:{}", host::PORT));
+    let daemon_url = Arc::new(lan_base.clone());
     let _ = public_name.set(keys.name().to_string());
+
+    // The address this engine publishes. On a LAN that is the machine's own
+    // address and never changes; with a tunnel it is whatever cloudflared
+    // printed, and the keeper below replaces it when the tunnel restarts.
+    let (mut public_base, _gateway) = gateway::start(lan_base.clone(), cancel.clone());
+    if gateway::Config::load().mode.is_tunnel() {
+        // A tunnel needs a few seconds to register. Waiting here makes the row
+        // that `aixodia start` reports the tunnel's address rather than a LAN
+        // address the caller did not ask for. A tunnel that never comes up
+        // leaves the LAN address in place; the keeper keeps retrying.
+        if !gateway::await_first(&mut public_base, gateway::READY_TIMEOUT).await {
+            tracing::warn!("gateway: no tunnel address yet; announcing the LAN address");
+        }
+    }
 
     // Announce where this engine is, so an app signed in with the same GitHub
     // account finds it without an address typed in. The row includes the live
     // pairing code `aixodia start` just minted, which is what removes the need
-    // for a separate `aixodia pair`: the app reads the address and the code
+    // for a separate pairing step: the app reads the address and the code
     // together, and the code is dropped from the row as soon as it expires.
     //
     // The first publish is awaited, because `aixodia start` reports its result
     // and would otherwise report before anything had been tried. Later ones are
     // background: refreshed every five minutes so a lease that has fallen out of
-    // DHCP is republished and the app's view is never far behind.
+    // DHCP is republished, and at once whenever the tunnel hands the engine a
+    // new address.
     {
-        let base = daemon_url.to_string();
         let engine = keys.name().to_string();
-        let boot_base = base.clone();
+        let boot_base = public_base.borrow().clone();
         let boot_engine = engine.clone();
         let boot = tokio::task::spawn_blocking(move || publish_row(&boot_base, &boot_engine)).await;
         match boot {
@@ -188,13 +203,21 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
             Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
             Err(err) => tracing::warn!("rendezvous: {err}"),
         }
+        let mut row_base = public_base;
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(5 * 60)).await;
-                let row_base = base.clone();
-                let row_engine = engine.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => {}
+                    changed = row_base.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let base = row_base.borrow().clone();
+                let engine = engine.clone();
                 let outcome =
-                    tokio::task::spawn_blocking(move || publish_row(&row_base, &row_engine)).await;
+                    tokio::task::spawn_blocking(move || publish_row(&base, &engine)).await;
                 match outcome {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
@@ -545,10 +568,14 @@ async fn update_once() -> i32 {
 /// this exists for the second `aixodia start`, which mints a fresh code and
 /// wants it on GitHub without waiting for that cycle.
 fn publish_once() -> i32 {
-    let Some(base) = host::lan_base(host::PORT) else {
+    // A tunnel's address is the one the running keeper last learned; a LAN
+    // install has no such file and publishes the address the kernel reports.
+    let base = gateway::published_base().or_else(|| host::lan_base(host::PORT));
+    let Some(base) = base else {
         eprintln!(
-            "publish: this machine has no LAN address; connect from the machine itself \
-             and set AIXODIA_BIND"
+            "publish: this machine has no LAN address and no tunnel is up; connect from \
+             the machine itself and set AIXODIA_BIND, or choose a gateway with \
+             'aixodia gateway'"
         );
         return 1;
     };

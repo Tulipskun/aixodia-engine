@@ -8,15 +8,14 @@
 #
 # Installs:
 #   aixodia-engine  the engine binary (it serves this machine's LAN address)
-#   aixodia         the detached launcher (start / stop / status / logs / pair)
+#   aixodia         the detached launcher (start / stop / status / logs / gateway)
 #
 # Nothing here needs a Cloudflare account. The person who may use the engine is
 # the GitHub account `gh` is signed in as; `aixodia start` records it once and
-# `aixodia pair` prints a one-time link for a browser on the same network.
+# prints a one-time link for a browser on the same network.
 #
-# cloudflared is still fetched when the machine has none, because the optional
-# P2P/backup paths use it; an install without it is a complete install and the
-# engine never requires it.
+# cloudflared is also fetched when the machine has none: a LAN install never
+# uses it, but `aixodia gateway quick|named` does.
 #
 # Updating is the same command again: it replaces the files and stops there.
 # A running engine picks the new build up in place with `aixodia update`, which
@@ -130,7 +129,7 @@ log "installed: $PREFIX/aixodia-engine $PREFIX/aixodia"
 echo
 echo "Start it with:"
 echo "  aixodia start          # records the GitHub account gh is signed in as"
-echo "  aixodia pair           # prints a one-time link for a browser on your LAN"
+echo "  aixodia gateway        # lan, or a quick/named Cloudflare tunnel"
 
 # An unattended host — a chroot with no init, Termux, a container — has nothing
 # to keep the engine up. When the operator is here at install time, this is the

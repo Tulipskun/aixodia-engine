@@ -125,11 +125,11 @@ fn gh(args: &[&str]) -> Result<String, String> {
 /// Writes the rendezvous into the repository variable.
 ///
 /// This is called by `aixodia start` once the engine is up: the browser the
-/// launcher would have told to run `aixodia pair` is not there, and a phone
-/// signed in with the same account is. The repository is created on the first
-/// publish and the variable is set over it every time — `gh variable set`
-/// creates a variable that is absent and replaces one that is present, which is
-/// the whole of the publish policy.
+/// launcher would have told to pair by hand is not there, and a phone signed in
+/// with the same account is. The repository is created on the first publish and
+/// the variable is set over it every time — `gh variable set` creates a variable
+/// that is absent and replaces one that is present, which is the whole of the
+/// publish policy.
 pub fn publish(rendezvous: &Rendezvous) -> Result<(), String> {
     let repo = repo()?;
     ensure_repository(&repo)?;

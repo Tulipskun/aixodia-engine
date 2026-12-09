@@ -91,6 +91,11 @@ printf '%s\n' "$$" > "$ENGINE_PID_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_CWD_FILE"
 printf '%s\n' "$PWD" > "$ENGINE_HOME_FILE"
 env | grep -E '^(AIXODIA_|AGENT_ROUTER_UA=|HF_TOKEN=|AUTH_WORKER_URL=|AUTH_SYNC_SECRET=|ACCESS_TEAM_DOMAIN=|ACCESS_APP_AUD=|ALLOWED_ORIGINS=|ALLOWED_GITHUB_USERS=|GITHUB_CLIENT_ID=|GITHUB_CLIENT_SECRET=|GITHUB_REDIRECT_URI=)' > "$ENGINE_ENV_FILE" || true
+# A gateway test asks the stub to leave the address a real cloudflared would
+# have printed; a LAN start never sets this and never writes the file.
+if [ -n "${ENGINE_GATEWAY_URL:-}" ]; then
+  printf '%s\n' "$ENGINE_GATEWAY_URL" > "$AIXODIA_STATE_DIR/gateway.url"
+fi
 printf '{"pid":%s,"status":"ok"}\n' "$$" > "$ENGINE_HEALTH_FILE"
 echo "engine boot: detached"
 trap 'rm -f "$ENGINE_HEALTH_FILE"; echo "engine stopped cleanly" > "$ENGINE_STOP_FILE"; exit 0' TERM
@@ -656,6 +661,72 @@ if [ ! -e "$as_hookdir/aixodia-autostart.sh" ]; then
 else
   fail "autostart off (output=$out)"
 fi
+
+# A gateway is a choice written down, not an argument the engine must remember:
+# the same file survives a restart and the running engine is asked to re-read it.
+setup
+bin="$fakebin/aixodia-engine"
+make_engine "$bin"
+out=$(run_launcher gateway quick 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q '"mode":"quick"' "$home/state/gateway.json"; then
+  pass "a quick gateway is written for a non-interactive caller"
+else
+  fail "gateway quick (rc=$rc, out=$out, file=$(cat "$home/state/gateway.json" 2>/dev/null))"
+fi
+
+printf 'tok-from-file\n' > "$home/token"
+out=$(run_launcher gateway named --hostname engine.example.com --token-file "$home/token" 2>&1); rc=$?
+file="$home/state/gateway.json"
+if [ "$rc" -eq 0 ] && grep -q '"mode":"named"' "$file" &&
+  grep -q '"token":"tok-from-file"' "$file" && grep -q '"hostname":"engine.example.com"' "$file"; then
+  pass "a named gateway records the hostname and the token it was given"
+else
+  fail "gateway named (rc=$rc, out=$out, file=$(cat "$file" 2>/dev/null))"
+fi
+if [ "$(stat -c %a "$file" 2>/dev/null)" = "600" ]; then
+  pass "the gateway file keeps the tunnel token private"
+else
+  fail "gateway file mode is $(stat -c %a "$file" 2>/dev/null)"
+fi
+
+out=$(run_launcher gateway named --hostname engine.example.com 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "needs --token"; then
+  pass "a named gateway without a token is refused"
+else
+  fail "named without token (rc=$rc, out=$out)"
+fi
+
+out=$(run_launcher gateway 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "needs a terminal"; then
+  pass "the picker refuses to guess when there is no terminal"
+else
+  fail "gateway picker without a tty (rc=$rc, out=$out)"
+fi
+
+out=$(run_launcher gateway lan 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && grep -q '"mode":"lan"' "$home/state/gateway.json"; then
+  pass "the LAN mode is written back as the default"
+else
+  fail "gateway lan (rc=$rc, out=$out, file=$(cat "$home/state/gateway.json" 2>/dev/null))"
+fi
+
+# The pairing link follows the gateway: a tunnel start prints the public
+# address, not the LAN one, and waits for the engine to write it.
+setup
+bin="$fakebin/aixodia-engine"
+make_resident_engine "$bin"
+live_url
+mkdir -p "$home/state"
+printf '{"mode":"quick"}\n' > "$home/state/gateway.json"
+out=$(ENGINE_GATEWAY_URL="https://unit-test-words.trycloudflare.com" AIXODIA_TUNNEL_WAIT=3 \
+  run_launcher start 2>&1)
+if grep -q "^aixodia: pair this phone: https://unit-test-words.trycloudflare.com/auth/connect?code=" <<<"$out"; then
+  pass "a tunnel start prints the public pairing link"
+else
+  fail "tunnel pairing link (output=$(tr '\n' ' ' <<<"$out"))"
+fi
+pid="$(cat "$home/pid" 2>/dev/null || true)"
+[ -n "$pid" ] && stop_engine "$pid"
 
 echo
 if [ "$fails" -eq 0 ]; then
