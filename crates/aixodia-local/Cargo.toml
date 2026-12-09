@@ -1,0 +1,19 @@
+[package]
+name = "aixodia-local"
+description = "The engine's own state when it runs without Cloudflare"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aixodia-state = { path = "../aixodia-state" }
+aixodia-db = { path = "../aixodia-db" }
+anyhow.workspace = true
+async-trait.workspace = true
+rusqlite.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+tempfile.workspace = true

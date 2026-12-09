@@ -14,6 +14,27 @@
 
 ---
 
+## 0.5 อัปเดตล่าสุด: ตัด Cloudflare ออก เหลือ LAN-only + pairing
+
+commit `p2p: replace chat and the tunnel with direct WebRTC` (305eab6) ลบ tunnel/chat ออกแล้ว
+รอบนี้ต่อให้จบ: engine **ไม่ต้องมี CF_TOKEN, cloudflared, Workers KV หรือ D1 อีกต่อไป**
+
+- `crates/aixodia-local`: ที่เก็บ state ของ engine เอง (`aixodia-local.db`, SQLite) แทน KV + D1
+  (`KeyValue` + `StateStore` traits ของ `aixodia-db`)
+- `crates/aixodia-engine/src/auth.rs`: owner guard ใหม่ แทน Cloudflare Access
+  - `aixodia pair` เขียน code + expiry 5 นาทีลง `~/.aixodia/pair.code`
+  - เปิด `http://<lan-ip>:8787/auth/connect?code=...` → แลกเป็น cookie `aixodia_session` (30 วัน)
+  - `/healthz`, `/auth/connect`, socket ที่มี ticket เท่านั้นที่เปิดให้ไม่ต้องมี session
+- `src/host.rs`: `AIXODIA_BIND` (default `0.0.0.0` จาก launcher), LAN address, session secret
+- launcher: `ensure_owner` (gh preflight/ติดตั้ง/`gh auth login`), เขียน `owner.json` (600)
+  - `aixodia pair`, `AIXODIA_OWNER`, `AIXODIA_ALLOWED_USERS`
+- `devices.rs`: registry จาก state เอง (`mcp/devices`) ไม่ใช่ KV `DEVICE_TUNNELS`
+- ลบ `provision.rs`, `client_auth.rs`, `auth_gate.rs`, `jsonwebtoken` dep
+- `aixodia-web` ยัง hardcode `https://engine.aixodia.dpdns.org` — ต้องแก้เป็น base URL ของ LAN
+  (ยังไม่ได้ทำในรอบนี้)
+
+---
+
 ## 0. กติกาที่ตกลงกันไว้ (สำคัญ)
 
 - ผู้ใช้สื่อสารภาษาไทย ตอบเป็นไทย

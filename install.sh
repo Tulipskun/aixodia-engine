@@ -7,19 +7,20 @@
 #  ~/.local/bin)
 #
 # Installs:
-#   aixodia-engine  the engine binary (it serves 127.0.0.1:8787)
-#   aixodia         the detached launcher (start / stop / status / logs / update)
-#   cloudflared     the tunnel helper, if it is not already installed
+#   aixodia-engine  the engine binary (it serves this machine's LAN address)
+#   aixodia         the detached launcher (start / stop / status / logs / pair)
 #
-# When CF_TOKEN is exported for the install, the launcher is also set to start
-# the engine on its own:
-#   aixodia autostart on   remembers the token and starts the engine at login
+# Nothing here needs a Cloudflare account. The person who may use the engine is
+# the GitHub account `gh` is signed in as; `aixodia start` records it once and
+# `aixodia pair` prints a one-time link for a browser on the same network.
 #
+# cloudflared is still fetched when the machine has none, because the optional
+# P2P/backup paths use it; an install without it is a complete install and the
+# engine never requires it.
 #
 # Updating is the same command again: it replaces the files and stops there.
 # A running engine picks the new build up in place with `aixodia update`, which
-# signals it to exec itself (same pid, session intact); a request sent during a
-# chat is queued and applied when the chat ends.
+# signals it to exec itself (same pid, session intact).
 set -euo pipefail
 
 REPO_SLUG="Tulipskun/aixodia-engine"
@@ -122,20 +123,21 @@ fetch "$RAW_BASE/aixodia" "$PREFIX/aixodia"
 if command -v cloudflared >/dev/null 2>&1; then
   log "cloudflared already installed, keeping it"
 else
-  fetch "$CLOUDFLARED_URL" "$PREFIX/cloudflared"
+  fetch "$CLOUDFLARED_URL" "$PREFIX/cloudflared" || log "cloudflared not installed (optional)"
 fi
 
-log "installed: $PREFIX/{aixodia-engine, aixodia}$(command -v cloudflared >/dev/null 2>&1 && echo "" || echo ", cloudflared")"
+log "installed: $PREFIX/aixodia-engine $PREFIX/aixodia"
 echo
 echo "Start it with:"
-echo "  export CF_TOKEN=xxxxx   # reads Named Tunnel config and publishes endpoint to Workers KV"
-echo "  aixodia start"
+echo "  aixodia start          # records the GitHub account gh is signed in as"
+echo "  aixodia pair           # prints a one-time link for a browser on your LAN"
 
 # An unattended host — a chroot with no init, Termux, a container — has nothing
-# to keep the engine up. When the operator already has the token exported, this
-# is the one moment it can be remembered safely, so asking for it twice would be
-# the wrong default.
-if [ -n "${CF_TOKEN:-}" ]; then
+# to keep the engine up. When the operator is here at install time, this is the
+# one moment the owner can be recorded safely, so asking again would be the
+# wrong default. A missing `gh` is not fatal: the startup just says no owner
+# is recorded and pairing stays closed until one is.
+if [ -t 0 ] && command -v gh >/dev/null 2>&1; then
   echo
   if "$PREFIX/aixodia" autostart on; then
     echo "aixodia: the engine will also start whenever a shell opens"

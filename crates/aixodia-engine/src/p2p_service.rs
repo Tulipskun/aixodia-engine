@@ -57,29 +57,20 @@ pub async fn run(ctx: P2pContext, cancel: CancellationToken) -> anyhow::Result<(
             if message.kind != SignalKind::Offer {
                 continue;
             }
-            let relay_cfg = ctx.relay_cfg.clone();
-            let identity = ctx.identity.clone();
-            let allowlist = ctx.allowlist.clone();
-            let ice: Vec<IceServer> = ctx.config.ice_servers.clone();
-            let phone_inbox = message.from.clone();
-            let offer_sdp = message.payload.clone();
-            let engine_inbox = inbox.clone();
-            let signal = signal.clone();
-            let cancel_peer = cancel.child_token();
+            let ctx = PeerContext {
+                signal: signal.clone(),
+                relay_cfg: ctx.relay_cfg.clone(),
+                identity: ctx.identity.clone(),
+                allowlist: ctx.allowlist.clone(),
+                ice: ctx.config.ice_servers.clone(),
+                phone_inbox: message.from.clone(),
+                engine_inbox: inbox.clone(),
+                offer_sdp: message.payload.clone(),
+                cancel: cancel.child_token(),
+            };
+            let phone_inbox = ctx.phone_inbox.clone();
             tokio::spawn(async move {
-                if let Err(err) = handle_peer(
-                    signal,
-                    relay_cfg,
-                    identity,
-                    allowlist,
-                    ice,
-                    &phone_inbox,
-                    &engine_inbox,
-                    &offer_sdp,
-                    cancel_peer,
-                )
-                .await
-                {
+                if let Err(err) = handle_peer(ctx).await {
                     warn!("p2p connection from {} refused: {err}", short(&phone_inbox));
                 }
             });
@@ -87,17 +78,35 @@ pub async fn run(ctx: P2pContext, cancel: CancellationToken) -> anyhow::Result<(
     }
 }
 
-async fn handle_peer(
+/// Everything one incoming phone offer needs, gathered so the handler can be
+/// one argument and one future.
+struct PeerContext {
     signal: SignalingClient,
     relay_cfg: Arc<aixodia_relay::Config>,
     identity: Arc<Identity>,
     allowlist: Arc<Allowlist>,
     ice: Vec<IceServer>,
-    phone_inbox: &str,
-    engine_inbox: &str,
-    offer_sdp: &str,
+    phone_inbox: String,
+    engine_inbox: String,
+    offer_sdp: String,
     cancel: CancellationToken,
-) -> anyhow::Result<()> {
+}
+
+async fn handle_peer(ctx: PeerContext) -> anyhow::Result<()> {
+    let PeerContext {
+        signal,
+        relay_cfg,
+        identity,
+        allowlist,
+        ice,
+        phone_inbox,
+        engine_inbox,
+        offer_sdp,
+        cancel,
+    } = ctx;
+    let phone_inbox = phone_inbox.as_str();
+    let engine_inbox = engine_inbox.as_str();
+    let offer_sdp = offer_sdp.as_str();
     // 1. Prove possession before negotiating. No paired key, no WebRTC at all.
     let admission = admit(
         &signal,

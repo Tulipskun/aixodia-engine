@@ -14,10 +14,22 @@ fail() { echo "FAIL - $1"; fails=$((fails + 1)); }
 
 tmpdir() { mktemp -d; }
 
-make_cloudflared() {
+make_gh() {
   mkdir -p "$1"
-  printf '#!/bin/sh\nexit 0\n' > "$1/cloudflared"
-  chmod +x "$1/cloudflared"
+  cat > "$1/gh" <<'GH'
+#!/usr/bin/env bash
+# The login the launcher asks gh for. GH_FAKE_LOGIN is set by the tests that
+# care which account owns the engine; a test that wants "not signed in" leaves
+# it empty and gh exits non-zero, as the real one does.
+case "$1" in
+  api) [ -n "${GH_FAKE_LOGIN:-}" ] || exit 1; printf '%s\n' "$GH_FAKE_LOGIN" ;;
+  auth)
+    [ -n "${GH_FAKE_LOGIN:-}" ] || exit 1
+    printf 'github.com\n  \u2713 Logged in to github.com account %s (GH_TOKEN)\n' "$GH_FAKE_LOGIN" >&2
+    exit 0 ;;
+esac
+GH
+  chmod +x "$1/gh"
 }
 
 # A stub engine that records its environment and leaves with a distinct status.
@@ -65,7 +77,9 @@ setup() {
   fakebin=$(tmpdir)
   bin="$fakebin/aixodia-engine"
   TEST_URL="$DEAD_URL"
-  make_cloudflared "$fakebin"
+  make_gh "$fakebin"
+  GH_FAKE_LOGIN=OWNER
+  export GH_FAKE_LOGIN
 }
 
 wait_for_file() {
@@ -89,7 +103,7 @@ wait_gone() {
 export AIXODIA_SKIP_DEPENDENCIES=1
 
 run_launcher() {
-  CF_TOKEN=test-token HF_TOKEN=test-backup-token \
+  GH_FAKE_LOGIN="${GH_FAKE_LOGIN:-OWNER}" \
     AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
     AIXODIA_LOCAL_URL="${TEST_URL:-$DEAD_URL}" AIXODIA_START_WAIT="${START_WAIT:-3}" \
     PATH="$fakebin:$PATH" \
@@ -139,7 +153,7 @@ exit 127
 STUB
 chmod +x "$bin"
 out_file="$home/out"
-env CF_TOKEN=test-token AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
+env AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
   AIXODIA_LOCAL_URL="$DEAD_URL" PATH="$fakebin:$PATH" \
   ENGINE_PID_FILE="$home/pid" ENGINE_CWD_FILE="$home/cwd" \
   ENGINE_HOME_FILE="$home/engine-home" ENGINE_STOP_FILE="$home/stopped" \
@@ -150,26 +164,49 @@ else
   fail "a loader error is not explained (output=$(tr '\n' ' ' < "$out_file"))"
 fi
 
-# Missing credentials must fail before the engine is executed.
+# No Cloudflare token is required any more: the engine starts, and the owner is
+# recorded from `gh` so a pairing link has someone to let in.
 setup
 bin="$fakebin/aixodia-engine"
 make_engine "$bin"
 out_file="$home/out"
-env -u CF_TOKEN CF_TOKEN= AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
+env -u CF_TOKEN AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
   AIXODIA_LOCAL_URL="$DEAD_URL" PATH="$fakebin:$PATH" \
   ENGINE_PID_FILE="$home/pid" ENGINE_CWD_FILE="$home/cwd" \
   ENGINE_HOME_FILE="$home/engine-home" ENGINE_STOP_FILE="$home/stopped" \
   bash "$LAUNCHER" start >"$out_file" 2>&1
 rc=$?
-if [ "$rc" -ne 0 ] && grep -q "CF_TOKEN is not set" "$out_file"; then
-  pass "start refuses to run without CF_TOKEN"
+if [ -e "$home/state/owner.json" ] &&
+   grep -q '"login":"OWNER"' "$home/state/owner.json"; then
+  pass "start records the GitHub owner without a Cloudflare token"
 else
-  fail "missing CF_TOKEN (rc=$rc, output=$(cat "$out_file"))"
+  fail "owner not recorded (rc=$rc, file=$(cat "$home/state/owner.json" 2>/dev/null), output=$(cat "$out_file"))"
 fi
-if [ ! -e "$home/pid" ]; then
-  pass "engine was not executed without CF_TOKEN"
+if [ -e "$home/pid" ] && ! grep -q "CF_TOKEN is not set" "$out_file"; then
+  pass "start needs no CF_TOKEN"
 else
-  fail "engine executed without CF_TOKEN"
+  fail "start still demands CF_TOKEN (output=$(cat "$out_file"))"
+fi
+
+# An unreachable GitHub CLI must not stop the engine: the owner is missing and
+# the boot says so, but nothing blocks.
+setup
+bin="$fakebin/aixodia-engine"
+make_engine "$bin"
+out_file="$home/out"
+env -u CF_TOKEN GH_FAKE_LOGIN= AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
+  AIXODIA_LOCAL_URL="$DEAD_URL" PATH="$fakebin:/usr/bin:/bin" \
+  AIXODIA_SKIP_DEPENDENCIES=1 \
+  ENGINE_PID_FILE="$home/pid" ENGINE_CWD_FILE="$home/cwd" \
+  ENGINE_HOME_FILE="$home/engine-home" ENGINE_STOP_FILE="$home/stopped" \
+  bash "$LAUNCHER" start >"$out_file" 2>&1
+rc=$?
+# The start itself may still fail (the stub engine exits); what must not happen
+# is a demand for a Cloudflare token or a crash before the engine is tried.
+if grep -q "no GitHub owner recorded" "$out_file" && ! grep -q "CF_TOKEN is not set" "$out_file"; then
+  pass "an unsigned gh still starts the engine and says no owner is recorded"
+else
+  fail "an unsigned gh is not explained (rc=$rc, output=$(cat "$out_file"))"
 fi
 
 # start detaches: the launcher returns while the engine keeps running in its own
@@ -216,10 +253,11 @@ if wait_for_file "$home/pid"; then
   else
     fail "engine working directory/state path mismatch (cwd=$(cat "$home/cwd" 2>/dev/null))"
   fi
-  if [ ! -s "$home/engine-env" ]; then
+  leaked="$(grep -vE '^AIXODIA_(STATE_DIR|BIND)=' "$home/engine-env" 2>/dev/null || true)"
+  if [ -z "$leaked" ]; then
     pass "application configuration environment variables are not inherited by the engine"
   else
-    fail "application configuration variables leaked into the engine (env=$(cat "$home/engine-env" 2>/dev/null))"
+    fail "application configuration variables leaked into the engine (env=$leaked)"
   fi
   if grep -q "engine boot: detached" "$home/state/engine.log" 2>/dev/null; then
     pass "engine output is redirected to AIXODIA_HOME/engine.log"
@@ -377,7 +415,7 @@ stop_engine "$rotated_pid"
 
 # logs falls back to the log file when the log table is unreachable.
 if [ -s "$home/state/engine.log" ]; then
-  out=$(AIXODIA_HOME="$home/state" AIXODIA_LOCAL_URL="$DEAD_URL" CF_TOKEN=test-token \
+  out=$(AIXODIA_HOME="$home/state" AIXODIA_LOCAL_URL="$DEAD_URL" \
     bash "$LAUNCHER" logs 5 2>&1)
   if printf '%s' "$out" | grep -q "reading .*engine.log" && printf '%s' "$out" | grep -q "engine boot: detached"; then
     pass "logs falls back to the engine log file"
@@ -461,89 +499,90 @@ fi
 as_home="$(tmpdir)"
 as_hookdir="$(tmpdir)"
 mkdir -p "$as_home" "$as_hookdir"
-out=$(AIXODIA_HOME="$as_home" AIXODIA_AUTOSTART_DIR="$as_hookdir" CF_TOKEN=tkn bash "$LAUNCHER" autostart on 2>&1)
-if [ -r "$as_home/cf.env" ] && grep -q 'CF_TOKEN=tkn' "$as_home/cf.env" && [ -r "$as_hookdir/aixodia-autostart.sh" ]; then
-  pass "autostart remembers the token and installs a login hook"
+out=$(AIXODIA_HOME="$as_home" AIXODIA_AUTOSTART_DIR="$as_hookdir" GH_FAKE_LOGIN=OWNER \
+  PATH="$fakebin:$PATH" bash "$LAUNCHER" autostart on 2>&1)
+if [ -r "$as_hookdir/aixodia-autostart.sh" ]; then
+  pass "autostart installs a login hook"
 else
   fail "autostart on (output=$out)"
 fi
-perm="$(stat -c '%a' "$as_home/cf.env" 2>/dev/null || echo '')"
+perm="$(stat -c '%a' "$as_home/owner.json" 2>/dev/null || echo '')"
 if [ "$perm" = "600" ]; then
-  pass "the remembered token is not readable by other users"
+  pass "the owner file is not readable by other users"
 else
-  fail "token file mode is $perm, expected 600"
+  fail "owner file mode is $perm, expected 600"
 fi
 
-# A login shell exports nothing, so the launcher has to find the token itself.
-if out=$(AIXODIA_HOME="$as_home" AIXODIA_LOCAL_URL="$DEAD_URL" bash "$LAUNCHER" status 2>&1); then :; fi
-if grep -q 'load_env' "$LAUNCHER"; then
-  pass "the launcher reads the remembered token"
-else
-  fail "the launcher never reads $as_home/cf.env"
-fi
-
-# The gateway serves only the harnesses on its allowlist, so the identity has to
-# The gateway serves only the harnesses on its allowlist, so the identity has to
-# survive a login shell the same way the token does: it lives beside the token
-# and the engine is started with it rather than with the engine's own name.
+# The engine has two variables of its own: where its state is, and which address
+# it listens on. Those must survive the strip of everything AIXODIA_*, and a
+# default bind of every interface is what makes a phone on the Wi-Fi able to
+# reach it at all.
 setup
 bin="$fakebin/aixodia-engine"
 make_resident_engine "$bin"
 live_url
-mkdir -p "$home/state"
-printf 'CF_TOKEN=test-token\nAGENT_ROUTER_UA=opencode/0.3.1\n' > "$home/state/cf.env"
 out_file="$home/out"
-env -u CF_TOKEN -u AGENT_ROUTER_UA AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$bin" \
-  AIXODIA_LOCAL_URL="$TEST_URL" AIXODIA_START_WAIT=3 PATH="$fakebin:$PATH" \
-  ENGINE_PID_FILE="$home/pid" ENGINE_CWD_FILE="$home/cwd" \
-  ENGINE_HEALTH_FILE="$home/hz/healthz" ENGINE_HOME_FILE="$home/engine-home" \
-  ENGINE_ENV_FILE="$home/engine-env" ENGINE_STOP_FILE="$home/stopped" \
-  bash "$LAUNCHER" start >"$out_file" 2>&1
-if grep -q '^AGENT_ROUTER_UA=opencode/0.3.1$' "$home/engine-env" 2>/dev/null; then
-  pass "the remembered client identity reaches the engine"
+run_launcher start >"$out_file" 2>&1
+if grep -q '^AIXODIA_BIND=0.0.0.0$' "$home/engine-env" 2>/dev/null &&
+   grep -q "^AIXODIA_STATE_DIR=$home/state$" "$home/engine-env" 2>/dev/null; then
+  pass "the engine is told its state directory and listens on the LAN"
 else
-  fail "AGENT_ROUTER_UA did not reach the engine (env=$(tr '\n' ' ' < "$home/engine-env" 2>/dev/null))"
+  fail "the engine did not get its bind/state (env=$(tr '\n' ' ' < "$home/engine-env" 2>/dev/null))"
+fi
+if ! grep -q '^AIXODIA_SKIP_DEPENDENCIES=' "$home/engine-env" 2>/dev/null; then
+  pass "the launcher's own settings are not inherited by the engine"
+else
+  fail "launcher settings leaked into the engine (env=$(tr '\n' ' ' < "$home/engine-env" 2>/dev/null))"
 fi
 pid="$(cat "$home/pid" 2>/dev/null || true)"
 [ -n "$pid" ] && stop_engine "$pid"
 
-# The token and the identity share one file, so writing the token must not drop
-# the identity: rewriting the file whole did exactly that, and the engine went
-# back to its own name — which the gateway refuses as an unknown client.
+# An operator who wants this machine only can say so.
 setup
 bin="$fakebin/aixodia-engine"
-make_engine "$bin"
+make_resident_engine "$bin"
 live_url
-mkdir -p "$home/state"
-printf 'CF_TOKEN=old-token\nAGENT_ROUTER_UA=opencode/0.3.1\n' > "$home/state/cf.env"
-chmod 600 "$home/state/cf.env"
-out_file="$home/out"
-env -u AGENT_ROUTER_UA CF_TOKEN=new-token AIXODIA_HOME="$home/state" \
-  AIXODIA_AUTOSTART_DIR="$home/hook" AIXODIA_ENGINE_BIN="$bin" \
-  AIXODIA_LOCAL_URL="$TEST_URL" PATH="$fakebin:$PATH" \
-  bash "$LAUNCHER" autostart on >"$out_file" 2>&1
-if grep -q '^CF_TOKEN=new-token$' "$home/state/cf.env" 2>/dev/null &&
-  grep -q '^AGENT_ROUTER_UA=opencode/0.3.1$' "$home/state/cf.env" 2>/dev/null; then
-  pass "autostart keeps the remembered identity beside the token"
+AIXODIA_BIND=127.0.0.1 run_launcher start >"$home/out" 2>&1
+if grep -q '^AIXODIA_BIND=127.0.0.1$' "$home/engine-env" 2>/dev/null; then
+  pass "AIXODIA_BIND selects the address the engine binds"
 else
-  fail "the identity was dropped (file=$(tr '\n' ' ' < "$home/state/cf.env" 2>/dev/null))"
+  fail "AIXODIA_BIND was ignored (env=$(tr '\n' ' ' < "$home/engine-env" 2>/dev/null))"
+fi
+pid="$(cat "$home/pid" 2>/dev/null || true)"
+[ -n "$pid" ] && stop_engine "$pid"
+
+# `pair` is the engine's own subcommand; the launcher only points it at the same
+# state directory, which is where the code and the owner file live.
+setup
+bin="$fakebin/aixodia-engine"
+cat > "$bin" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = "pair" ]; then
+  echo "pair-code-dir=$AIXODIA_STATE_DIR"
+  exit 0
+fi
+exit 0
+STUB
+chmod +x "$bin"
+out=$(run_launcher pair 2>&1)
+if printf '%s' "$out" | grep -q "pair-code-dir=$home/state"; then
+  pass "pair runs the engine against the launcher's state directory"
+else
+  fail "pair state directory (output=$out)"
 fi
 
-# An identity exported for this run is worth remembering too: the login hook
-# inherits nothing, so a value that only lived in one shell is gone tomorrow.
+# The owner is a decision, not a side effect: once recorded, a different active
+# gh account must not silently take the machine over.
 setup
 bin="$fakebin/aixodia-engine"
 make_engine "$bin"
-live_url
-touch "$home/cf.env"
-out=$(CF_TOKEN=tkn AGENT_ROUTER_UA='claude-cli/2.1.161 (external, cli)' AIXODIA_HOME="$home" \
-  AIXODIA_ENV_FILE="$home/cf.env" AIXODIA_AUTOSTART_DIR="$home/hook" \
-  AIXODIA_ENGINE_BIN="$bin" AIXODIA_LOCAL_URL="$TEST_URL" PATH="$fakebin:$PATH" \
-  bash "$LAUNCHER" autostart on 2>&1)
-if grep -q '^AGENT_ROUTER_UA=claude-cli/2.1.161 (external, cli)$' "$home/cf.env" 2>/dev/null; then
-  pass "an exported identity is remembered for the next start"
+mkdir -p "$home/state"
+printf '{"login":"first","allowed":""}\n' > "$home/state/owner.json"
+out=$(GH_FAKE_LOGIN=second run_launcher start 2>&1)
+if grep -q '"login":"first"' "$home/state/owner.json"; then
+  pass "an existing owner is kept"
 else
-  fail "the exported identity was not remembered (output=$out file=$(tr '\n' ' ' < "$home/cf.env" 2>/dev/null))"
+  fail "the owner was replaced (file=$(cat "$home/state/owner.json" 2>/dev/null), output=$out)"
 fi
 
 out=$(AIXODIA_HOME="$as_home" AIXODIA_AUTOSTART_DIR="$as_hookdir" bash "$LAUNCHER" autostart 2>&1)

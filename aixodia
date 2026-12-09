@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AIxodia launcher.
 # "start" runs the engine detached in its own session and returns.
+#
+# The engine has no cloud dependency: it answers on this machine's LAN address,
+# and the person who may use it is the GitHub account `gh` is signed in as. That
+# owner is recorded once, here, and `aixodia pair` prints a one-time link into
+# the engine for whichever browser on the same network is to be let in.
 set -euo pipefail
 
 AIXODIA_HOME="${AIXODIA_HOME:-$HOME/.aixodia}"
@@ -10,6 +15,10 @@ PID_FILE="${AIXODIA_PID_FILE:-aixodia.pid}"
 LOG_FILE="${AIXODIA_LOG_FILE:-engine.log}"
 LOG_MAX_KB="${AIXODIA_LOG_MAX_KB:-8192}"
 START_WAIT="${AIXODIA_START_WAIT:-30}"
+# The address the engine binds. A LAN deployment has to be reachable from the
+# phone on the same Wi-Fi, so this defaults to every interface; the engine's own
+# guard is what decides who gets in.
+BIND="${AIXODIA_BIND:-0.0.0.0}"
 # Set to 1 to keep `start` from installing anything: the screen pane's packages
 # are otherwise installed on the first start, the way cloudflared is at install
 # time, so a host that was rebuilt from a bare image still shows a desktop.
@@ -49,17 +58,13 @@ set_var() {
   mv "$tmp" "$ENV_FILE" || die "cannot write $ENV_FILE"
 }
 
+# A Cloudflare token is still honoured when one is exported, for the optional
+# P2P/backup paths, but nothing here needs it: the engine boots, serves and
+# authorises without an account of any kind.
 load_env() {
-  # Two names are read: the token, and the identity the gateway is told. The
-  # identity is here because AgentRouter serves only the harnesses on its
-  # allowlist, and a login shell has no exported AGENT_ROUTER_UA to pass on —
-  # the engine would present its own name and be refused as an unknown client.
   local value
   if [ -z "${CF_TOKEN:-}" ] && value="$(read_var CF_TOKEN)"; then
     export CF_TOKEN="$value"
-  fi
-  if [ -z "${AGENT_ROUTER_UA:-}" ] && value="$(read_var AGENT_ROUTER_UA)"; then
-    export AGENT_ROUTER_UA="$value"
   fi
 }
 
@@ -200,12 +205,122 @@ check_engine_loads() {
 
 require_prerequisites() {
   load_env
-  [ -n "${CF_TOKEN:-}" ] || die "CF_TOKEN is not set — export it, or run 'aixodia autostart on' while it is"
   ENGINE_RESOLVED="$(engine_path)"
-  command -v cloudflared >/dev/null 2>&1 || die "cloudflared not found in PATH — reinstall with the install script"
   mkdir -p "$AIXODIA_HOME" || die "cannot create $AIXODIA_HOME"
   export AIXODIA_HOME
   check_engine_loads
+  ensure_owner
+}
+
+# The state directory the engine itself will use, so the launcher's owner file
+# and the engine's guard agree on where it lives.
+state_dir() { printf '%s\n' "${AIXODIA_STATE_DIR:-$AIXODIA_HOME}"; }
+owner_file() { printf '%s/owner.json\n' "$(state_dir)"; }
+
+# True when a prompt can be asked: an unattended start must never block on a
+# question nobody can answer.
+interactive() { [ -t 0 ] && [ -t 1 ]; }
+
+# The GitHub login `gh` is signed in as, or nothing. `gh auth status` writes its
+# "Logged in ... account X" line to stderr, so both streams are searched; `gh
+# api user` is tried first because it is the active account rather than any
+# account the status line happens to mention.
+gh_login() {
+  command -v gh >/dev/null 2>&1 || return 1
+  local login
+  login="$(gh api user --jq .login 2>/dev/null || true)"
+  if [ -z "$login" ]; then
+    login="$(gh auth status 2>&1 </dev/null | sed -n "s/.*account \([^ (]*\) (.*/\1/p; s/.*account \([^ (]*\)$/\1/p" | head -1)"
+  fi
+  [ -n "$login" ] && printf '%s\n' "$login"
+}
+
+# Installs the GitHub CLI into ~/.local/bin. Only ever called after the user has
+# agreed, or when -y was passed; a host that cannot reach GitHub leaves `gh`
+# absent and the engine still starts, just with no owner recorded.
+install_gh() {
+  local os arch url tag tmp
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "$os/$arch" in
+    Linux/x86_64) arch=amd64 ;;
+    Linux/aarch64 | Linux/arm64) arch=arm64 ;;
+    *) echo "aixodia: no gh build for $os/$arch; install gh yourself" >&2; return 1 ;;
+  esac
+  tag="$(curl -fsSL --max-time 15 https://api.github.com/repos/cli/cli/releases/latest 2>/dev/null |
+    sed -n 's/.*"tag_name":[[:space:]]*"v\([^"]*\)".*/\1/p' | head -1)" || true
+  [ -n "$tag" ] || { echo "aixodia: cannot learn the latest gh release" >&2; return 1; }
+  url="https://github.com/cli/cli/releases/download/v$tag/gh_${tag}_linux_${arch}.tar.gz"
+  tmp="$(mktemp -d)" || return 1
+  echo "aixodia: downloading gh $tag"
+  if ! curl -fsSL --retry 3 --max-time 120 -o "$tmp/gh.tgz" "$url"; then
+    rm -rf "$tmp"; echo "aixodia: cannot download $url" >&2; return 1
+  fi
+  mkdir -p "$HOME/.local/bin"
+  if ! tar -xzf "$tmp/gh.tgz" -C "$tmp" 2>/dev/null; then
+    rm -rf "$tmp"; echo "aixodia: cannot unpack $url" >&2; return 1
+  fi
+  cp "$tmp"/gh_*/bin/gh "$HOME/.local/bin/gh" && chmod +x "$HOME/.local/bin/gh" || {
+    rm -rf "$tmp"; echo "aixodia: cannot install gh" >&2; return 1
+  }
+  rm -rf "$tmp"
+  export PATH="$HOME/.local/bin:$PATH"
+  echo "aixodia: installed gh to $HOME/.local/bin/gh"
+}
+
+# Records who owns this engine: the GitHub login `gh` is signed in as. An owner
+# file that already names one is kept, because an owner is a decision, not a
+# side effect of whichever account happened to be active at boot.
+ensure_owner() {
+  local file login allowed want
+  file="$(owner_file)"
+  allowed="${AIXODIA_ALLOWED_USERS:-}"
+  want="${AIXODIA_OWNER:-}"
+
+  if [ -z "$want" ] && [ -s "$file" ]; then
+    login="$(sed -n 's/.*"login"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -1)"
+    [ -n "$login" ] && return 0
+  fi
+
+  if [ -z "$want" ]; then
+    if ! command -v gh >/dev/null 2>&1; then
+      if [ "${AIXODIA_ASSUME_YES:-}" = "1" ] || interactive; then
+        if [ "${AIXODIA_ASSUME_YES:-}" = "1" ]; then
+          install_gh || true
+        else
+          printf 'aixodia: gh is not installed. Install it to ~/.local/bin now? [Y/n] '
+          read -r answer || answer=""
+          case "${answer:-y}" in
+            [Nn]*) echo "aixodia: skipping; no owner will be recorded" ;;
+            *) install_gh || true ;;
+          esac
+        fi
+      fi
+    fi
+    login="$(gh_login || true)"
+    if [ -z "$login" ] && command -v gh >/dev/null 2>&1; then
+      if interactive; then
+        echo "aixodia: gh is installed but not signed in"
+        if gh auth login; then login="$(gh_login || true)"; fi
+      elif [ "${AIXODIA_ASSUME_YES:-}" = "1" ]; then
+        echo "aixodia: gh is not signed in; run 'gh auth login' and 'aixodia start' again" >&2
+      fi
+    fi
+  else
+    login="$want"
+  fi
+
+  if [ -z "$login" ]; then
+    echo "aixodia: no GitHub owner recorded; the engine starts but nobody can pair" >&2
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$file")" || die "cannot create $(dirname "$file")"
+  local tmp
+  tmp="$(mktemp "$(dirname "$file")/.owner.XXXXXX")" || die "cannot write $file"
+  printf '{"login":"%s","allowed":"%s"}\n' "$login" "$allowed" > "$tmp"
+  chmod 600 "$tmp" || die "cannot protect $file"
+  mv "$tmp" "$file" || die "cannot write $file"
+  echo "aixodia: owner $login (allowed: ${allowed:-just $login})"
 }
 
 cmd_start() {
@@ -233,16 +348,21 @@ cmd_start() {
   rotate_log
   echo "aixodia: starting in the background; state $AIXODIA_HOME"
   AIXODIA_PID_FILE="$file" AIXODIA_LAUNCH_ENGINE="$ENGINE_RESOLVED" \
+    AIXODIA_CHILD_STATE="$(state_dir)" AIXODIA_CHILD_BIND="$BIND" \
     setsid bash -c '
       pid_file="$AIXODIA_PID_FILE"
       engine="$AIXODIA_LAUNCH_ENGINE"
-      state_dir="$AIXODIA_HOME"
+      state_dir="$AIXODIA_CHILD_STATE"
+      bind="$AIXODIA_CHILD_BIND"
       cd "$state_dir" || exit 1
       while IFS= read -r variable; do unset "$variable"; done < <(compgen -A variable AIXODIA_)
       unset HF_TOKEN AUTH_WORKER_URL AUTH_SYNC_SECRET ACCESS_TEAM_DOMAIN ACCESS_APP_AUD \
         ALLOWED_ORIGINS ALLOWED_GITHUB_USERS AIXODIA_MCP_UPSTREAM \
         AIXODIA_DEVICE_TUNNELS AIXODIA_TMUX GITHUB_CLIENT_ID \
         GITHUB_CLIENT_SECRET GITHUB_REDIRECT_URI
+      # Two variables are the engine'"'"'s own and are handed back after the
+      # strip above: where its state lives, and which address it listens on.
+      export AIXODIA_STATE_DIR="$state_dir" AIXODIA_BIND="$bind"
       # The engine is given a session of its own and waited for, rather than
       # reached through exec, so that its death is written down. It vanished once
       # without a line in this log —
@@ -370,16 +490,27 @@ cmd_update() {
   "$resolved" update
 }
 
+# Prints a one-time pairing link for a browser on this network. The engine mints
+# and spends the code, so this only has to reach it: a short flag to the binary,
+# which writes the code beside the owner file the engine reads.
+cmd_pair() {
+  local engine
+  engine="$(engine_path)"
+  mkdir -p "$(state_dir)" || die "cannot create $(state_dir)"
+  AIXODIA_STATE_DIR="$(state_dir)" exec "$engine" pair
+}
+
 # Foreground mode, for a supervisor that wants to own the process. It execs the
 # engine so the supervisor's pid is the engine's, which is what makes a restart
 # policy meaningful.
 cmd_serve() {
   load_env
-  [ -n "${CF_TOKEN:-}" ] || die "CF_TOKEN is not set"
   local engine
   engine="$(engine_path)"
   mkdir -p "$AIXODIA_HOME" || die "cannot create $AIXODIA_HOME"
+  ensure_owner
   cd "$AIXODIA_HOME" || die "cannot enter $AIXODIA_HOME"
+  export AIXODIA_STATE_DIR="$(state_dir)" AIXODIA_BIND="$BIND"
   printf '%s\n' "$$" > "$(pid_path)" 2>/dev/null || true
   exec "$engine"
 }
@@ -403,6 +534,7 @@ cmd_autostart() {
         echo "aixodia: autostart is off"
       fi
       [ -r "$ENV_FILE" ] && echo "aixodia: token is remembered in $ENV_FILE"
+      [ -r "$(owner_file)" ] && echo "aixodia: owner is recorded in $(owner_file)"
       return 0
       ;;
     on) ;;
@@ -422,23 +554,20 @@ cmd_autostart() {
     return 0
   fi
 
-  # Remembering the token is the part that makes an unattended start possible:
-  # a login shell has no exported CF_TOKEN, so without this the hook would run
-  # and fail every time. The identity shares the file for the same reason, and
-  # writing one must not drop the other: rewriting the whole file wrote CF_TOKEN
-  # alone and took AGENT_ROUTER_UA with it, so the engine went back to its own
-  # name and the gateway refused it as an unknown client.
+  # An owner is the part that makes an unattended start useful: a login shell
+  # has no exported CF_TOKEN and no prompt to ask, so the GitHub login is
+  # recorded now, while the operator is here, and the engine reads it later.
+  ensure_owner
+
+  # A Cloudflare token is optional. When one is exported it is remembered for
+  # the same reason: the hook inherits nothing, so a value that only lived in
+  # one shell is gone tomorrow.
   if [ -n "${CF_TOKEN:-}" ]; then
     mkdir -p "$(dirname "$ENV_FILE")" || die "cannot create $(dirname "$ENV_FILE")"
     umask 077
     set_var CF_TOKEN "$CF_TOKEN"
-    [ -n "${AGENT_ROUTER_UA:-}" ] && set_var AGENT_ROUTER_UA "$AGENT_ROUTER_UA"
     chmod 600 "$ENV_FILE" || die "cannot protect $ENV_FILE"
     echo "aixodia: token saved to $ENV_FILE (mode 600)"
-  elif [ -r "$ENV_FILE" ]; then
-    echo "aixodia: keeping the token already in $ENV_FILE"
-  else
-    die "CF_TOKEN is not set and $ENV_FILE does not exist — export CF_TOKEN first"
   fi
 
   # runit, when it is there, is the better supervisor: it restarts an engine
@@ -492,13 +621,17 @@ usage: aixodia <command>
   logs [n]       print the latest n log-table entries (default 40), or the
                  engine log file when the engine is not answering
   stop           send SIGTERM to the running engine and clear the pid file
+  pair           print a one-time link to let a browser on this network in
   update         update the running engine in place, or install when stopped
-  autostart on   remember CF_TOKEN and start the engine whenever a shell opens
+  autostart on   start the engine whenever a shell opens
   autostart off  forget it and remove that hook
   autostart      report whether the hook is installed
   serve          run the engine in this process, for a supervisor to own
 
-CF_TOKEN must be set before start. Named Tunnel credentials and URL are read from Cloudflare Workers KV.
+The owner is the GitHub account `gh` is signed in as; `aixodia start` records it
+once and `aixodia pair` lets a browser on the same network in. Nothing here needs
+a Cloudflare account. AIXODIA_BIND sets the address the engine listens on
+(default 0.0.0.0; set 127.0.0.1 for this machine only).
 State, pid file (aixodia.pid) and log (engine.log) live in AIXODIA_HOME, by default ~/.aixodia.
 USAGE
 }
@@ -508,6 +641,7 @@ case "${1:-start}" in
   status) cmd_status ;;
   logs) cmd_logs "${2:-40}" ;;
   stop) cmd_stop ;;
+  pair) cmd_pair ;;
   update) cmd_update ;;
   autostart) cmd_autostart "${2:-}" ;;
   serve) cmd_serve ;;

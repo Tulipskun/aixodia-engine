@@ -1,17 +1,22 @@
 # AIxodia
 
-The AIxodia engine: serves the chat API on `127.0.0.1:8787`, puts a Cloudflare
-Named Tunnel in front of it, and publishes its stable endpoint through Workers KV.
+The AIxodia engine: serves the operator surface (files, screen, terminal, logs,
+backup) on this machine's **LAN address**, with no Cloudflare account and no
+third-party dependency. Whoever owns the engine is the GitHub account `gh` is
+signed in as; `aixodia pair` hands a browser on the same network a one-time link
+to sign in with.
 
 ## Remote filesystem API
 
-The engine exposes a root-level Linux file manager over the existing authenticated
-API. It operates with the operating-system permissions of the engine process;
-when the engine runs as root, these endpoints can access the whole host filesystem.
-Treat the engine token as a root password: anyone holding it can read, replace or
-delete system files.
+The engine exposes a root-level Linux file manager over the authenticated API.
+It operates with the operating-system permissions of the engine process; when the
+engine runs as root, these endpoints can access the whole host filesystem. Treat
+the pairing link as a root password: whoever holds a valid session can read,
+replace or delete system files.
 
-All requests use `Authorization: Bearer $CF_TOKEN` and absolute Linux paths.
+All requests carry the session cookie `aixodia_session` (set by the pairing
+exchange) or `Authorization: Bearer <github-login>` naming an allowed owner, and
+absolute Linux paths.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
@@ -37,8 +42,9 @@ mounted filesystems are available subject to Linux permissions.
 curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install.sh | bash
 ```
 
-Installs to `/usr/local/bin`: `aixodia-engine`, `aixodia`, and `cloudflared` (if it
-is not already on your PATH). Linux x86_64 and arm64.
+Installs to `/usr/local/bin`: `aixodia-engine` and `aixodia`. Linux x86_64 and
+arm64. `cloudflared` is also fetched when absent, for the optional P2P/backup
+paths; the engine never requires it.
 
 Updating replaces the published binary without stopping or restarting the
 running engine. The engine swaps its executable image in place with `execve`,
@@ -48,9 +54,18 @@ intact.
 ## Run
 
 ```bash
-export CF_TOKEN=xxxxx              # Cloudflare API token with D1 + Workers KV access
-aixodia start                       # start the engine detached, then return
+aixodia start     # record the GitHub owner (from gh) and start the engine
+aixodia pair      # print a one-time link for a browser on this network
 ```
+
+`aixodia start` checks for the GitHub CLI, offers to install it into
+`~/.local/bin` when it is missing, and runs `gh auth login` when nothing is
+signed in. The account it finds becomes the engine's owner, written once to
+`~/.aixodia/owner.json` (mode 600). An existing owner is never replaced by
+whichever account happens to be active later; set `AIXODIA_OWNER` to change it
+deliberately, and `AIXODIA_ALLOWED_USERS=alice,bob` to let others in. A missing
+`gh` is not fatal: the engine still starts, `/healthz` still answers, and only
+sign-in is closed.
 
 **The engine always runs detached.** `aixodia start` launches `aixodia-engine`
 with `setsid` in its own session with no controlling terminal, records its pid
@@ -62,45 +77,49 @@ Ctrl-C in it does not stop the engine; use `aixodia stop`.
 ```bash
 aixodia status      # read the running engine's health
 aixodia logs        # fetch recent engine logs from its local API
+aixodia pair        # mint a single-use link (5 minutes, one browser)
 aixodia stop        # send SIGTERM to the running engine
 aixodia update      # update the running engine in place
 ```
 
-`status`, `logs`, `stop` and `update` are control commands; none starts a
-second engine. Start only one engine per account unless multiple active tunnels
-are intentionally required, because each active instance shares the same KV
-endpoint keys.
+`status`, `logs`, `stop`, `pair` and `update` are control commands; none starts a
+second engine.
 `stop` sends SIGTERM to the process reported by the local `/healthz` endpoint,
 falling back to `~/.aixodia/aixodia.pid` when the engine is not answering; the
 pid is checked against `/proc` first, so a recycled pid is never signalled.
 `logs` reads the engine's local `/api/logs` endpoint, or `engine.log` when the
 engine is not answering. `update` sends SIGUSR1
-to the running process; the engine waits for active chats to finish, installs
+to the running process; the engine waits for active work to finish, installs
 the published build and execs the new image in the same process. Its output
 keeps going to the log file it opened at start.
 
 The engine checks for a published build every ten minutes, and `aixodia update`
-queues one immediately. Either way the swap happens only while no chat is in
-flight: a request that arrives mid-chat stays queued and is applied as soon as
-the chat ends. The update is an in-place exec, not a background restart, so the
-pid never changes.
+queues one immediately. Either way the swap is an in-place exec, not a
+background restart, so the pid never changes.
 
-Local state lives in `~/.aixodia/`: `aixodia-logs.db`, `uploads/`, the
-cloudflared child-process pid file, the engine pid file `aixodia.pid`, the
-engine log `engine.log` (plus one rotated generation, `engine.log.1`), and the
-optional display settings file `screen.conf`.
-Chat history and settings are in D1; providers and their
-API keys are in Workers KV.
+Local state lives in `~/.aixodia/`: the SQLite state database `aixodia-local.db`,
+`aixodia-logs.db`, `uploads/`, `owner.json`, `session.secret`, the engine pid
+file `aixodia.pid`, the engine log `engine.log` (plus one rotated generation,
+`engine.log.1`), and the optional display settings file `screen.conf`.
+Everything the engine stores is in that directory; nothing is fetched from a
+remote account.
 
 ## Configuration
 
-`CF_TOKEN` is the only application configuration environment variable. A name
-for the machine is chosen from its hostname on the first start and recorded in
-the state directory, not asked for — see
-[Many machines, one public domain](#many-machines-one-public-domain).
-The operating system's `HOME` and `PATH` are used only for the local state
-directory and executable discovery. Runtime settings are read from Cloudflare
-Workers KV; relational and durable application data lives in D1.
+The engine reads a few optional variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AIXODIA_BIND` | `0.0.0.0` (set by the launcher) | Address the engine listens on; `127.0.0.1` keeps it on this machine |
+| `AIXODIA_STATE_DIR` | `~/.aixodia` | Moves one engine's state elsewhere; the launcher exports it |
+| `AIXODIA_OWNER` | — | Force the owner login instead of reading `gh` |
+| `AIXODIA_ALLOWED_USERS` | — | Extra logins allowed in, comma-separated |
+| `AIXODIA_LOG` | `info` | `tracing` filter for the engine log |
+| `CF_TOKEN` | — | Optional; only for the P2P/backup paths that use Cloudflare |
+
+A name for the machine is chosen from its hostname on the first start and
+recorded in the state directory, not asked for. `/healthz` reports it as
+`instance`.
 
 `~/.aixodia/screen.conf` holds settings for this machine. A line `fps=8` sets
 the default frame-rate ceiling (clamped to 1–60). A phone that sends its own
@@ -117,80 +136,31 @@ Recognized Chromium and Firefox variants use their own Screen profiles in
 `~/.aixodia/browser-profiles/`. Existing `chromium` installations keep their
 current profile.
 
-Chat history, settings, run logs and handover state live in **D1**
-(`chat_sessions`, `chat_turns`, `system_state`, `runs`, `run_events`). Provider
-configuration remains in Workers KV namespace `aixodia-providers`, key
-`providers`. Named Tunnel configuration and discovery live in Workers KV
-namespace `AIXODIA_CONFIG`:
+## Pairing and the owner guard
 
-| Key | Purpose | Writes |
-|---|---|---|
-| `tunnel_token` | Cloudflare Named Tunnel connector token | Written on first start |
-| `tunnel_url` | Stable public HTTPS hostname | Written on first start |
-| `daemon/url` | Engine endpoint discovered by the phone | Only when changed |
-| `auth/worker_url` | Auth Worker HTTPS base URL used to verify user tokens | Operator-managed |
-| `auth/sync_secret` | Shared secret for Engine/Auth Worker token synchronization | Operator-managed, secret |
-| `access/team_domain` | Cloudflare Access team domain | Operator-managed |
-| `access/app_aud` | Cloudflare Access application audience tag(s), comma-separated | Operator-managed |
-| `client/allowed_origins` | Browser CORS origins, comma-separated | Operator-managed |
-| `client/allowed_users` | Allowed GitHub login names, comma-separated | Operator-managed |
-| `mcp/upstream` | MCP upstream HTTPS URL; defaults to the built-in upstream when absent | Operator-managed |
-| `runtime/tmux_enabled` | Enable tmux terminal sessions (`true`/ `false`); defaults to enabled | Operator-managed |
+There are exactly two credentials, and both are decided by this machine:
 
-Create `AIXODIA_CONFIG` in Cloudflare Workers KV before starting the engine and
-add the authentication keys the sign-in flow needs. The machine's own
-`tunnel_token` and `tunnel_url` are **made on first start**: the engine asks for
-a tunnel named after the machine, creates it when it is absent, points its
-ingress at `127.0.0.1:8787`, publishes `<name>.<domain>` as a proxied CNAME to
-the tunnel, and writes the two keys. Every step is a query before it is a write,
-so a machine that already has them changes nothing. It reads both at startup,
-starts `cloudflared tunnel run`, waits for an edge registration, and only then
-publishes `daemon/url`. There is no `daemon/heartbeat` key or
-heartbeat task. `daemon/url` is compared with its stored value before a write,
-so ordinary restarts do not write it again. `CF_TOKEN` needs D1 Edit and Workers
-KV read/write access; the Android client needs Workers KV read access.
+* **A pairing link.** `aixodia pair` writes a random code and a five-minute
+  expiry into `~/.aixodia/pair.code` and prints
+  `http://<lan-ip>:8787/auth/connect?code=<code>`. Opening it spends the code
+  and sets a signed session cookie lasting thirty days. A code works once; a
+  second attempt after it has been spent is refused.
+* **The session cookie** that exchange sets, on every request afterwards.
 
-## Many machines, one public domain
+`/healthz`, `/auth/connect` and a socket dial carrying a handler-minted ticket
+are the only unauthenticated routes. Everything else — files, settings, logs,
+backup, devices, terminal, screen, `/room` — answers only the owner. A browser
+that asks for HTML without a session gets a sign-in page that says which login
+to use and to run `aixodia pair`; anything else gets
+`401 {"error":"unauthorized","code":"PAIR_REQUIRED"}`.
 
-Every machine runs its own engine on `127.0.0.1:8787` behind its own Named
-Tunnel — the port never changes and no configuration beyond `CF_TOKEN` is
-needed. What they share is the Workers KV namespace, which holds single keys:
-the second machine to start would otherwise publish `daemon/url` over the first
-one's, and both would read the same `tunnel_token`.
+A bearer naming the owner's GitHub login is also accepted, which is what a CLI
+or a paired phone presents. It is compared as a login, not verified as a token,
+so an offline LAN never has to call GitHub to answer.
 
-So each engine names itself. The name is the hostname the machine already has,
-recorded in the state directory on the first start and believed from then on:
-stable across reboots, engine updates and the per-boot `/etc/machine-id` a
-container host writes, and different on every machine whose hostname differs.
-The tunnel and the hostname it publishes are named by a digest of the hardware
-(the readable DMI vendor, model and board) and that name, because a hostname can
-repeat and the hardware alone is the same for every container on one host.
-All of its keys live under the machine name:
-
-| Key | Purpose |
-|---|---|
-| `instances/<machine>/tunnel_token` | This machine's Named Tunnel connector token |
-| `instances/<machine>/tunnel_url` | This machine's public HTTPS hostname |
-| `instances/<machine>/daemon/url` | The live endpoint, published when it changes |
-
-`/healthz` reports the name as `instance`, so an operator can see which machine
-answered and which keys belong to it. `auth/*`, `access/*`, `client/*` and
-`mcp/upstream` stay shared: they describe the deployment, not one machine.
-
-The deployment's domain is `aixodia.dpdns.org`. So a fresh host needs
-`CF_TOKEN` and nothing else: it registers itself under a name nothing else can
-have.
-
-One hostname serves them all through the `aixodia-engine-gateway` Worker, which
-lives with the other Workers in [Tulipskun/aixodia-workers](https://github.com/Tulipskun/aixodia-workers)
-(`engine-gateway/`): it resolves `https://<host>/<machine>/…` to that machine's
-tunnel and strips the segment, so each engine keeps serving its usual paths. See
-that repository's `engine-gateway/README.md` for the `engines` row a machine
-needs in D1, the Access service token and the per-machine tunnel steps.
-
-`AIXODIA_STATE_DIR` optionally moves an engine's local state (pid, log database,
-schema version, terminal sockets, self-update state) out of `$HOME/.aixodia`; an
-ordinary install never sets it.
+The machine's own state (settings, backup config, MCP upstream and device list,
+handover note) lives in `aixodia-local.db` in that same directory: the engine no
+longer reads Workers KV or D1 to boot.
 
 ## File manager
 

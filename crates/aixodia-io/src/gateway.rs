@@ -24,21 +24,24 @@ use serde_json::{json, Value};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The store the settings and backup configs live in: D1's `system_state`.
+/// The store the settings and backup configs live in: a `system_state` table.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync {
     async fn get_state(&self, key: &str) -> anyhow::Result<Option<String>>;
     async fn put_state(&self, key: &str, value: &str) -> anyhow::Result<()>;
 }
 
+/// Anything that is a `system_state` store in the data layer is one here too.
+/// The engine's local SQLite store and the old D1 client both answer this
+/// shape, so the gateway never has to know which one it was given.
 #[async_trait::async_trait]
-impl StateStore for aixodia_db::State {
+impl<T: aixodia_db::StateStore + ?Sized> StateStore for T {
     async fn get_state(&self, key: &str) -> anyhow::Result<Option<String>> {
-        Ok(aixodia_db::State::get_state(self, key).await?)
+        Ok(aixodia_db::StateStore::get_state(self, key).await?)
     }
 
     async fn put_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        aixodia_db::State::put_state(self, key, value).await?;
+        aixodia_db::StateStore::put_state(self, key, value).await?;
         Ok(())
     }
 }

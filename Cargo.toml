@@ -5,6 +5,7 @@ members = [
     "crates/aixodia-net",
     "crates/aixodia-state",
     "crates/aixodia-db",
+    "crates/aixodia-local",
     "crates/aixodia-io",
     "crates/aixodia-wsock",
     "crates/aixodia-p2p",

@@ -1,18 +1,19 @@
 //! aixodia-engine: the engine binary.
 //!
-//! The chat system was removed. This binary now serves the operator surface:
-//! the root-capable file manager, screen compositor, terminal, logs and backup,
-//! on `127.0.0.1:8787`, with a Cloudflare Named Tunnel until the P2P transport
-//! replaces it.
+//! This binary serves the operator surface — the root-capable file manager,
+//! the screen compositor, the terminal, logs and backup — on a LAN address,
+//! with no third-party account required. `aixodia start` decides who owns the
+//! machine, `aixodia pair` hands a browser a one-time link, and everything the
+//! engine stores is kept in its own state directory.
 
-mod auth_gate;
-mod client_auth;
+mod auth;
 mod d1log;
 mod devices;
 mod handover;
+mod host;
+mod http;
 mod instance;
 mod p2p_service;
-mod provision;
 mod registry;
 mod screen;
 mod tunnel;
@@ -29,8 +30,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
-use aixodia_db::Client as DbClient;
 use aixodia_io::Gateway;
+use aixodia_local::Store;
 use aixodia_selfupdate as selfupdate;
 use aixodia_terminal::Server as TerminalServer;
 
@@ -51,17 +52,18 @@ async fn async_main() {
 
     tunnel::set_started_at(now_unix());
 
-    if std::env::args().nth(1).as_deref() == Some("update") {
-        std::process::exit(update_once().await);
-    }
-
-    if std::env::args().nth(1).as_deref() == Some("term-holder") {
-        let arg = |n: usize| std::env::args().nth(n);
-        let id = arg(2).unwrap_or_default();
-        let shell = arg(3).unwrap_or_else(|| "/bin/bash".to_string());
-        let cols: u16 = arg(4).and_then(|v| v.parse().ok()).unwrap_or(80);
-        let rows: u16 = arg(5).and_then(|v| v.parse().ok()).unwrap_or(24);
-        aixodia_terminal::run_holder(&id, &shell, cols, rows, None);
+    match std::env::args().nth(1).as_deref() {
+        Some("update") => std::process::exit(update_once().await),
+        Some("pair") => std::process::exit(pair_once()),
+        Some("term-holder") => {
+            let arg = |n: usize| std::env::args().nth(n);
+            let id = arg(2).unwrap_or_default();
+            let shell = arg(3).unwrap_or_else(|| "/bin/bash".to_string());
+            let cols: u16 = arg(4).and_then(|v| v.parse().ok()).unwrap_or(80);
+            let rows: u16 = arg(5).and_then(|v| v.parse().ok()).unwrap_or(24);
+            aixodia_terminal::run_holder(&id, &shell, cols, rows, None);
+        }
+        _ => {}
     }
 
     let cancel = CancellationToken::new();
@@ -88,20 +90,15 @@ async fn async_main() {
 }
 
 async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
-    let token = std::env::var("CF_TOKEN")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if token.is_empty() {
-        anyhow::bail!("CF_TOKEN is not set");
-    }
-    let db = DbClient::new();
     let keys = instance::Keys::for_this_machine()?;
     tracing::info!(
         "machine {}; state {}",
         keys.name(),
         aixodia_state::state_dir().display()
     );
+
+    let store = Store::for_this_engine()?;
+    tracing::info!("local state {}", Store::path().display());
 
     let listener = listen();
 
@@ -148,94 +145,27 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         .await
     });
 
-    let mut attempt = 0u32;
-    loop {
-        match db.verify_detailed(&token).await {
-            Ok(()) => break,
-            Err(reason) => {
-                let wait = verify_wait(attempt);
-                tracing::warn!(
-                    attempt = attempt + 1,
-                    wait_seconds = wait.as_secs(),
-                    "CF_TOKEN not verified yet: {reason}"
-                );
-                tokio::time::sleep(wait).await;
-                attempt = attempt.saturating_add(1);
-            }
-        }
-    }
-    db.verify_config_kv().await?;
-
-    let github_users = db
-        .config_kv_get("client/allowed_users")
-        .await?
-        .unwrap_or_default();
-    let github_auth = std::sync::Arc::new(aixodia_io::GitHubAuth::new(&github_users));
-
-    let client_auth = client_auth::ClientAuth::from_kv(&db).await?;
-    client_auth.spawn_sync_task();
-
-    let (tunnel_token, tunnel_url) = match (
-        db.config_kv_get(&keys.key("tunnel_token")).await?,
-        db.config_kv_get(&keys.key("tunnel_url")).await?,
-    ) {
-        (Some(token), Some(url)) if !token.trim().is_empty() && !url.trim().is_empty() => {
-            (token, url)
-        }
-        _ => {
-            let label = instance::tunnel_label(keys.name());
-            let target = provision::Target::new(&label, provision::DOMAIN);
-            tracing::info!(
-                tunnel = %target.tunnel,
-                host = %target.host,
-                "this machine has no tunnel yet; provisioning one"
-            );
-            let made = provision::ensure(&db, &target).await?;
-            db.config_kv_put(&keys.key("tunnel_token"), &made.token)
-                .await?;
-            db.config_kv_put(&keys.key("tunnel_url"), &made.url).await?;
-            tracing::info!(tunnel = %made.tunnel_id, url = %made.url, "tunnel provisioned");
-            (made.token, made.url)
-        }
-    };
-    let parsed_tunnel_url = url::Url::parse(tunnel_url.trim()).map_err(|_| {
-        anyhow::anyhow!(
-            "Workers KV key {} is not a valid URL",
-            keys.key("tunnel_url")
-        )
-    })?;
-    if parsed_tunnel_url.scheme() != "https" || parsed_tunnel_url.host_str().is_none() {
-        anyhow::bail!(
-            "Workers KV key {} must be an https:// URL",
-            keys.key("tunnel_url")
+    // The owner is decided by `aixodia start`; an engine with no owner file
+    // still runs, but nobody can sign in. Saying so at boot is cheaper than a
+    // support round trip every time a pairing link is refused.
+    let auth = Arc::new(auth::Auth::load()?);
+    if auth.allowed_logins().is_empty() {
+        tracing::warn!(
+            "no owner is recorded; run 'aixodia start' (with gh logged in) so a pairing link works"
         );
     }
 
-    let origin_host = parsed_tunnel_url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("tunnel_url has no host"))?
-        .to_string();
-    let uid = registry::local_uid()?;
-    let gateway_base = registry::gateway_base();
-    let claim = registry::claim(&db, &origin_host, &gateway_base, keys.name(), &uid).await?;
-    tracing::info!("public name {} at {}", claim.name, claim.url);
-    let _ = public_name.set(claim.name.clone());
-    tokio::spawn(registry::heartbeat(
-        db.clone(),
-        claim.name,
-        uid,
-        aixodia_io::gateway::VERSION.to_string(),
-        cancel.clone(),
-    ));
-    let daemon_url = Arc::new(claim.url);
-    let published_url = daemon_url.clone();
+    let daemon_url = Arc::new(
+        host::lan_base(host::PORT).unwrap_or_else(|| format!("http://127.0.0.1:{}", host::PORT)),
+    );
+    let _ = public_name.set(keys.name().to_string());
 
     d1log::start()?;
     d1log::info("engine started");
     tracing::info!("engine started");
 
     let gateway = Arc::new(Gateway::new());
-    gateway.set_state_store(Arc::new(db.state()));
+    gateway.set_state_store(Arc::new(store.clone()));
     gateway.set_started_at(tunnel::started_at());
     gateway.set_instance(keys.name());
     gateway.set_log_reader(Arc::new(|limit: i64, level: &str| {
@@ -245,8 +175,8 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
             .collect()
     }));
 
-    let terminal_server = TerminalServer::new(token.clone());
-    let screen = screen::ScreenHub::new(token.clone());
+    let terminal_server = TerminalServer::new(daemon_url.to_string());
+    let screen = screen::ScreenHub::new(daemon_url.to_string());
     {
         let file = std::env::var("AIXODIA_SCREEN_CONF")
             .map(std::path::PathBuf::from)
@@ -357,11 +287,8 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         .merge(terminal.router())
         .merge(update_api::router(update_wake.clone()));
     let relay_cfg = Arc::new(aixodia_relay::Config {
-        token: token.clone(),
-        api: rpc.layer(middleware::from_fn_with_state(
-            github_auth.clone(),
-            aixodia_io::require_token,
-        )),
+        token: daemon_url.to_string(),
+        api: rpc,
         term: terminal.clone(),
     });
 
@@ -376,55 +303,18 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         .merge(terminal.router())
         .merge(aixodia_relay::router(relay_cfg))
         .merge(update_api::router(update_wake.clone()))
-        .merge(client_auth.router())
-        .merge(devices::Devices::new(db.clone()).await?.router());
-    mux = mux.layer(middleware::from_fn_with_state(
-        client_auth.clone(),
-        client_auth::client_guard,
-    ));
+        .merge(devices::Devices::new(store.clone()).await?.router())
+        // The pairing exchange has to be reachable before any session exists,
+        // so it is merged ahead of the guard rather than behind it.
+        .merge(auth::router(auth.clone()));
+    mux = mux.layer(middleware::from_fn_with_state(auth.clone(), auth::guard));
 
-    let cloudflared =
-        which("cloudflared").ok_or_else(|| anyhow::anyhow!("cloudflared is not installed"))?;
-    let publisher_db = db.clone();
-    let publisher_keys = keys.clone();
-    let noted = Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let keeper = Arc::new(tunnel::Keeper::new(
-        cloudflared,
-        tunnel_token,
-        tunnel_url,
-        Some(Arc::new(move |url: String| {
-            let published_url = published_url.clone();
-            let db = publisher_db.clone();
-            let keys = publisher_keys.clone();
-            let noted = noted.clone();
-            tokio::spawn(async move {
-                tracing::debug!("tunnel announced {url}");
-                let url = published_url.to_string();
-                let version = version_string();
-                match db
-                    .config_kv_put_if_changed(&keys.key("daemon/url"), &url)
-                    .await
-                {
-                    Ok(true) => tracing::info!("daemon url updated in Workers KV"),
-                    Ok(false) => tracing::debug!("daemon url unchanged in Workers KV"),
-                    Err(err) => {
-                        tracing::warn!("publish daemon url: {err}");
-                        return;
-                    }
-                }
-                if noted.swap(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    handover::publish_handover(&url, &version).await;
-                }
-            });
-        })),
-        home_dir().join(tunnel::PIDFILE),
-    ));
-    handover::set_put_handover_state(Some(Arc::new(db.state())));
-    tokio::spawn({
-        let keeper = keeper.clone();
-        let cancel = cancel.clone();
-        async move { keeper.run(cancel).await }
-    });
+    handover::set_put_handover_state(Some(Arc::new(store.clone())));
+    if let Some(base) = host::lan_base(host::PORT) {
+        tracing::info!("engine answers on {base}");
+        handover::publish_handover(&base, &version_string()).await;
+    }
+    let _ = daemon_url;
 
     aixodia_io::auto_backup::spawn(gateway.clone(), cancel.clone());
 
@@ -502,18 +392,20 @@ fn spawn_p2p(relay_cfg: Arc<aixodia_relay::Config>, cancel: CancellationToken) {
 type SharedRoutes = Arc<tokio::sync::RwLock<Option<Router>>>;
 
 fn listen() -> tokio::net::TcpListener {
+    let (host, port) = registry::bind();
+    let target = format!("{host}:{port}");
     let listener = match inherited_listener() {
         Some(listener) => {
-            tracing::info!("listening on 127.0.0.1:8787 (inherited from the previous image)");
+            tracing::info!("listening on {target} (inherited from the previous image)");
             listener
         }
         None => {
-            let bound = std::net::TcpListener::bind("127.0.0.1:8787")
-                .expect("the engine must own 127.0.0.1:8787");
+            let bound = std::net::TcpListener::bind(&target)
+                .unwrap_or_else(|err| panic!("the engine must own {target}: {err}"));
             bound
                 .set_nonblocking(true)
                 .expect("a non-blocking listener");
-            tracing::info!("listening on 127.0.0.1:8787");
+            tracing::info!("listening on {target}");
             tokio::net::TcpListener::from_std(bound).expect("a tokio listener")
         }
     };
@@ -602,6 +494,53 @@ async fn update_once() -> i32 {
     }
 }
 
+/// `aixodia-engine pair`: mints one pairing code and prints the link for it.
+///
+/// The code is written into the state directory rather than asked of the
+/// running engine, because minting one is a privileged act: a route that hands
+/// out pairing codes is a route an attacker wants. Only a process that can
+/// write this directory — the owner, through the launcher — can make one, and
+/// the engine spends it from the same file.
+fn pair_once() -> i32 {
+    use rand::RngCore as _;
+
+    let Some(base) = host::lan_base(host::PORT) else {
+        eprintln!(
+            "pair: this machine has no LAN address; connect from the machine itself \
+             and set AIXODIA_BIND"
+        );
+        return 1;
+    };
+    let mut bytes = [0u8; 18];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let code: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let expires = now_unix() + auth::PAIR_TTL.as_secs() as i64;
+    let path = aixodia_state::path(auth::PAIR_FILE);
+    if let Some(dir) = path.parent() {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            eprintln!("pair: cannot create {}: {err}", dir.display());
+            return 1;
+        }
+    }
+    if let Err(err) = std::fs::write(&path, format!("{code}\n{expires}\n")) {
+        eprintln!("pair: cannot write {}: {err}", path.display());
+        return 1;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    println!("Open this link on a device on the same network:");
+    println!();
+    println!("  {}", host::pair_url(&base, &code));
+    println!();
+    println!(
+        "It works once and expires in {} minutes. Run 'aixodia pair' again for a new one.",
+        auth::PAIR_TTL.as_secs() / 60
+    );
+    0
+}
+
 fn screen_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
     text.lines().filter_map(move |line| {
         let (name, value) = line.split('#').next()?.trim().split_once('=')?;
@@ -617,22 +556,9 @@ fn home_dir() -> std::path::PathBuf {
     aixodia_state::state_dir()
 }
 
-fn which(name: &str) -> Option<std::path::PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
-fn verify_wait(attempt: u32) -> std::time::Duration {
-    const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 30];
-    let step = STEPS[(attempt as usize).min(STEPS.len() - 1)];
-    std::time::Duration::from_secs(step)
-}
-
 #[cfg(test)]
 mod verify_tests {
-    use super::{screen_fps, screen_values, verify_wait};
+    use super::{screen_fps, screen_values};
 
     #[test]
     fn a_screen_conf_names_the_frame_rate_or_nothing() {
@@ -651,16 +577,5 @@ mod verify_tests {
             screen_values(text, "browser").next(),
             Some("/opt/My Browser/start")
         );
-    }
-
-    #[test]
-    fn the_wait_between_attempts_grows_and_then_holds() {
-        let waits: Vec<u64> = (0..9).map(|n| verify_wait(n).as_secs()).collect();
-        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30, 30]);
-    }
-
-    #[test]
-    fn an_attempt_count_past_the_table_is_the_last_step() {
-        assert_eq!(verify_wait(u32::MAX).as_secs(), 30);
     }
 }

@@ -1,16 +1,19 @@
-//! Device / MCP gateway, migrated from the dashboard Cloudflare Worker.
+//! Device / MCP gateway.
 //!
-//! The Worker used a `MCP_GATEWAY` service binding that POSTed JSON-RPC to
-//! `https://mcp.aixodia.dpdns.org/<device>` and read the registered device
-//! names from the Workers KV `DEVICE_TUNNELS` namespace. With the Worker gone,
-//! the engine owns these three routes directly. They sit inside `client_guard`
-//! like every other `/v1/*` route, so a browser uses its short-lived token (or
-//! a caller uses `CF_TOKEN`); `CF_TOKEN` is never forwarded upstream.
+//! The device registry used to be the Workers KV namespace `DEVICE_TUNNELS`,
+//! reached over the internet with a Cloudflare token. The engine has its own
+//! state now, so the same list lives in it: `mcp/devices` is a comma-separated
+//! set of device names, and `mcp/upstream` is the MCP gateway that serves them.
+//! An empty registry is a real answer — a machine with no phones attached —
+//! and is reported as an empty list, never as an error.
+//!
+//! These routes sit behind the owner guard like every other `/api/*` route, so
+//! only the person who owns this engine can drive a device.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use aixodia_db::{valid_device_name, Client as DbClient};
+use aixodia_local::Store;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -49,7 +52,7 @@ const PASSTHROUGH_TOOLS: &[&str] = &[
 ];
 
 pub struct Devices {
-    db: DbClient,
+    store: Store,
     http: reqwest::Client,
     upstream: String,
 }
@@ -71,26 +74,38 @@ fn device_error(status: StatusCode, code: &str, message: impl Into<String>) -> R
         .into_response()
 }
 
+fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !name.starts_with('-')
+}
+
 impl Devices {
-    pub async fn new(db: DbClient) -> anyhow::Result<Arc<Self>> {
+    pub async fn new(store: Store) -> anyhow::Result<Arc<Self>> {
         let http = aixodia_net::client_builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(25))
             .build()?;
-        let upstream = db
-            .config_kv_get("mcp/upstream")
-            .await?
+        let upstream = store
+            .get("mcp/upstream")?
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_UPSTREAM.to_string())
             .trim()
             .trim_end_matches('/')
             .to_string();
         let parsed = url::Url::parse(&upstream)
-            .map_err(|_| anyhow::anyhow!("Workers KV key mcp/upstream is not a valid URL"))?;
+            .map_err(|_| anyhow::anyhow!("the mcp/upstream setting is not a valid URL"))?;
         if parsed.scheme() != "https" || parsed.host_str().is_none() {
-            anyhow::bail!("Workers KV key mcp/upstream must be an https:// URL");
+            anyhow::bail!("the mcp/upstream setting must be an https:// URL");
         }
-        Ok(Arc::new(Self { db, http, upstream }))
+        Ok(Arc::new(Self {
+            store,
+            http,
+            upstream,
+        }))
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -101,10 +116,23 @@ impl Devices {
             .with_state(self.clone())
     }
 
-    /// Registered device names come exclusively from Workers KV DEVICE_TUNNELS.
-    /// A missing/empty registry returns an empty list; API errors are surfaced.
-    async fn registered(&self) -> Result<Vec<String>, aixodia_db::Error> {
-        self.db.device_names().await
+    /// The device names recorded in this engine's state, in order, without
+    /// duplicates. Blank entries and unusable names are dropped rather than
+    /// forwarded: a name is a path segment on the MCP upstream.
+    async fn registered(&self) -> Result<Vec<String>, String> {
+        let raw = self
+            .store
+            .get("mcp/devices")
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        let mut names = Vec::new();
+        for name in raw.split(',') {
+            let name = name.trim();
+            if valid_device_name(name) && !names.iter().any(|held| held == name) {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
     }
 
     /// One JSON-RPC call to the device's MCP endpoint, with a per-request
@@ -213,11 +241,11 @@ async fn list_devices(State(devices): State<Arc<Devices>>) -> Response {
     let names = match devices.registered().await {
         Ok(names) => names,
         Err(err) => {
-            tracing::error!("device registry KV read failed: {err}");
+            tracing::error!("device registry read failed: {err}");
             return device_error(
-                StatusCode::BAD_GATEWAY,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "DEVICE_REGISTRY_UNAVAILABLE",
-                "Workers KV DEVICE_TUNNELS could not be read",
+                "the local device registry could not be read",
             );
         }
     };
@@ -229,8 +257,8 @@ async fn list_devices(State(devices): State<Arc<Devices>>) -> Response {
                 "items": [],
                 "checkedAt": now_iso(),
                 "ephemeral": true,
-                "source": "kv:DEVICE_TUNNELS",
-                "note": "No devices registered in Workers KV DEVICE_TUNNELS.",
+                "source": "local:mcp/devices",
+                "note": "No devices are registered; set the mcp/devices setting to add some.",
             })),
         )
             .into_response();
@@ -260,7 +288,7 @@ async fn list_devices(State(devices): State<Arc<Devices>>) -> Response {
             "items": items,
             "checkedAt": now_iso(),
             "ephemeral": true,
-            "source": "kv:DEVICE_TUNNELS",
+            "source": "local:mcp/devices",
         })),
     )
         .into_response()
@@ -401,5 +429,41 @@ async fn device_action(
                 .into_response()
         }
         Err(err) => device_error(StatusCode::BAD_GATEWAY, err.code, err.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registry_entry_is_a_usable_name_or_it_is_not_forwarded() {
+        assert!(valid_device_name("phone"));
+        assert!(valid_device_name("pixel_7"));
+        assert!(!valid_device_name(""));
+        assert!(!valid_device_name("../etc"));
+        assert!(!valid_device_name("a/b"));
+        assert!(!valid_device_name(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn the_registry_is_read_as_a_comma_separated_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("state.db")).unwrap();
+        store
+            .put("mcp/devices", " phone , pixel_7 ,, phone , bad/name ")
+            .unwrap();
+        let devices = Devices {
+            store,
+            http: reqwest::Client::new(),
+            upstream: DEFAULT_UPSTREAM.to_string(),
+        };
+        let names = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(devices.registered())
+            .expect("the local registry reads");
+        assert_eq!(names, vec!["phone", "pixel_7"]);
     }
 }
