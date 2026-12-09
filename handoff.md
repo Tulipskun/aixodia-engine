@@ -28,6 +28,9 @@
 - **app**: `findEngine()` ถาม `GET /user` เอา login ก่อน แล้วอ่าน `<login>/aixodia-pair` —
   address จึงชี้ไป repo ของคนอื่นไม่ได้; เก็บ GitHub token แบบเข้ารหัสไว้ ใช้ renew session เงียบ ๆ
   ตอนเปิดแอปถ้า session หมด/ย้าย LAN ไม่ต้อง login ใหม่
+- **app**: หน้า sign-in เป็นด่านแรกของแอป (`MainActivity`) ไม่ได้ซ่อนอยู่ในหน้า chat แล้ว;
+  "signed in" ต้องมีทั้ง session และ engine ที่ค้นพบจาก rendezvous (`engine_discovered`) —
+  เครื่องที่ยังมี cookie จาก gateway เก่าจะถูกบังคับให้ sign-in ใหม่ ไม่เห็น engine list เก่า
 - **guard รับ bearer ได้ทั้ง session ที่เซ็นแล้ว และ login เปล่า ๆ** — สำคัญเพราะ transport ของแอป
   ส่ง session เป็น `Authorization: Bearer` (ถ้าไม่รับ จะ login สำเร็จแต่ทุก request 401)
 - **engine**: เพิ่ม `POST /auth/token` — app ส่ง GitHub token ครั้งเดียว engine ถาม `GET api.github.com/user`
