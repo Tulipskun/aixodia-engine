@@ -84,7 +84,7 @@ make_resident_engine() {
 # the update check against this stub must not make it serve forever.
 case "${1:-}" in
   update) echo "already the published build"; exit 0 ;;
-  publish) echo "fake publish called"; exit 0 ;;
+  publish) printf 'fake publish called for %s\n' "${AIXODIA_STATE_DIR:-}"; exit 0 ;;
 esac
 mkdir -p "$(dirname "$ENGINE_HEALTH_FILE")"
 printf '%s\n' "$$" > "$ENGINE_PID_FILE"
@@ -615,8 +615,7 @@ else
 fi
 [ -n "$pid" ] && stop_engine "$pid"
 
-# There is no separate pairing command: `start` mints the code, and the engine
-# publishes the address and the code together when it boots.
+# There is no separate pairing command: `start` mints a local browser code.
 setup
 bin="$fakebin/aixodia-engine"
 make_resident_engine "$bin"
@@ -638,6 +637,12 @@ else
   fail "the launcher still asks for 'aixodia pair'"
 fi
 pid="$(cat "$home/pid" 2>/dev/null || true)"
+out=$(run_launcher start 2>&1)
+if grep -Fq "fake publish called for $home/state" <<<"$out"; then
+  pass "a second start checks the discovery pointer for the running engine's state directory"
+else
+  fail "a second start checked the wrong discovery pointer (output=$out)"
+fi
 [ -n "$pid" ] && stop_engine "$pid"
 
 # The owner is a decision, not a side effect: once recorded, a different active

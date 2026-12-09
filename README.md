@@ -3,8 +3,8 @@
 The AIxodia engine: serves the operator surface (files, screen, terminal, logs,
 backup) on this machine's **LAN address**, with no Cloudflare account and no
 third-party dependency. Whoever owns the engine is the GitHub account `gh` is
-signed in as; `aixodia start` mints a one-time link so a browser or the app can
-sign in with that account.
+signed in as; `aixodia start` prints a one-time link for the browser. The app
+signs in with GitHub and discovers the engine through the same account.
 
 A phone on another network can still reach it: `aixodia gateway quick` gives the
 engine a public `trycloudflare.com` address without an account, and
@@ -83,6 +83,7 @@ Ctrl-C in it does not stop the engine; use `aixodia stop`.
 aixodia status      # read the running engine's health
 aixodia logs        # fetch recent engine logs from its local API
 aixodia start       # mint another single-use link (5 minutes, one browser)
+aixodia publish     # check and update the GitHub pointer on demand
 aixodia gateway     # choose lan / quick / named, and show the public address
 aixodia stop        # send SIGTERM to the running engine
 aixodia update      # update the running engine in place
@@ -113,7 +114,7 @@ aixodia gateway status              # current mode and public address
 ```
 
 `quick` and `named` start cloudflared under the engine, which keeps it running,
-republishes the address whenever the tunnel restarts, and stops it with the
+updates the discovery pointer when its address changes, and stops it with the
 engine. A quick tunnel's hostname changes on every start; a named tunnel's
 hostname is the one configured in Cloudflare. The token may also be passed with
 `--token` or `AIXODIA_TUNNEL_TOKEN`, and the hostname with
@@ -124,10 +125,6 @@ reload; no restart is needed.
 to the running process; the engine waits for active work to finish, installs
 the published build and execs the new image in the same process. Its output
 keeps going to the log file it opened at start.
-
-The engine checks for a published build every ten minutes, and `aixodia update`
-queues one immediately. Either way the swap is an in-place exec, not a
-background restart, so the pid never changes.
 
 Local state lives in `~/.aixodia/`: the SQLite state database `aixodia-local.db`,
 `aixodia-logs.db`, `uploads/`, `owner.json`, `session.secret`, `pair.code`,
@@ -148,6 +145,7 @@ The engine reads a few optional variables:
 | `AIXODIA_STATE_DIR` | `~/.aixodia` | Moves one engine's state elsewhere; the launcher exports it |
 | `AIXODIA_OWNER` | — | Force the owner login instead of reading `gh` |
 | `AIXODIA_ALLOWED_USERS` | — | Extra logins allowed in, comma-separated |
+| `AIXODIA_PAIR_REPO` | `<owner>/aixodia-pair` | Private `owner/name` repository the engine publishes to |
 | `AIXODIA_CLOUDFLARED` | `cloudflared` | cloudflared binary used by `aixodia gateway` |
 | `AIXODIA_TUNNEL_WAIT` | `60` | Seconds `aixodia start` waits for a tunnel address |
 | `AIXODIA_LOG` | `info` | `tracing` filter for the engine log |
@@ -182,8 +180,8 @@ There are exactly two credentials, and both are decided by this machine:
   public tunnel address when a gateway is configured. Opening it spends the code
   and sets a signed session cookie lasting thirty days. A code works once; a
   second attempt after it has been spent is refused. There is no separate
-  pairing command: every start mints a fresh code, and a second start on a
-  running engine mints one and announces it without restarting anything.
+  pairing command: each `aixodia start` prints a fresh link, even when the engine
+  is already running. The code and expiry stay on the engine.
 * **The session cookie** that exchange sets, on every request afterwards.
 
 `/healthz`, `/auth/connect`, `/auth/token` and a socket dial carrying a
@@ -206,24 +204,21 @@ signed session or a GitHub token verified with GitHub.
 
 ## Finding this engine from the app
 
-`aixodia start` writes this engine's address and its one-time code into the
-`AIXODIA_RENDEZVOUS` variable of `aixodia-pair` **under the GitHub account that
-owns this engine** — a private repository that holds announcements and no code.
-The address is the LAN one by default, or the public tunnel address when
-`aixodia gateway quick` or `aixodia gateway named` is configured.
-`aixodia start` creates the repository, and sets the variable, with the `gh`
-CLI: it installs `gh` when it is missing (asking first), signs it in with
-`gh auth login --scopes repo`, and refuses to record an owner whose token lacks
-`repo`. Nothing is shared between two people who install this, because each one
-publishes into their own namespace.
+The engine uses `gh` to create a private `<owner>/aixodia-pair` repository if
+needed. Its `AIXODIA_RENDEZVOUS` variable is a pointer with just two fields:
+`base` (the LAN or public tunnel URL) and `engine` (the machine name).
+
+The engine checks the pointer at boot and on gateway address events, including
+a new Quick Tunnel URL and a fallback to LAN. It writes only when the pointer
+is missing or differs; old values with pairing fields are replaced once.
+There is no periodic GitHub polling or writing. Run `aixodia publish` or
+`aixodia start` to check again on demand, for example after a LAN IP change.
 
 The app signs in with GitHub, asks GitHub who it is, reads
-`<that login>/aixodia-pair`, and dials the address directly. A machine with no
-`gh` simply pairs by hand with the printed link. The running engine republishes
-every five minutes, so a DHCP lease that changed is picked up and an expired
-code drops out of the row. `aixodia publish` announces again on demand, and
-`AIXODIA_PAIR_REPO=owner/name` overrides the whole repository, for a team that
-wants several machines in one place.
+`<that login>/aixodia-pair` once for discovery, and dials the engine directly.
+It uses the saved URL for normal reconnects. If a Quick Tunnel URL rotates,
+discover the engine again from the app's sign-in flow. Browser pairing with the
+printed link works independently of GitHub discovery.
 
 The machine's own state (settings, backup config, MCP upstream and device list,
 handover note) lives in `aixodia-local.db` in that same directory: the engine no

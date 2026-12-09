@@ -452,11 +452,12 @@ fn is_application_config_env(key: &std::ffi::OsStr) -> bool {
     let Some(key) = key.to_str() else {
         return false;
     };
-    // The handover variable is how the next image learns which descriptor is
-    // its listening socket. It is not configuration to be reloaded from KV: if
-    // it were dropped here, the new image would bind the port itself and fail
-    // with "address already in use", because the old socket is still open.
-    if key == HANDOVER_FD_ENV {
+    // Keep the listening descriptor and the deployment settings needed to
+    // reopen the same engine state and publish to the same discovery repo.
+    if matches!(
+        key,
+        HANDOVER_FD_ENV | "AIXODIA_STATE_DIR" | "AIXODIA_PAIR_REPO" | "AIXODIA_CLOUDFLARED"
+    ) {
         return false;
     }
     key.starts_with("AIXODIA_")
@@ -820,10 +821,20 @@ mod tests {
                 "{key} must not survive an in-place Engine update"
             );
         }
-        for key in ["CF_TOKEN", "HOME", "PATH", "LANG", "DISPLAY", "XAUTHORITY"] {
+        for key in [
+            "CF_TOKEN",
+            "HOME",
+            "PATH",
+            "LANG",
+            "DISPLAY",
+            "XAUTHORITY",
+            "AIXODIA_STATE_DIR",
+            "AIXODIA_PAIR_REPO",
+            "AIXODIA_CLOUDFLARED",
+        ] {
             assert!(
                 !is_application_config_env(std::ffi::OsStr::new(key)),
-                "{key} is a credential or OS setting and must be preserved"
+                "{key} must survive an in-place Engine update"
             );
         }
         // The listening socket's descriptor number travels in this variable. It

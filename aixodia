@@ -209,7 +209,6 @@ require_prerequisites() {
   mkdir -p "$AIXODIA_HOME" || die "cannot create $AIXODIA_HOME"
   export AIXODIA_HOME
   check_engine_loads
-  ensure_owner
 }
 
 # The state directory the engine itself will use, so the launcher's owner file
@@ -373,10 +372,7 @@ maybe_update() {
   return 0
 }
 
-# Mints the one-time pairing code the rendezvous will carry, before the engine
-# boots. A phone that signs in with the same GitHub account has no terminal to
-# run a second command in, so the code is minted here and published with the
-# address instead.
+# Mints the one-time pairing code for the browser link printed by start.
 mint_pair_code() {
   local dir code expires tmp
   dir="$(state_dir)"
@@ -502,6 +498,7 @@ cmd_start() {
   local file pid raw waited gone
   require_prerequisites
   maybe_update
+  ensure_owner
   file="$(pid_path)"
   gone=0
 
@@ -510,11 +507,11 @@ cmd_start() {
     printf '%s\n' "$pid" > "$file"
     echo "aixodia: engine already running (pid $pid)"
     echo "aixodia: log $(log_path)"
-    # A second start asks for a fresh link, so a new code is minted and
-    # announced without restarting the engine that is already healthy.
+    # Give the browser a new link and check the discovery address on demand.
     mint_pair_code
-    "$ENGINE_RESOLVED" publish >/dev/null 2>&1 || echo "aixodia: could not announce the new code" >&2
     print_pair_link
+    AIXODIA_STATE_DIR="$(state_dir)" "$ENGINE_RESOLVED" publish ||
+      echo "aixodia: could not publish the engine address" >&2
     return 0
   fi
 
@@ -543,6 +540,7 @@ cmd_start() {
       state_dir="$AIXODIA_CHILD_STATE"
       bind="$AIXODIA_CHILD_BIND"
       cloudflared="${AIXODIA_CLOUDFLARED:-}"
+      pair_repo="${AIXODIA_PAIR_REPO:-}"
       cd "$state_dir" || exit 1
       while IFS= read -r variable; do unset "$variable"; done < <(compgen -A variable AIXODIA_)
       unset HF_TOKEN AUTH_WORKER_URL AUTH_SYNC_SECRET ACCESS_TEAM_DOMAIN ACCESS_APP_AUD \
@@ -555,6 +553,7 @@ cmd_start() {
       # A chosen cloudflared binary is a deployment choice too, so it survives
       # the strip when the operator set one.
       [ -n "$cloudflared" ] && export AIXODIA_CLOUDFLARED="$cloudflared"
+      [ -n "$pair_repo" ] && export AIXODIA_PAIR_REPO="$pair_repo"
       # The engine is given a session of its own and waited for, rather than
       # reached through exec, so that its death is written down. It vanished once
       # without a line in this log —
@@ -577,8 +576,6 @@ cmd_start() {
     if [ -n "$(live_pid)" ]; then
       pid="$(pidfile_pid)"
       echo "aixodia: engine running (pid ${pid:-$(raw_pid)}), log $(log_path)"
-      # The engine publishes the address and the code itself as its first act;
-      # this repeats the link so the operator has it in the terminal too.
       print_pair_link
       return 0
     fi
@@ -669,12 +666,16 @@ cmd_logs() {
 }
 
 cmd_update() {
-  local pid resolved
+  local pid resolved caught usr1
   if pid="$(live_pid)" && [ -n "$pid" ]; then
-    case "$(healthz)" in
-      *'"update"'*'signal:USR1'*) ;;
-      *) die "the running engine does not support in-place updates; run aixodia stop and then aixodia update" ;;
-    esac
+    # Health can answer while the engine is still booting. Check that it has
+    # actually installed the update handler before sending a fatal-by-default signal.
+    caught="$(awk '$1 == "SigCgt:" { print $2; exit }' "/proc/$pid/status" 2>/dev/null)" ||
+      die "cannot read signal handlers for the running engine (pid $pid)"
+    usr1="$(kill -l USR1)"
+    if ! [[ "$caught" =~ ^[[:xdigit:]]+$ ]] || ! (( (16#$caught & (1 << (usr1 - 1))) != 0 )); then
+      die "the running engine (pid $pid) is not handling the update signal"
+    fi
     kill -USR1 "$pid" || die "cannot request update from pid $pid"
     echo "aixodia: update requested from engine (pid $pid)"
     echo "aixodia: the update replaces the executable image, so the pid and $(pid_path) stay valid"
@@ -686,9 +687,8 @@ cmd_update() {
   "$resolved" update
 }
 
-# Announces the current address and the live code now, for a second start or
-# after a lease changed. The engine does this itself at boot; this is the
-# operator asking again.
+# Checks the current discovery address on demand, for example after a LAN
+# address changes while the engine is running.
 cmd_publish() {
   local engine
   engine="$(engine_path)"
@@ -926,13 +926,13 @@ usage() {
 usage: aixodia <command>
 
   start          check for an update, sign gh in with the repo scope, run the
-                 engine, and announce its address and a one-time link
+                 engine, and print a one-time browser link
   status         print the running engine's health
   logs [n]       print the latest n log-table entries (default 40), or the
                  engine log file when the engine is not answering
   stop           send SIGTERM to the running engine and clear the pid file
   update         update the running engine in place, or install when stopped
-  publish        announce the current address and the live pairing code again
+  publish        update the GitHub discovery pointer if it has changed
   gateway        choose how phones reach the engine: lan, quick, or named
                  (no argument opens a picker; 'gateway status' reports the
                  current mode and public address)
@@ -941,9 +941,9 @@ usage: aixodia <command>
   autostart      report whether the hook is installed
   serve          run the engine in this process, for a supervisor to own
 
-The owner is the GitHub account `gh` is signed in as; `aixodia start` records it,
-mints a one-time pairing code, and the engine publishes both into
-`<owner>/aixodia-pair` so an app signed in with the same account finds it.
+The owner is the GitHub account `gh` is signed in as; `aixodia start` records it.
+The engine publishes its address and name into `<owner>/aixodia-pair` so an app
+signed in with the same account finds it.
 Nothing here needs a Cloudflare account or a separate pairing command.
 'aixodia gateway quick' gives the engine a public trycloudflare.com address
 without an account; 'aixodia gateway named --hostname HOST --token-file FILE'

@@ -40,10 +40,8 @@ use aixodia_terminal::Server as TerminalServer;
 use tunnel::{now_unix, version_string};
 
 fn main() {
-    // `publish` runs the blocking GitHub client, and a blocking drop inside a
-    // tokio runtime panics. It is a one-shot command with no async work at all,
-    // so it runs before the runtime exists. `aixodia start` calls it to put the
-    // address of an already-running engine on GitHub again.
+    // `publish` is a one-shot command using the blocking gh CLI. It does not
+    // need the server runtime.
     if std::env::args().nth(1).as_deref() == Some("publish") {
         std::process::exit(publish_once());
     }
@@ -168,64 +166,15 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     let daemon_url = Arc::new(lan_base.clone());
     let _ = public_name.set(keys.name().to_string());
 
-    // The address this engine publishes. On a LAN that is the machine's own
-    // address and never changes; with a tunnel it is whatever cloudflared
-    // printed, and the keeper below replaces it when the tunnel restarts.
-    let (mut public_base, _gateway) = gateway::start(lan_base.clone(), cancel.clone());
-    if gateway::Config::load().mode.is_tunnel() {
-        // A tunnel needs a few seconds to register. Waiting here makes the row
-        // that `aixodia start` reports the tunnel's address rather than a LAN
-        // address the caller did not ask for. A tunnel that never comes up
-        // leaves the LAN address in place; the keeper keeps retrying.
-        if !gateway::await_first(&mut public_base, gateway::READY_TIMEOUT).await {
-            tracing::warn!("gateway: no tunnel address yet; announcing the LAN address");
-        }
+    let mut address = gateway::start(cancel.clone());
+    if !gateway::await_first(&mut address).await {
+        tracing::warn!("gateway: no tunnel address yet; announcing the LAN address");
     }
-
-    // Announce where this engine is, so an app signed in with the same GitHub
-    // account finds it without an address typed in. The row includes the live
-    // pairing code `aixodia start` just minted, which is what removes the need
-    // for a separate pairing step: the app reads the address and the code
-    // together, and the code is dropped from the row as soon as it expires.
-    //
-    // The first publish is awaited, because `aixodia start` reports its result
-    // and would otherwise report before anything had been tried. Later ones are
-    // background: refreshed every five minutes so a lease that has fallen out of
-    // DHCP is republished, and at once whenever the tunnel hands the engine a
-    // new address.
-    {
-        let engine = keys.name().to_string();
-        let boot_base = public_base.borrow().clone();
-        let boot_engine = engine.clone();
-        let boot = tokio::task::spawn_blocking(move || publish_row(&boot_base, &boot_engine)).await;
-        match boot {
-            Ok(Ok(())) => tracing::info!("rendezvous: address and pairing code published"),
-            Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
-            Err(err) => tracing::warn!("rendezvous: {err}"),
-        }
-        let mut row_base = public_base;
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => {}
-                    changed = row_base.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                    }
-                }
-                let base = row_base.borrow().clone();
-                let engine = engine.clone();
-                let outcome =
-                    tokio::task::spawn_blocking(move || publish_row(&base, &engine)).await;
-                match outcome {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
-                    Err(err) => tracing::warn!("rendezvous: {err}"),
-                }
-            }
-        });
-    }
+    tokio::spawn(rendezvous::watch_gateway(
+        address,
+        keys.name().to_string(),
+        cancel.clone(),
+    ));
 
     d1log::start()?;
     d1log::info("engine started");
@@ -561,60 +510,25 @@ async fn update_once() -> i32 {
     }
 }
 
-/// `aixodia-engine publish`: announces this machine's address and the live
-/// pairing code now, without starting or restarting anything.
-///
-/// A running engine publishes as its first act and again every five minutes;
-/// this exists for the second `aixodia start`, which mints a fresh code and
-/// wants it on GitHub without waiting for that cycle.
+/// `aixodia-engine publish`: checks this machine's pointer without restarting.
 fn publish_once() -> i32 {
-    // A tunnel's address is the one the running keeper last learned; a LAN
-    // install has no such file and publishes the address the kernel reports.
-    let base = gateway::published_base().or_else(|| host::lan_base(host::PORT));
-    let Some(base) = base else {
-        eprintln!(
-            "publish: this machine has no LAN address and no tunnel is up; connect from \
-             the machine itself and set AIXODIA_BIND, or choose a gateway with \
-             'aixodia gateway'"
-        );
-        return 1;
-    };
-    match publish_row(&base, &instance::machine_name().unwrap_or_default()) {
-        Ok(()) => match rendezvous::repo() {
-            Ok(repo) => {
-                println!("Published to {repo} so a signed-in app can find this engine.");
-                0
+    let result = instance::machine_name()
+        .map_err(|err| err.to_string())
+        .and_then(|engine| rendezvous::publish(&engine, gateway::published_base));
+    match result {
+        Ok(result) => {
+            if result.changed {
+                println!("Published the engine address to {}.", result.repo);
+            } else {
+                println!("The engine address in {} is already current.", result.repo);
             }
-            Err(err) => {
-                eprintln!("publish: {err}");
-                1
-            }
-        },
+            0
+        }
         Err(err) => {
             eprintln!("publish: {err}");
             1
         }
     }
-}
-
-/// The row published for a running engine: this address, its name, and the
-/// pairing code if one is still live.
-///
-/// Reading the code from the file the engine already spends is deliberate — the
-/// announcement cannot advertise a code that the engine would refuse, and an
-/// expired code falls out of the row with nothing having to sweep it.
-fn publish_row(base: &str, engine: &str) -> Result<(), String> {
-    let (pair, expires) = match auth::live_pair() {
-        Some((code, expires)) => (auth::pair_path(&code), expires),
-        None => (String::new(), 0),
-    };
-    rendezvous::publish(&rendezvous::Rendezvous {
-        base: base.to_string(),
-        engine: engine.to_string(),
-        pair,
-        expires,
-        updated_at: now_unix(),
-    })
 }
 
 fn screen_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {

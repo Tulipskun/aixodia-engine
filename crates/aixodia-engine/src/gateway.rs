@@ -62,7 +62,7 @@ const REGISTERED_LINE: &str = "Registered tunnel connection";
 
 /// How long cloudflared gets to print an address and register before the
 /// attempt is abandoned and retried.
-pub const READY_TIMEOUT: Duration = Duration::from_secs(45);
+const READY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Delay before restarting a tunnel that exited on its own.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
@@ -92,7 +92,7 @@ impl Mode {
         }
     }
 
-    pub fn is_tunnel(&self) -> bool {
+    fn is_tunnel(&self) -> bool {
         !matches!(self, Mode::Lan)
     }
 }
@@ -232,27 +232,33 @@ fn clear_url() {
     }
 }
 
-/// Starts the keeper that owns cloudflared and returns the address it has now.
-///
-/// The receiver starts on the LAN address and changes whenever the tunnel is
-/// (re)started, so the rendezvous publisher never keeps naming a hostname whose
-/// tunnel has died. Nothing is awaited here: the keeper announces its first
-/// address through the receiver, and the caller decides how long to wait.
-pub fn start(
-    lan_base: String,
-    cancel: CancellationToken,
-) -> (watch::Receiver<String>, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = watch::channel(lan_base.clone());
-    let task = tokio::spawn(async move { keep(lan_base, tx, cancel).await });
-    (rx, task)
+/// The address the gateway has selected for discovery.
+#[derive(PartialEq, Eq)]
+pub enum Address {
+    Starting,
+    Lan,
+    Tunnel(String),
 }
 
-/// Waits for the keeper's first tunnel address, or for `limit` to pass.
-pub async fn await_first(base: &mut watch::Receiver<String>, limit: Duration) -> bool {
-    tokio::time::timeout(limit, base.changed())
+impl Address {
+    fn use_lan(&mut self) -> bool {
+        std::mem::replace(self, Self::Lan) != Self::Lan
+    }
+}
+
+/// Starts the keeper that owns cloudflared and reports its address events.
+pub fn start(cancel: CancellationToken) -> watch::Receiver<Address> {
+    clear_url();
+    let (tx, rx) = watch::channel(Address::Starting);
+    tokio::spawn(keep(tx, cancel));
+    rx
+}
+
+/// Waits for the keeper to choose LAN or bring the first tunnel up.
+pub async fn await_first(base: &mut watch::Receiver<Address>) -> bool {
+    tokio::time::timeout(READY_TIMEOUT, base.changed())
         .await
-        .map(|changed| changed.is_ok())
-        .unwrap_or(false)
+        .is_ok_and(|result| result.is_ok())
 }
 
 /// Owns the tunnel for the life of the engine.
@@ -261,7 +267,7 @@ pub async fn await_first(base: &mut watch::Receiver<String>, limit: Duration) ->
 /// SIGHUP picks the new mode without restarting the engine. A mode of LAN sends
 /// the LAN address and waits; a tunnel mode starts cloudflared, announces what it
 /// printed, and restarts it when it exits.
-async fn keep(lan_base: String, base: watch::Sender<String>, cancel: CancellationToken) {
+async fn keep(base: watch::Sender<Address>, cancel: CancellationToken) {
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     if let Some(pid) = reap_stale_tunnel(&pid_path()) {
         tracing::info!("gateway: ended cloudflared {pid} left by the previous image");
@@ -274,7 +280,7 @@ async fn keep(lan_base: String, base: watch::Sender<String>, cancel: Cancellatio
         let config = Config::load();
         if !config.mode.is_tunnel() {
             clear_url();
-            let _ = base.send(lan_base.clone());
+            base.send_if_modified(Address::use_lan);
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = wait_hup(&mut hup) => continue,
@@ -290,7 +296,7 @@ async fn keep(lan_base: String, base: watch::Sender<String>, cancel: Cancellatio
                 record_pid(tunnel.pid);
                 write_url(&url);
                 tracing::info!("gateway: {} tunnel reachable at {url}", config.mode.label());
-                let _ = base.send(url);
+                let _ = base.send(Address::Tunnel(url));
                 let reloaded = tokio::select! {
                     _ = cancel.cancelled() => false,
                     _ = wait_hup(&mut hup) => true,
@@ -310,7 +316,9 @@ async fn keep(lan_base: String, base: watch::Sender<String>, cancel: Cancellatio
             }
             Err(err) => {
                 tracing::warn!("gateway: {err}");
-                let _ = base.send(lan_base.clone());
+                // Repeated tunnel failures while on LAN do not change the
+                // address, so they must not repeatedly wake the publisher.
+                base.send_if_modified(Address::use_lan);
                 if !retry_after(&cancel, &mut hup).await {
                     break;
                 }
@@ -319,7 +327,6 @@ async fn keep(lan_base: String, base: watch::Sender<String>, cancel: Cancellatio
     }
 
     clear_url();
-    let _ = base.send(lan_base);
 }
 
 /// The cloudflared binary, from the environment when a test or an unusual

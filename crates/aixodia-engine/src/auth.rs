@@ -10,11 +10,11 @@
 //! Two credentials can answer yes.
 //!
 //! * A pairing link. `aixodia start` mints a short-lived single-use code into
-//!   the engine's state directory, the engine announces it beside its address,
-//!   and the link that carries it is what a browser on the same network opens.
+//!   the engine's state directory and prints the link that carries it for a
+//!   browser to open.
 //!   The exchange endpoint spends the code and hands back a signed session
-//!   cookie. This is the shape OpenCode uses for `opencode pair`, and it is the
-//!   only way in on a fresh install where no browser has a credential to send.
+//!   cookie. The app can get the same session from `/auth/token` by presenting
+//!   its GitHub token.
 //! * That session cookie, on every request after.
 //!
 //! Both are checked here rather than in a router layer so that nothing is
@@ -191,35 +191,6 @@ impl Auth {
 
 fn pair_file() -> PathBuf {
     aixodia_state::path(PAIR_FILE)
-}
-
-/// The code and expiry `aixodia start` last minted, or none when there is no
-/// live code on this machine.
-///
-/// This is what the rendezvous publishes, so the address and the code always
-/// come from the same place: the file the engine already reads. A code that has
-/// expired is not returned, which is how it disappears from the repository
-/// without anything having to remember to delete it.
-pub fn live_pair() -> Option<(String, i64)> {
-    live_pair_in(&pair_file())
-}
-
-/// [`live_pair`] for a named file, so the rule can be checked without moving
-/// this process's state directory.
-fn live_pair_in(path: &std::path::Path) -> Option<(String, i64)> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let mut lines = raw.lines();
-    let code = lines.next()?.trim().to_string();
-    let expires = lines.next()?.trim().parse::<i64>().ok()?;
-    if code.is_empty() || expires <= crate::tunnel::now_unix() {
-        return None;
-    }
-    Some((code, expires))
-}
-
-/// The path a pairing code is spent at, relative to this engine's address.
-pub fn pair_path(code: &str) -> String {
-    format!("{PAIR_PATH}?code={code}")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -784,34 +755,6 @@ mod tests {
             StatusCode::OK,
             "the session the exchange answers with has to work as a bearer"
         );
-    }
-
-    /// The announcement must only ever name a code the engine would still
-    /// accept, because the app takes the code from it.
-    #[test]
-    fn only_a_live_pairing_code_is_announced() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(PAIR_FILE);
-        let now = crate::tunnel::now_unix();
-
-        std::fs::write(&file, format!("live\n{}\n", now + 300)).unwrap();
-        assert_eq!(
-            live_pair_in(&file),
-            Some(("live".to_string(), now + 300)),
-            "a live code is published with its expiry"
-        );
-
-        std::fs::write(&file, format!("old\n{}\n", now - 1)).unwrap();
-        assert_eq!(
-            live_pair_in(&file),
-            None,
-            "an expired code is not advertised"
-        );
-
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(live_pair_in(&file), None, "no file is no announcement");
-
-        assert_eq!(pair_path("abc"), "/auth/connect?code=abc");
     }
 
     #[test]

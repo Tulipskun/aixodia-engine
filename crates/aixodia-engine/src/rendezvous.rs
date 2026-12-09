@@ -8,19 +8,22 @@
 //!
 //! There is no repository in the source tree and no fixed owner: every install
 //! publishes into its own account's namespace, so two people running this never
-//! see one another's engine. `aixodia start` creates the repository and sets the
-//! variable with the `gh` CLI it already required; the `gh` token, the request
-//! and its retries are the CLI's business, not this process's.
+//! see one another's engine. The `gh` CLI creates the private repository when
+//! needed and checks the pointer before writing. A running engine checks at
+//! boot and when the gateway changes, and `aixodia publish` checks on demand.
 //!
-//! The variable is not a secret channel and is not treated as one. It lives in a
-//! private repository whose collaborators are exactly the people who may use the
-//! engine, and the pairing code in it expires in five minutes and is spent on
-//! the first use. Publishing is best-effort: an engine with no `gh`, no network,
-//! or a repository that refuses the write still pairs by hand with the link the
-//! launcher printed.
+//! Only the address and engine name are published. Publishing is best-effort:
+//! the browser link printed by the launcher works independently of GitHub.
 
-use serde::Serialize;
-use serde_json::json;
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::{gateway, host};
 
 /// The repository variable the app reads. One name, one place.
 pub const VAR_NAME: &str = "AIXODIA_RENDEZVOUS";
@@ -29,34 +32,27 @@ pub const VAR_NAME: &str = "AIXODIA_RENDEZVOUS";
 pub const REPO_NAME: &str = "aixodia-pair";
 
 /// What the app learns from the variable.
-#[derive(Debug, Clone, Serialize)]
-pub struct Rendezvous {
-    /// The LAN address the engine answers on, e.g. `http://172.16.0.2:8787`.
-    pub base: String,
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rendezvous {
+    /// The LAN or tunnel address the engine answers on.
+    base: String,
     /// The engine's instance name, so a phone that remembers one machine can
     /// tell it from another.
-    pub engine: String,
-    /// The pairing path with its code, or empty when no live code exists.
-    pub pair: String,
-    /// Unix seconds after which `pair` is worthless.
-    pub expires: i64,
-    /// Unix seconds this row was written.
-    pub updated_at: i64,
+    engine: String,
 }
 
 impl Rendezvous {
-    /// The JSON the variable holds. A flat object so a hand-written value is
-    /// still readable.
-    pub fn to_json(&self) -> String {
-        json!({
-            "base": self.base,
-            "engine": self.engine,
-            "pair": self.pair,
-            "expires": self.expires,
-            "updated_at": self.updated_at,
-        })
-        .to_string()
+    /// Formatting differences are immaterial, but an old value with pairing
+    /// fields must be replaced once even if its address is already correct.
+    fn matches(&self, raw: &str) -> bool {
+        serde_json::from_str::<Self>(raw).is_ok_and(|current| current == *self)
     }
+}
+
+pub struct Publication {
+    pub repo: String,
+    pub changed: bool,
 }
 
 /// The repository this install publishes to: `aixodia-pair` under the owner.
@@ -64,14 +60,14 @@ impl Rendezvous {
 /// The owner is the GitHub login `aixodia start` recorded, read without a
 /// network call. `AIXODIA_PAIR_REPO` still overrides the whole `owner/name`
 /// for an install that wants one repository shared by several machines.
-pub fn repo() -> Result<String, String> {
+fn repo() -> Result<String, String> {
     if let Ok(value) = std::env::var("AIXODIA_PAIR_REPO") {
         let value = value.trim().to_string();
         if !value.is_empty() {
             return Ok(value);
         }
     }
-    match crate::host::owner_login() {
+    match host::owner_login() {
         Some(login) => Ok(format!("{login}/{REPO_NAME}")),
         None => Err(
             "no owner is recorded, so there is nobody to publish to; run 'aixodia start' \
@@ -81,24 +77,39 @@ pub fn repo() -> Result<String, String> {
     }
 }
 
-/// Creates `aixodia-pair` as a private repository when it does not exist yet.
-///
-/// A repository that already exists makes `gh repo create` fail with "Name
-/// already exists", which is the success of "the namespace is ready". Private is
-/// the point: the variable is readable by anyone with a token on the repository,
-/// and the collaborators of this repository are exactly the people who may use
-/// this engine.
+/// Checks the repository first rather than attempting a create on every publish.
 fn ensure_repository(repo: &str) -> Result<(), String> {
-    match gh(&[
-        "repo",
-        "create",
-        repo,
-        "--private",
-        "--description",
-        "AIxodia rendezvous: where an app finds its engine (no source)",
-    ]) {
-        Ok(_) => Ok(()),
-        Err(err) if err.contains("already exists") => Ok(()),
+    let endpoint = format!("repos/{repo}");
+    let private = match gh_get(&endpoint, ".private")? {
+        Some(private) => Some(private),
+        None => match gh(&[
+            "repo",
+            "create",
+            repo,
+            "--private",
+            "--description",
+            "AIxodia rendezvous: where an app finds its engine (no source)",
+        ]) {
+            Ok(_) => return Ok(()),
+            // Another engine can create the repository between the GET and
+            // the create. Check that the repository we can see is private.
+            Err(err) if err.contains("already exists") => gh_get(&endpoint, ".private")?,
+            Err(err) => return Err(err),
+        },
+    };
+    match private.as_deref() {
+        Some("true") => Ok(()),
+        Some("false") => Err(format!(
+            "{repo} must be private to publish the engine address"
+        )),
+        _ => Err(format!("cannot verify that {repo} is private")),
+    }
+}
+
+fn gh_get(endpoint: &str, field: &str) -> Result<Option<String>, String> {
+    match gh(&["api", endpoint, "--jq", field]) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.ends_with("(HTTP 404)") => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -108,6 +119,7 @@ fn ensure_repository(repo: &str) -> Result<(), String> {
 fn gh(args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new("gh")
         .args(args)
+        .env("GH_HOST", "github.com")
         .output()
         .map_err(|err| format!("cannot run gh: {err}"))?;
     if output.status.success() {
@@ -122,27 +134,103 @@ fn gh(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Writes the rendezvous into the repository variable.
-///
-/// This is called by `aixodia start` once the engine is up: the browser the
-/// launcher would have told to pair by hand is not there, and a phone signed in
-/// with the same account is. The repository is created on the first publish and
-/// the variable is set over it every time — `gh variable set` creates a variable
-/// that is absent and replaces one that is present, which is the whole of the
-/// publish policy.
-pub fn publish(rendezvous: &Rendezvous) -> Result<(), String> {
+/// Checks GitHub once and writes the pointer if it is missing or different.
+pub fn publish(
+    engine: &str,
+    tunnel_base: impl FnOnce() -> Option<String>,
+) -> Result<Publication, String> {
     let repo = repo()?;
+    // A manual publish and the running keeper share this state directory.
+    // Serialize the read and write, and sample the address only after we get
+    // the lock, so simultaneous starts do not publish the same pointer twice.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(aixodia_state::path("rendezvous.lock"))
+        .map_err(|err| format!("cannot open rendezvous lock: {err}"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!(
+            "cannot lock rendezvous: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let base = tunnel_base()
+        .or_else(|| host::lan_base(host::PORT))
+        .ok_or("this machine has no LAN address and no tunnel is up")?;
+    let pointer = Rendezvous {
+        base,
+        engine: engine.to_string(),
+    };
     ensure_repository(&repo)?;
-    gh(&[
-        "variable",
-        "set",
-        VAR_NAME,
-        "--repo",
-        &repo,
-        "--body",
-        &rendezvous.to_json(),
-    ])
-    .map(|_| ())
+    let endpoint = format!("repos/{repo}/actions/variables/{VAR_NAME}");
+    let current = gh_get(&endpoint, ".value")?;
+    if current.as_deref().is_some_and(|raw| pointer.matches(raw)) {
+        return Ok(Publication {
+            repo,
+            changed: false,
+        });
+    }
+
+    let value = serde_json::to_string(&pointer).map_err(|err| err.to_string())?;
+    if current.is_some() {
+        // The GET already told us the variable exists. PATCH directly instead
+        // of letting `gh variable set` attempt a create that would get a 409.
+        gh(&[
+            "api",
+            &endpoint,
+            "--method",
+            "PATCH",
+            "-f",
+            &format!("value={value}"),
+        ])?;
+    } else {
+        gh(&[
+            "variable", "set", VAR_NAME, "--repo", &repo, "--body", &value,
+        ])?;
+    }
+    Ok(Publication {
+        repo,
+        changed: true,
+    })
+}
+
+/// Publishes once at boot, then wakes only when the gateway reports an address.
+pub async fn watch_gateway(
+    mut address: watch::Receiver<gateway::Address>,
+    engine: String,
+    cancel: CancellationToken,
+) {
+    while !cancel.is_cancelled() {
+        // Mark the current version seen. If the address changes during the
+        // GitHub call, the watch receiver wakes immediately for the new one.
+        drop(address.borrow_and_update());
+        let latest = address.clone();
+        let engine = engine.clone();
+        let publish = tokio::task::spawn_blocking(move || {
+            publish(&engine, || match &*latest.borrow() {
+                gateway::Address::Tunnel(url) => Some(url.clone()),
+                gateway::Address::Lan | gateway::Address::Starting => None,
+            })
+        });
+        match publish.await {
+            Ok(Ok(result)) if result.changed => {
+                tracing::info!(repo = %result.repo, "rendezvous: engine address published");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!("rendezvous: {err}"),
+            Err(err) => tracing::warn!("rendezvous: {err}"),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            changed = address.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,19 +238,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_payload_names_the_address_and_the_code() {
-        let rendezvous = Rendezvous {
+    fn only_a_missing_or_different_pointer_needs_writing() {
+        let pointer = Rendezvous {
             base: "http://172.16.0.2:8787".into(),
             engine: "m-63887f74".into(),
-            pair: "/auth/connect?code=abc".into(),
-            expires: 100,
-            updated_at: 50,
         };
-        let json: serde_json::Value = serde_json::from_str(&rendezvous.to_json()).unwrap();
-        assert_eq!(json["base"], "http://172.16.0.2:8787");
-        assert_eq!(json["pair"], "/auth/connect?code=abc");
-        assert_eq!(json["expires"], 100);
-        assert_eq!(json["updated_at"], 50);
+        assert_eq!(
+            serde_json::to_value(&pointer).unwrap(),
+            serde_json::json!({"base": "http://172.16.0.2:8787", "engine": "m-63887f74"})
+        );
+        assert!(pointer.matches(r#"{ "engine": "m-63887f74", "base": "http://172.16.0.2:8787" }"#));
+        assert!(!pointer.matches(r#"{"base":"http://172.16.0.3:8787","engine":"m-63887f74"}"#));
+        assert!(!pointer.matches(r#"{"base":"http://172.16.0.2:8787","engine":"other"}"#));
+        assert!(!pointer.matches(r#"{"base":"http://172.16.0.2:8787","engine":"m-63887f74","pair":"","expires":0,"updated_at":50}"#));
     }
 
     /// The repository is found under the account that signed in, so two people

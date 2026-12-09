@@ -18,16 +18,16 @@
 
 - **repo ต่อบัญชี**: ไม่มี repo กลาง — engine เขียน `AIXODIA_RENDEZVOUS` ลง `<owner>/aixodia-pair`
   โดย `owner` คือ login ใน `owner.json`; ถ้ายังไม่มี repo จะสร้างเป็น private ให้อัตโนมัติ
-  (422 = มีอยู่แล้ว) คนละคนที่ติดตั้งจึงไม่เห็น/ไม่เขียนทับกัน
+  และตรวจว่า repo เดิมเป็น private คนละคนที่ติดตั้งจึงไม่เห็น/ไม่เขียนทับกัน
 - **ไม่มี `aixodia pair` แล้ว**: `aixodia start` ทำครบในคำสั่งเดียว — check update (ติดตั้งถ้ามีใหม่
   และ engine ยังไม่รัน) → ตรวจ/ติดตั้ง gh → `gh auth login --scopes repo` ถ้ายังไม่มี `repo` scope
-  → บันทึก owner → mint `pair.code` อายุ 5 นาที → engine boot → republish address+code ครั้งแรกแบบรอผล
-  แล้วทุก 5 นาที (`src/rendezvous.rs`)
-- **publish ผ่าน gh CLI** (`gh repo create --private`, `gh variable set`) ไม่ยิง HTTP เอง
-- **engine**: `aixodia-engine publish` (เดิม `pair`) สำหรับ `start` ครั้งที่สองบน engine ที่รันอยู่
+  → บันทึก owner → mint `pair.code` อายุ 5 นาทีสำหรับลิงก์เบราว์เซอร์ → engine boot และตรวจ pointer
+- **GitHub เก็บแค่ `base` กับ `engine`**: อ่านผ่าน `gh` ตอน boot, ตอน gateway เปลี่ยน address
+  หรือเมื่อสั่ง `aixodia publish` / `aixodia start` ซ้ำ เขียนเมื่อยังไม่มีค่าหรือค่าเปลี่ยนเท่านั้น
+  ค่าเดิมที่มี `pair`, `expires` และ `updated_at` จะถูกแทนที่ครั้งเดียว; ไม่มีงานทุก 5 นาที
 - **app**: `findEngine()` ถาม `GET /user` เอา login ก่อน แล้วอ่าน `<login>/aixodia-pair` —
-  address จึงชี้ไป repo ของคนอื่นไม่ได้; เก็บ GitHub token แบบเข้ารหัสไว้ ใช้ renew session เงียบ ๆ
-  ตอนเปิดแอปถ้า session หมด/ย้าย LAN ไม่ต้อง login ใหม่
+  ครั้งเดียวต่อการค้นหา; ตอนเชื่อมต่อปกติใช้ URL ที่บันทึกไว้ ถ้า Quick Tunnel เปลี่ยน URL
+  ต้องค้นหาอีกครั้งจากหน้า sign-in
 - **app**: หน้า sign-in เป็นด่านแรกของแอป (`MainActivity`) ไม่ได้ซ่อนอยู่ในหน้า chat แล้ว;
   "signed in" ต้องมีทั้ง session และ engine ที่ค้นพบจาก rendezvous (`engine_discovered`) —
   เครื่องที่ยังมี cookie จาก gateway เก่าจะถูกบังคับให้ sign-in ใหม่ ไม่เห็น engine list เก่า
@@ -37,7 +37,7 @@
   แล้วเทียบกับ allowlist ตอบกลับเป็น session cookie value ของตัว engine เอง
 - **app**: `data/remote/GitHubLogin.kt` แทน `DeviceFlow` (ลบ Worker auth ออก)
   GitHub device flow → อ่าน rendezvous variable → `POST /auth/token` → เก็บ session
-- `aixodia-engine publish` รันก่อน tokio runtime เพราะ blocking reqwest/gh drop ใน async panic
+- `aixodia-engine publish` เป็นคำสั่งครั้งเดียวผ่าน `gh` ไม่ต้องเปิด server runtime
 - `AIXODIA_PAIR_REPO` override เป็น `owner/name` ทั้งก้อนได้ (ทีมที่ใช้หลายเครื่องร่วมกัน); ไม่มี gh ก็ยัง pair ด้วยลิงก์มือได้
 
 ---
@@ -55,7 +55,7 @@
 - **ไฟล์**: `<state>/gateway.json` (mode + token ของ named, mode 600) และ `<state>/gateway.url`
   (address ที่ cloudflared พิมพ์ล่าสุด) — engine เป็นเจ้าของ cloudflared แต่ผู้เดียว
 - **engine**: `src/gateway.rs` เปิด cloudflared, รอ address + `Registered tunnel connection`,
-  เขียน `gateway.url`, แล้ว rendezvous publisher ส่ง address นั้นทันทีที่เปลี่ยน (ไม่รอรอบ 5 นาที);
+  เขียน `gateway.url` แล้วตรวจ pointer เมื่อมี address ใหม่หรือ fallback ไป LAN;
   cloudflared ตาย = restart เอง, engine ถูก `execve` update = reap ตัวเก่าด้วย `cloudflared.pid`
 - **SIGHUP**: `aixodia gateway ...` เขียนไฟล์แล้วส่ง HUP ให้ engine ที่รันอยู่ reload mode
   โดยไม่ต้อง restart (ไม่ตัด terminal/session)
