@@ -192,7 +192,10 @@ pub fn publish(
     let endpoint = format!("repos/{repo}/actions/variables/{VAR_NAME}");
     let current = gh_get(&endpoint, ".value")?;
     let set = merged(current.as_deref(), own);
-    if current.as_deref().is_some_and(|raw| parse_entries(raw) == set.engines) {
+    if current
+        .as_deref()
+        .is_some_and(|raw| parse_entries(raw) == set.engines)
+    {
         return Ok(Publication {
             repo,
             changed: false,
@@ -304,7 +307,10 @@ mod tests {
     #[test]
     fn a_legacy_single_pointer_migrates_into_the_list() {
         let legacy = r#"{"base":"http://172.16.0.2:8787","engine":"m-aaaa"}"#;
-        assert_eq!(parse_entries(legacy), vec![entry("http://172.16.0.2:8787", "m-aaaa")]);
+        assert_eq!(
+            parse_entries(legacy),
+            vec![entry("http://172.16.0.2:8787", "m-aaaa")]
+        );
         assert_eq!(
             merged(Some(legacy), entry("http://172.16.0.3:8787", "m-bbbb")).engines,
             vec![
@@ -313,7 +319,12 @@ mod tests {
             ]
         );
         assert_eq!(parse_entries("not json"), Vec::<Rendezvous>::new());
-        assert_eq!(merged(None, entry("http://172.16.0.3:8787", "m-bbbb")).engines.len(), 1);
+        assert_eq!(
+            merged(None, entry("http://172.16.0.3:8787", "m-bbbb"))
+                .engines
+                .len(),
+            1
+        );
     }
 
     /// The repository is found under the account that signed in, so two people
