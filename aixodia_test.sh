@@ -204,6 +204,18 @@ else
   fail "a loader error is not explained (output=$(tr '\n' ' ' < "$out_file"))"
 fi
 
+# Bare is not start: typing the command alone must not bring an engine up by
+# accident — `aixodia start` is the only spelling that starts one.
+setup
+bin="$fakebin/aixodia-engine"
+make_engine "$bin"
+out=$(run_launcher 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "usage: aixodia <command>" && [ ! -e "$home/pid" ]; then
+  pass "bare aixodia prints usage and starts nothing"
+else
+  fail "bare aixodia did not just print usage (rc=$rc, pid_file=$(cat "$home/pid" 2>/dev/null), output=$(printf '%s' "$out" | head -c 200))"
+fi
+
 # No Cloudflare token is required any more: the engine starts, and the owner is
 # recorded from `gh` so a pairing link has someone to let in.
 setup

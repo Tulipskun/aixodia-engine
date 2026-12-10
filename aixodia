@@ -975,8 +975,9 @@ State, pid file (aixodia.pid) and log (engine.log) live in AIXODIA_HOME, by defa
 USAGE
 }
 
-case "${1:-start}" in
-  ''|start|run|up) cmd_start ;;
+case "${1:-}" in
+  '') usage ;;
+  start|run|up) cmd_start ;;
   status) cmd_status ;;
   logs) cmd_logs "${2:-40}" ;;
   stop) cmd_stop ;;
