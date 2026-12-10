@@ -31,8 +31,8 @@ pub const VAR_NAME: &str = "AIXODIA_RENDEZVOUS";
 /// The repository name, under whichever account publishes.
 pub const REPO_NAME: &str = "aixodia-pair";
 
-/// What the app learns from the variable.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One engine's entry in the published list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rendezvous {
     /// The LAN or tunnel address the engine answers on.
@@ -42,12 +42,37 @@ struct Rendezvous {
     engine: String,
 }
 
-impl Rendezvous {
-    /// Formatting differences are immaterial, but an old value with pairing
-    /// fields must be replaced once even if its address is already correct.
-    fn matches(&self, raw: &str) -> bool {
-        serde_json::from_str::<Self>(raw).is_ok_and(|current| current == *self)
+/// Everything the variable holds: every engine that ever published, one entry
+/// each. Several machines under one account share the single variable, so a
+/// publish is a read-modify-write that keeps the other entries and replaces
+/// only its own — writing just itself would make the last machine to boot
+/// the only one a phone can find.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RendezvousSet {
+    engines: Vec<Rendezvous>,
+}
+
+/// The entries a stored value describes. The old single-pointer shape parses
+/// as a one-engine list, so a fleet mid-upgrade migrates instead of losing
+/// the machines that have not updated yet; anything unparseable is no entries.
+fn parse_entries(raw: &str) -> Vec<Rendezvous> {
+    if let Ok(set) = serde_json::from_str::<RendezvousSet>(raw) {
+        return set.engines;
     }
+    serde_json::from_str::<Rendezvous>(raw)
+        .map(|single| vec![single])
+        .unwrap_or_default()
+}
+
+/// The set to store for one engine's publish: everyone else's entries kept,
+/// this machine's entry replaced by name, ordered by name so an unchanged
+/// fleet compares equal and publishes write nothing.
+fn merged(current: Option<&str>, own: Rendezvous) -> RendezvousSet {
+    let mut engines: Vec<Rendezvous> = current.map(parse_entries).unwrap_or_default();
+    engines.retain(|entry| entry.engine != own.engine);
+    engines.push(own);
+    engines.sort_by(|a, b| a.engine.cmp(&b.engine));
+    RendezvousSet { engines }
 }
 
 pub struct Publication {
@@ -159,21 +184,22 @@ pub fn publish(
     let base = tunnel_base()
         .or_else(|| host::lan_base(host::PORT))
         .ok_or("this machine has no LAN address and no tunnel is up")?;
-    let pointer = Rendezvous {
+    let own = Rendezvous {
         base,
         engine: engine.to_string(),
     };
     ensure_repository(&repo)?;
     let endpoint = format!("repos/{repo}/actions/variables/{VAR_NAME}");
     let current = gh_get(&endpoint, ".value")?;
-    if current.as_deref().is_some_and(|raw| pointer.matches(raw)) {
+    let set = merged(current.as_deref(), own);
+    if current.as_deref().is_some_and(|raw| parse_entries(raw) == set.engines) {
         return Ok(Publication {
             repo,
             changed: false,
         });
     }
 
-    let value = serde_json::to_string(&pointer).map_err(|err| err.to_string())?;
+    let value = serde_json::to_string(&set).map_err(|err| err.to_string())?;
     if current.is_some() {
         // The GET already told us the variable exists. PATCH directly instead
         // of letting `gh variable set` attempt a create that would get a 409.
@@ -237,20 +263,57 @@ pub async fn watch_gateway(
 mod tests {
     use super::*;
 
+    fn entry(base: &str, engine: &str) -> Rendezvous {
+        Rendezvous {
+            base: base.into(),
+            engine: engine.into(),
+        }
+    }
+
     #[test]
-    fn only_a_missing_or_different_pointer_needs_writing() {
-        let pointer = Rendezvous {
-            base: "http://172.16.0.2:8787".into(),
-            engine: "m-63887f74".into(),
+    fn the_published_value_lists_every_engine() {
+        let set = RendezvousSet {
+            engines: vec![entry("http://172.16.0.2:8787", "m-63887f74")],
         };
         assert_eq!(
-            serde_json::to_value(&pointer).unwrap(),
-            serde_json::json!({"base": "http://172.16.0.2:8787", "engine": "m-63887f74"})
+            serde_json::to_value(&set).unwrap(),
+            serde_json::json!({"engines": [{"base": "http://172.16.0.2:8787", "engine": "m-63887f74"}]})
         );
-        assert!(pointer.matches(r#"{ "engine": "m-63887f74", "base": "http://172.16.0.2:8787" }"#));
-        assert!(!pointer.matches(r#"{"base":"http://172.16.0.3:8787","engine":"m-63887f74"}"#));
-        assert!(!pointer.matches(r#"{"base":"http://172.16.0.2:8787","engine":"other"}"#));
-        assert!(!pointer.matches(r#"{"base":"http://172.16.0.2:8787","engine":"m-63887f74","pair":"","expires":0,"updated_at":50}"#));
+    }
+
+    #[test]
+    fn publishing_keeps_other_engines_and_replaces_its_own() {
+        let current = r#"{"engines":[{"base":"http://172.16.0.2:8787","engine":"m-aaaa"},{"base":"http://172.16.0.3:8787","engine":"m-bbbb"}]}"#;
+        assert_eq!(
+            merged(Some(current), entry("http://172.16.0.9:8787", "m-bbbb")).engines,
+            vec![
+                entry("http://172.16.0.2:8787", "m-aaaa"),
+                entry("http://172.16.0.9:8787", "m-bbbb"),
+            ]
+        );
+        assert_eq!(
+            merged(Some(current), entry("http://172.16.0.4:8787", "m-cccc")).engines,
+            vec![
+                entry("http://172.16.0.2:8787", "m-aaaa"),
+                entry("http://172.16.0.3:8787", "m-bbbb"),
+                entry("http://172.16.0.4:8787", "m-cccc"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_legacy_single_pointer_migrates_into_the_list() {
+        let legacy = r#"{"base":"http://172.16.0.2:8787","engine":"m-aaaa"}"#;
+        assert_eq!(parse_entries(legacy), vec![entry("http://172.16.0.2:8787", "m-aaaa")]);
+        assert_eq!(
+            merged(Some(legacy), entry("http://172.16.0.3:8787", "m-bbbb")).engines,
+            vec![
+                entry("http://172.16.0.2:8787", "m-aaaa"),
+                entry("http://172.16.0.3:8787", "m-bbbb"),
+            ]
+        );
+        assert_eq!(parse_entries("not json"), Vec::<Rendezvous>::new());
+        assert_eq!(merged(None, entry("http://172.16.0.3:8787", "m-bbbb")).engines.len(), 1);
     }
 
     /// The repository is found under the account that signed in, so two people
