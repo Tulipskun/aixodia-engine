@@ -14,6 +14,12 @@
 //! That keeps one source of truth for the address — the tunnel itself — instead
 //! of a launcher and an engine each believing their own copy.
 //!
+//! A tunnel is watched past its start: the keeper restarts cloudflared when the
+//! process exits, and also when the process lives on with no working edge
+//! connection. The second case is the one that strands a phone: the hostname
+//! stops answering while cloudflared is still running, so a new address is
+//! never published. cloudflared's own `/ready` endpoint tells the difference.
+//!
 //! Nothing about the engine's own guard changes: a tunnel carries the same
 //! bytes to the same listener, and a caller still has to hold the owner's
 //! session. A tunnel is an address, not a second way in.
@@ -23,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -70,6 +76,14 @@ const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// How long a tunnel left by a previous process image gets to leave after
 /// SIGTERM before it is killed outright.
 const STALE_REAP_WAIT: Duration = Duration::from_millis(1500);
+
+/// How often the keeper asks a live tunnel whether it still has an edge.
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a tunnel that was once connected may stay unready before the keeper
+/// replaces it. cloudflared retries an edge on its own, so a brief drop is not
+/// worth a new hostname.
+const WATCHDOG_GRACE: Duration = Duration::from_secs(60);
 
 /// Which kind of address the engine publishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +318,10 @@ async fn keep(base: watch::Sender<Address>, cancel: CancellationToken) {
                         tracing::warn!("gateway: cloudflared exited; restarting");
                         false
                     }
+                    unhealthy = stale_edge(&tunnel) => {
+                        tracing::warn!("gateway: cloudflared lost its edge connection ({unhealthy}); restarting");
+                        false
+                    }
                 };
                 shutdown(&tunnel).await;
                 clear_url();
@@ -370,6 +388,9 @@ struct Tunnel {
     /// The cloudflared process. Recorded so the next process image can end a
     /// tunnel that an `execve` update left running.
     pid: Option<u32>,
+    /// The loopback port cloudflared serves its `/ready` status on. Learned
+    /// from the process output, which can arrive after the tunnel registers.
+    metrics: watch::Receiver<Option<u16>>,
     done: watch::Receiver<bool>,
     kill: watch::Sender<bool>,
 }
@@ -458,6 +479,7 @@ async fn start_tunnel(
         .ok_or_else(|| anyhow!("cloudflared: no stderr pipe"))?;
 
     let (ready_tx, ready_rx) = oneshot::channel::<String>();
+    let (metrics_tx, metrics_rx) = watch::channel::<Option<u16>>(None);
     tokio::spawn(async move {
         let mut lines = BufReader::with_capacity(64 * 1024, stderr).lines();
         let mut printed: Option<String> = None;
@@ -465,6 +487,9 @@ async fn start_tunnel(
         while let Ok(Some(line)) = lines.next_line().await {
             if printed.is_none() {
                 printed = quick_url(&line);
+            }
+            if let Some(port) = metrics_port(&line) {
+                let _ = metrics_tx.send(Some(port));
             }
             if !line.contains(REGISTERED_LINE) {
                 continue;
@@ -520,9 +545,85 @@ async fn start_tunnel(
     Ok(Tunnel {
         url,
         pid,
+        metrics: metrics_rx,
         done: done_rx,
         kill: kill_tx,
     })
+}
+
+/// Resolves when the tunnel process is alive but has had no working edge for
+/// longer than `WATCHDOG_GRACE`.
+///
+/// cloudflared itself keeps retrying an edge, so a short outage heals without a
+/// new hostname. Only a sustained loss justifies a restart: the address cannot
+/// recover, and the phone needs a new one published.
+async fn stale_edge(tunnel: &Tunnel) -> &'static str {
+    let mut metrics = tunnel.metrics.clone();
+    // The metrics line can print before or after registration, so wait for it
+    // instead of giving up on a port that has not been announced yet.
+    let port = loop {
+        if let Some(port) = *metrics.borrow_and_update() {
+            break port;
+        }
+        if metrics.changed().await.is_err() {
+            // The reporter stopped without naming a port (the process is gone);
+            // the `done` arm handles that, so park here rather than restart on
+            // a port nobody can probe.
+            return std::future::pending().await;
+        }
+    };
+    let mut unhealthy_since: Option<Instant> = None;
+    loop {
+        if tunnel_ready(port).await {
+            unhealthy_since = None;
+        } else {
+            let since = *unhealthy_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WATCHDOG_GRACE {
+                return "no edge for over a minute";
+            }
+        }
+        tokio::time::sleep(WATCHDOG_INTERVAL).await;
+    }
+}
+
+/// A minimal HTTP/1.1 GET against cloudflared's loopback `/ready` endpoint.
+///
+/// A 200 means an edge connection is live. Anything else — a 503 body, a
+/// refused connect, a timeout — means the tunnel is not carrying this engine.
+async fn tunnel_ready(port: u16) -> bool {
+    let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(2), connect).await else {
+        return false;
+    };
+    let request = b"GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if tokio::time::timeout(Duration::from_secs(2), stream.write_all(request))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut response = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response));
+    if read.await.is_err() {
+        return false;
+    }
+    let status = String::from_utf8_lossy(&response);
+    status
+        .lines()
+        .next()
+        .is_some_and(|line| line.split_whitespace().nth(1) == Some("200"))
+}
+
+/// The loopback port cloudflared says it serves `/ready` on, if this line says.
+///
+/// cloudflared prints `Starting metrics server on 127.0.0.1:32889/metrics`. The
+/// keeper asks that port whether the tunnel still has an edge connection, which
+/// catches a process that lives on after its connection is gone.
+fn metrics_port(line: &str) -> Option<u16> {
+    let rest = line.split_once("Starting metrics server on")?.1.trim();
+    let address = rest.split(&['/', ' '][..]).next()?.trim();
+    let (_, port) = address.rsplit_once(':')?;
+    port.parse().ok()
 }
 
 /// The `trycloudflare.com` address in one line of cloudflared output.
@@ -735,6 +836,51 @@ mod tests {
         );
         let cancel = CancellationToken::new();
         assert!(start_tunnel(&path, &Mode::Quick, cancel).await.is_err());
+    }
+
+    #[test]
+    fn the_metrics_port_is_read_from_the_line_cloudflared_prints() {
+        assert_eq!(
+            metrics_port("INF Starting metrics server on 127.0.0.1:32889/metrics"),
+            Some(32889)
+        );
+        assert_eq!(
+            metrics_port("INF Starting metrics server on [::1]:45000/metrics"),
+            Some(45000)
+        );
+        assert_eq!(metrics_port("INF Registered tunnel connection"), None);
+        assert_eq!(metrics_port("Starting metrics server on nonsense"), None);
+    }
+
+    #[tokio::test]
+    async fn a_live_ready_endpoint_reads_healthy_and_a_dead_one_does_not() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind a stand-in");
+        let port = listener.local_addr().expect("addr").port();
+        let serve = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        assert!(tunnel_ready(port).await);
+        assert!(tunnel_ready(port).await);
+        serve.abort();
+
+        // Nothing listens on a closed port, so `/ready` must not read healthy.
+        let closed = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        assert!(!tunnel_ready(closed).await);
     }
 
     #[test]
