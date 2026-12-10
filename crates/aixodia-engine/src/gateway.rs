@@ -558,6 +558,12 @@ async fn start_tunnel(
 /// new hostname. Only a sustained loss justifies a restart: the address cannot
 /// recover, and the phone needs a new one published.
 async fn stale_edge(tunnel: &Tunnel) -> &'static str {
+    stale_edge_within(tunnel, WATCHDOG_GRACE, WATCHDOG_INTERVAL).await
+}
+
+/// [`stale_edge`] with an explicit grace and poll interval, so a test can watch
+/// the whole decision in milliseconds instead of a minute.
+async fn stale_edge_within(tunnel: &Tunnel, grace: Duration, interval: Duration) -> &'static str {
     let mut metrics = tunnel.metrics.clone();
     // The metrics line can print before or after registration, so wait for it
     // instead of giving up on a port that has not been announced yet.
@@ -578,11 +584,11 @@ async fn stale_edge(tunnel: &Tunnel) -> &'static str {
             unhealthy_since = None;
         } else {
             let since = *unhealthy_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= WATCHDOG_GRACE {
+            if since.elapsed() >= grace {
                 return "no edge for over a minute";
             }
         }
-        tokio::time::sleep(WATCHDOG_INTERVAL).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -836,6 +842,76 @@ mod tests {
         );
         let cancel = CancellationToken::new();
         assert!(start_tunnel(&path, &Mode::Quick, cancel).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_keeps_failing_ready_becomes_stale_after_the_grace() {
+        // A port nobody listens on is the shape of a live process with no edge.
+        let closed = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let (kill_tx, _kill_rx) = watch::channel(false);
+        let (metrics_tx, metrics_rx) = watch::channel(Some(closed));
+        let (_done_tx, done_rx) = watch::channel(false);
+        let tunnel = Tunnel {
+            url: "https://gone.trycloudflare.com".to_string(),
+            pid: None,
+            metrics: metrics_rx,
+            done: done_rx,
+            kill: kill_tx,
+        };
+        let verdict = stale_edge_within(
+            &tunnel,
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(verdict, "no edge for over a minute");
+        drop(metrics_tx);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_with_a_live_edge_is_not_restarted() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let serve = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let (kill_tx, _kill_rx) = watch::channel(false);
+        let (_metrics_tx, metrics_rx) = watch::channel(Some(port));
+        let (_done_tx, done_rx) = watch::channel(false);
+        let tunnel = Tunnel {
+            url: "https://live.trycloudflare.com".to_string(),
+            pid: None,
+            metrics: metrics_rx,
+            done: done_rx,
+            kill: kill_tx,
+        };
+        let watched = stale_edge_within(
+            &tunnel,
+            Duration::from_millis(60),
+            Duration::from_millis(15),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), watched)
+                .await
+                .is_err(),
+            "a healthy edge must never trigger a restart"
+        );
+        serve.abort();
     }
 
     #[test]
