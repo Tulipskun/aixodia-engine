@@ -106,6 +106,110 @@ else
   fail "cloudflared url for $want: $(tr '\n' ' ' < "$record")"
 fi
 
+# --- the install starts the engine, rather than leaving two files on disk ---
+prefix=$(mktemp -d)
+fakecurl=$(mktemp -d)
+startrec=$(mktemp)
+cat > "$fakecurl/curl" <<'FAKE'
+#!/usr/bin/env bash
+# stand-in curl: writes a recording launcher for aixodia, a dummy binary for
+# everything else, so the install's own `start` call can be observed.
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[ -n "$out" ] || exit 0
+case "$url" in
+  */aixodia) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$RECORD"\n' > "$out" ;;
+  *) printf 'x\n' > "$out" ;;
+esac
+FAKE
+chmod +x "$fakecurl/curl"
+testbin="$(test_path "$fakecurl")"
+PATH="$testbin" RECORD="$startrec" bash "$HERE/install.sh" "$prefix" >/dev/null 2>&1
+if grep -q "^start" "$startrec" 2>/dev/null; then
+  pass "the install starts the engine it installed"
+else
+  fail "install did not call start (record: $(tr '\n' ' ' < "$startrec" 2>/dev/null))"
+fi
+
+# A start that fails must not fail the install: the files are already in place,
+# and the host may simply have no gh or a busy port.
+prefix=$(mktemp -d)
+fakecurl=$(mktemp -d)
+cat > "$fakecurl/curl" <<'FAKE'
+#!/usr/bin/env bash
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[ -n "$out" ] || exit 0
+case "$url" in
+  */aixodia) printf '#!/bin/sh\nexit 1\n' > "$out" ;;
+  *) printf 'x\n' > "$out" ;;
+esac
+FAKE
+chmod +x "$fakecurl/curl"
+testbin="$(test_path "$fakecurl")"
+out=$(PATH="$testbin" bash "$HERE/install.sh" "$prefix" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "did not start"; then
+  pass "a failed start is reported without failing the install"
+else
+  fail "failed start handling (rc=$rc, out=$out)"
+fi
+
+# --- a non-root install makes ~/.local/bin reachable ---------------------
+# That directory is not on PATH on a bare image, so an install that stops at the
+# files leaves every command needing its full path — and leaves cron and systemd,
+# which read no shell configuration, told the engine binary is missing.
+fakehome=$(mktemp -d)
+prefix="$fakehome/.local/bin"
+fakecurl=$(mktemp -d)
+cat > "$fakecurl/curl" <<'FAKE'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf 'x\n' > "$out"
+FAKE
+chmod +x "$fakecurl/curl"
+testbin="$(test_path "$fakecurl")"
+PATH="$testbin" HOME="$fakehome" bash "$HERE/install.sh" "$prefix" >/dev/null 2>&1
+if grep -qF "export PATH=\"$prefix:\$PATH\"" "$fakehome/.bashrc" 2>/dev/null &&
+  grep -qF "export PATH=\"$prefix:\$PATH\"" "$fakehome/.profile" 2>/dev/null; then
+  pass "the default prefix is added to PATH for the next shell"
+else
+  fail "PATH line missing from the fake home's shell files"
+fi
+# Running it again must not stack the line.
+PATH="$testbin" HOME="$fakehome" bash "$HERE/install.sh" "$prefix" >/dev/null 2>&1
+if [ "$(grep -cF "export PATH=\"$prefix:\$PATH\"" "$fakehome/.bashrc")" -eq 1 ]; then
+  pass "reinstalling does not duplicate the PATH line"
+else
+  fail "PATH line duplicated by a second install"
+fi
+# A prefix chosen by the operator is not theirs to edit.
+otherprefix=$(mktemp -d)
+PATH="$testbin" HOME="$fakehome" bash "$HERE/install.sh" "$otherprefix" >/dev/null 2>&1
+if grep -qF "$otherprefix" "$fakehome/.bashrc" 2>/dev/null; then
+  fail "a custom prefix was written into PATH"
+else
+  pass "a custom prefix leaves PATH alone"
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
   echo "all installer tests passed"

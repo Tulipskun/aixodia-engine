@@ -10,6 +10,13 @@
 #   aixodia-engine  the engine binary (it serves this machine's LAN address)
 #   aixodia         the detached launcher (start / stop / status / logs / gateway)
 #
+# ...and starts the engine when the install finishes, so the machine is serving
+# without a second command. `aixodia start` stays the way to do it by hand, and
+# running it again is not a second engine: it reports the one already up.
+#
+# A non-root install also puts ~/.local/bin on PATH for the next login shell,
+# because that directory is not there on a bare image.
+#
 # Nothing here needs a Cloudflare account. The person who may use the engine is
 # the GitHub account `gh` is signed in as; `aixodia start` records it once and
 # prints a one-time link for a browser on the same network.
@@ -17,9 +24,10 @@
 # cloudflared is also fetched when the machine has none: a LAN install never
 # uses it, but `aixodia gateway quick|named` does.
 #
-# Updating is the same command again: it replaces the files and stops there.
-# A running engine picks the new build up in place with `aixodia update`, which
-# signals it to exec itself (same pid, session intact).
+# Updating is the same command again: it replaces the files, and a running
+# engine picks the new build up in place with `aixodia update`, which signals it
+# to exec itself (same pid, session intact). With nothing running, the same
+# command starts what it just installed.
 set -euo pipefail
 
 REPO_SLUG="Tulipskun/aixodia-engine"
@@ -38,6 +46,40 @@ fi
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
+
+# ensure_on_path — make the install reachable as plain `aixodia`.
+#
+# A non-root install lands in ~/.local/bin, which a bare Debian image does not
+# have on PATH (it has /usr/local/bin, /usr/bin, /bin). Both files would run,
+# but nothing a reader types would: every command would need its full path, and
+# a cron job or a systemd unit — which inherit no shell configuration at all —
+# would be told the engine binary does not exist. The line is written once into
+# the files a login shell reads.
+#
+# Only the default non-root prefix is added. A prefix given as an argument is the
+# operator's explicit choice (a test tree, /opt/whatever); their PATH is theirs.
+ensure_on_path() {
+  local line f
+  [ "$PREFIX" = "$HOME/.local/bin" ] || return 0
+  case ":$PATH:" in
+    *":$PREFIX:"*) return 0 ;;
+  esac
+  line="export PATH=\"$PREFIX:\$PATH\""
+  local contents
+  for f in "$HOME/.bashrc" "$HOME/.profile"; do
+    # Redirection creates the file, and the read is a bash builtin: a minimal
+    # host is missing touch and even grep, and this must not be what fails.
+    { : >>"$f"; } 2>/dev/null || continue
+    contents=""
+    [ -r "$f" ] && contents="$(<"$f")"
+    case "$contents" in
+      *"$line"*) continue ;;
+    esac
+    printf '\n# aixodia: the launcher and the engine install here\n%s\n' "$line" >>"$f" ||
+      log "could not add $PREFIX to $f"
+  done
+  log "added $PREFIX to PATH for the next login shell"
+}
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
 
@@ -125,11 +167,22 @@ else
   fetch "$CLOUDFLARED_URL" "$PREFIX/cloudflared" || log "cloudflared not installed (optional)"
 fi
 
+ensure_on_path
+
 log "installed: $PREFIX/aixodia-engine $PREFIX/aixodia"
 echo
-echo "Start it with:"
-echo "  aixodia start          # records the GitHub account gh is signed in as"
-echo "  aixodia gateway        # lan, or a quick/named Cloudflare tunnel"
+
+# Start it, so the one-line install leaves an engine running rather than two
+# files on disk: on most hosts this is the only step anyone reads. `start` is
+# safe to run again — with an engine already up it says so and mints a fresh
+# pairing link — and a start that fails is reported without failing the install,
+# because a host with no gh or a busy port still installed correctly.
+if AIXODIA_SKIP_UPDATE=1 "$PREFIX/aixodia" start; then
+  echo
+echo "Next: aixodia gateway      # lan, or a quick/named Cloudflare tunnel"
+else
+  echo "install: the engine did not start; run '$PREFIX/aixodia start' to see why" >&2
+fi
 
 # An unattended host — a chroot with no init, Termux, a container — has nothing
 # to keep the engine up. When the operator is here at install time, this is the

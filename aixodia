@@ -73,8 +73,29 @@ die() {
   exit 1
 }
 
+# engine_path — the engine binary this launcher runs.
+#
+# A non-root install puts both files in ~/.local/bin, which is not on PATH on
+# every host: a bare Debian image has /usr/local/bin, /usr/bin and /bin. PATH is
+# asked first, because an operator who put a newer engine somewhere else meant
+# it; when it has no answer, the copy sitting beside this script is the one this
+# launcher was installed with. Nothing that inherits no shell configuration —
+# `ssh host aixodia status`, cron, a systemd unit — should be told to reinstall
+# a binary that is right there.
 engine_path() {
-  command -v "$ENGINE_BIN" 2>/dev/null || die "engine binary '$ENGINE_BIN' not found — reinstall with the install script"
+  local here
+  if command -v "$ENGINE_BIN" >/dev/null 2>&1; then
+    command -v "$ENGINE_BIN"
+    return 0
+  fi
+  if [ -n "${BASH_SOURCE[0]:-}" ]; then
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+    if [ -n "$here" ] && [ -x "$here/$ENGINE_BIN" ]; then
+      printf '%s\n' "$here/$ENGINE_BIN"
+      return 0
+    fi
+  fi
+  die "engine binary '$ENGINE_BIN' not found — reinstall with the install script"
 }
 
 healthz() {

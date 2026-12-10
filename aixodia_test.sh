@@ -738,6 +738,40 @@ fi
 pid="$(cat "$home/pid" 2>/dev/null || true)"
 [ -n "$pid" ] && stop_engine "$pid"
 
+# A non-root install puts both files in ~/.local/bin, which is not on PATH on a
+# bare image. The launcher must still find the engine it was installed with, or
+# `ssh host aixodia status`, cron and a unit file are all told to reinstall a
+# binary that sits next to the script.
+setup
+# A name no host can already have, so the only copy that can answer is the one
+# beside the launcher: PATH is left exactly as the test process has it, which
+# never contains this binary.
+sibling="ax-only-beside-the-launcher"
+make_resident_engine "$fakebin/$sibling"
+cp "$LAUNCHER" "$fakebin/aixodia"
+chmod +x "$fakebin/aixodia"
+out=$(GH_FAKE_LOGIN=OWNER AIXODIA_HOME="$home/state" AIXODIA_ENGINE_BIN="$sibling" \
+  AIXODIA_LOCAL_URL="file://$home/hz" AIXODIA_START_WAIT=3 AIXODIA_SKIP_UPDATE=1 \
+  ENGINE_PID_FILE="$home/pid" ENGINE_HEALTH_FILE="$home/hz/healthz" \
+  ENGINE_CWD_FILE="$home/cwd" ENGINE_HOME_FILE="$home/engine-home" \
+  ENGINE_ENV_FILE="$home/engine-env" ENGINE_STOP_FILE="$home/stopped" \
+  bash "$fakebin/aixodia" start 2>&1)
+rc=$?
+# The stub is a shell script, so the launcher's /proc check never says it is an
+# engine; what this pins is only that the binary was found and launched instead
+# of the launcher dying on "not found".
+if printf '%s' "$out" | grep -q "starting in the background" &&
+  ! printf '%s' "$out" | grep -q "engine binary"; then
+  pass "the engine beside the launcher is found without PATH"
+else
+  fail "sibling engine resolution (rc=$rc, output=$(tr '\n' ' ' <<<"$out"))"
+fi
+pid="$(cat "$home/pid" 2>/dev/null || true)"
+if [ -n "$pid" ]; then
+  kill "$pid" 2>/dev/null || true
+  wait_gone "$pid" >/dev/null 2>&1 || fail "the sibling stub outlived the test"
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
   echo "all launcher tests passed"
