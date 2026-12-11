@@ -665,9 +665,18 @@ fn text_width(text: &str, scale: i32) -> i32 {
     text.chars().count() as i32 * 8 * scale
 }
 
-fn draw_centered(px: &mut [u32], w: u32, cy: i32, scale: i32, color: u32, text: &str) {
-    let x = (w as i32 - text_width(text, scale)) / 2;
-    draw_text(px, w, x, cy, scale, color, text);
+fn draw_centered_in_rect(
+    px: &mut [u32],
+    w: u32,
+    rect: (i32, i32, i32, i32),
+    scale: i32,
+    color: u32,
+    text: &str,
+) {
+    let (rx, ry, rw, rh) = rect;
+    let x = rx + (rw - text_width(text, scale)) / 2;
+    let y = ry + (rh - 8 * scale) / 2;
+    draw_text(px, w, x, y, scale, color, text);
 }
 
 fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
@@ -707,7 +716,7 @@ fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
                     ACCENT
                 },
             );
-            draw_centered(px, WIDTH, iy + 14, 2, TEXT, "INSTALL");
+            draw_centered_in_rect(px, WIDTH, INSTALL_RECT, 2, TEXT, "INSTALL");
             let (cx, cy, cw, ch) = CANCEL_RECT;
             fill_rect(
                 px,
@@ -722,7 +731,7 @@ fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
                     BTN_BG
                 },
             );
-            draw_centered(px, WIDTH, cy + 14, 2, TEXT, "NOT NOW");
+            draw_centered_in_rect(px, WIDTH, CANCEL_RECT, 2, TEXT, "NOT NOW");
         }
         Phase::Installing => {
             draw_text(px, WIDTH, 28, 30, 2, TEXT, "INSTALLING CHROMIUM");
@@ -749,7 +758,7 @@ fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
                     BTN_BG
                 },
             );
-            draw_centered(px, WIDTH, cy + 14, 2, TEXT, "OK");
+            draw_centered_in_rect(px, WIDTH, CANCEL_RECT, 2, TEXT, "OK");
         }
     }
 }
@@ -924,6 +933,26 @@ mod tests {
         assert_eq!(at(30, 238), ACCENT);
         // Inside the cancel button, same geometry.
         assert_eq!(at(342, 238), BTN_BG);
+        // Each label is painted inside its own button: label-coloured
+        // pixels in the button row stay within the two button rects, and
+        // the gap between them carries none. Centring on the whole window
+        // instead would draw both labels over the gap, overlapping.
+        let in_button = |x: u32| {
+            let x = x as i32;
+            (INSTALL_RECT.0..INSTALL_RECT.0 + INSTALL_RECT.2).contains(&x)
+                || (CANCEL_RECT.0..CANCEL_RECT.0 + CANCEL_RECT.2).contains(&x)
+        };
+        for rect in [INSTALL_RECT, CANCEL_RECT] {
+            assert!(
+                (rect.1 as u32..(rect.1 + rect.3) as u32)
+                    .any(|y| ((rect.0) as u32..(rect.0 + rect.2) as u32).any(|x| at(x, y) == TEXT)),
+                "button label was not painted inside {rect:?}"
+            );
+        }
+        assert!(
+            (232..276).all(|y| (0..WIDTH).all(|x| at(x, y) != TEXT || in_button(x))),
+            "a button label spilled out of its button"
+        );
         // A body glyph pixel is the subtext colour.
         assert!(
             (84..104).any(|y| (0..WIDTH).any(|x| at(x, y) == SUBTEXT)),
