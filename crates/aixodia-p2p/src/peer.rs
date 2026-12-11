@@ -84,11 +84,15 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        // Disconnected is transient by spec: the pair can return to
+        // Connected on its own after a loss burst or a NAT rebinding, and
+        // reporting it as gone here tore the attempt down (and dropped
+        // the user back to the WebSocket) for every such blip — frequent
+        // on a long path, rare on a short one. The relay's probe echo
+        // timeout is the death detector; only terminal states count.
         if matches!(
             state,
-            RTCPeerConnectionState::Disconnected
-                | RTCPeerConnectionState::Failed
-                | RTCPeerConnectionState::Closed
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
         ) {
             self.disconnected.send_replace(true);
         }
