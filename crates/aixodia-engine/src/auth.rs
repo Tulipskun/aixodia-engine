@@ -15,12 +15,14 @@
 //!   The exchange endpoint spends the code and hands back a signed session
 //!   cookie.
 //! * That session cookie, on every request after.
-//! * The GitHub token itself, presented directly as a bearer. The app signs
-//!   in with GitHub once and holds that token on the phone; every engine it
-//!   owns belongs to that same account, so presenting the token proves the
-//!   caller to all of them without an exchange per engine. The first
-//!   presentation is checked against GitHub and the answer is cached, so
-//!   later requests cost no network at all.
+//! * The shared session token, presented directly as a bearer. One token
+//!   serves every engine this account owns: an engine keeps it in its
+//!   state directory, publishes it in the rendezvous announcement beside
+//!   its address, and adopts the announced value whenever another engine
+//!   published one first. The phone reads it from that announcement and
+//!   presents it here — it never sends its GitHub token to an engine, so
+//!   a token that expires eight hours after issue (as GitHub App user
+//!   tokens do) can no longer lock the phone out of its own machines.
 //!
 //! Both are checked here rather than in a router layer so that nothing is
 //! reachable before the owner is known, and `/healthz` stays public because the
@@ -87,11 +89,8 @@ impl OwnerFile {
     }
 }
 
-/// How long a GitHub token accepted directly stays accepted without asking
-/// GitHub again. Long enough that a screen streaming over the room does not
-/// become a GitHub API client, short enough that a revoked token stops
-/// working within minutes.
-const GITHUB_CACHE_TTL: Duration = Duration::from_secs(300);
+/// The file holding this account's shared session token.
+pub const SESSION_TOKEN_FILE: &str = "session-token";
 
 /// The signed-in state a request is judged by.
 pub struct Auth {
@@ -101,14 +100,9 @@ pub struct Auth {
     /// The secret that signs the session cookie. Kept beside the owner file,
     /// created on first use so a restarted engine does not sign everyone out.
     secret: Vec<u8>,
-    /// GitHub tokens already proven to belong to an allowed login, keyed by
-    /// the hash of the token (never the token itself), with when the proof
-    /// stops being trusted.
-    github_cache: std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
-    /// Where GitHub is asked who a token belongs to. A field rather than an
-    /// environment read per call, so the tests can point it at a local fake
-    /// without leaking state into parallel tests.
-    github_base: String,
+    /// The shared session token, in a slot the rendezvous publish can
+    /// update when it adopts the announced value from another engine.
+    session_token: Arc<std::sync::Mutex<String>>,
 }
 
 impl Auth {
@@ -126,9 +120,14 @@ impl Auth {
         Ok(Auth {
             allowed,
             secret: host::session_secret()?,
-            github_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            github_base: github_api_base(),
+            session_token: session_token_slot()?,
         })
+    }
+
+    /// The shared slot holding the session token, for the rendezvous
+    /// publish to adopt an announced token into.
+    pub fn session_tokens(&self) -> Arc<std::sync::Mutex<String>> {
+        self.session_token.clone()
     }
 
     /// The logins allowed in, as the guard reports them.
@@ -176,34 +175,6 @@ impl Auth {
         self.allowed.iter().any(|allowed| allowed == &login)
     }
 
-    /// The login a GitHub token presented directly belongs to, when it is an
-    /// allowed one — asked of GitHub once, then remembered for
-    /// [`GITHUB_CACHE_TTL`]. Keyed by the token's hash, so the cache never
-    /// holds a credential a memory dump could lift. A token GitHub refuses,
-    /// or an account outside the allowlist, is not cached: the next
-    /// presentation asks again, which is what lets a re-sign-in take effect
-    /// without restarting the engine.
-    async fn github_login_cached(&self, token: &str) -> Option<String> {
-        use sha2::Digest as _;
-        let key = hex(&sha2::Sha256::digest(token.as_bytes()));
-        let now = std::time::Instant::now();
-        if let Ok(cache) = self.github_cache.lock() {
-            if let Some((login, until)) = cache.get(&key) {
-                if *until > now {
-                    return Some(login.clone());
-                }
-            }
-        }
-        let login = github_login_at(&self.github_base, token).await.ok()?;
-        if !self.is_owner(&login) {
-            return None;
-        }
-        if let Ok(mut cache) = self.github_cache.lock() {
-            cache.insert(key, (login.clone(), now + GITHUB_CACHE_TTL));
-        }
-        Some(login)
-    }
-
     /// Spends a pairing code, answering whether it was live.
     ///
     /// The code lives in a file the launcher wrote, not in this process's
@@ -231,6 +202,56 @@ impl Auth {
         }
         matched
     }
+}
+
+/// A fresh slot holding this account's shared session token, creating
+/// and persisting one on first use. The one-shot `publish` command uses
+/// this without loading the whole guard.
+pub fn session_token_slot() -> anyhow::Result<Arc<std::sync::Mutex<String>>> {
+    Ok(Arc::new(std::sync::Mutex::new(
+        load_or_create_session_token()?,
+    )))
+}
+
+/// The persisted shared session token, generating and storing a new one
+/// when this machine has never had one. Adoption from the announcement
+/// (see the rendezvous publish) overwrites both the slot and the file.
+pub fn load_or_create_session_token() -> anyhow::Result<String> {
+    if let Some(token) = stored_session_token() {
+        return Ok(token);
+    }
+    let token = generate_session_token()?;
+    store_session_token(&token)
+        .map_err(|err| anyhow::anyhow!("cannot write the session token: {err}"))?;
+    Ok(token)
+}
+
+/// The shared session token as this machine last stored it, if any.
+pub fn stored_session_token() -> Option<String> {
+    let raw = std::fs::read_to_string(aixodia_state::path(SESSION_TOKEN_FILE)).ok()?;
+    let token = raw.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Persists the shared session token owner-only, replacing any before it.
+pub fn store_session_token(token: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = aixodia_state::path(SESSION_TOKEN_FILE);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(token.as_bytes())
+}
+
+fn generate_session_token() -> anyhow::Result<String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex(&bytes))
 }
 
 fn pair_file() -> PathBuf {
@@ -336,33 +357,6 @@ fn next_path(next: &str) -> String {
     }
 }
 
-/// Where GitHub is asked. Overridable so the tests can answer locally
-/// instead of calling the real API with a fake token.
-fn github_api_base() -> String {
-    std::env::var("AIXODIA_GITHUB_API_BASE")
-        .unwrap_or_else(|_| "https://api.github.com".to_string())
-}
-
-async fn github_login_at(base: &str, token: &str) -> Result<String, String> {
-    let response = reqwest::Client::new()
-        .get(format!("{}/user", base.trim_end_matches('/')))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "aixodia-engine")
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|err| err.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    let body: serde_json::Value = response.json().await.map_err(|err| err.to_string())?;
-    body.get("login")
-        .and_then(|value| value.as_str())
-        .map(|login| login.to_string())
-        .ok_or_else(|| "the answer did not name a login".to_string())
-}
-
 /// The router the pairing exchange is mounted on. It is merged before the
 /// guard so it can be reached without a session.
 pub fn router(auth: Arc<Auth>) -> Router {
@@ -415,7 +409,7 @@ pub async fn guard(State(auth): State<Arc<Auth>>, mut request: Request, next: Ne
     if is_public(request.uri().path(), request.uri().query()) {
         return next.run(request).await;
     }
-    if allowed_caller(&auth, request.headers(), crate::gateway::is_public()).await {
+    if allowed_caller(&auth, request.headers(), crate::gateway::is_public()) {
         request
             .headers_mut()
             .insert(VERIFIED_HEADER, HeaderValue::from_static("1"));
@@ -440,35 +434,36 @@ pub async fn guard(State(auth): State<Arc<Auth>>, mut request: Request, next: Ne
 }
 
 /// Whether the request carries a credential this engine accepts.
-async fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
+fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
     if let Some(session) = cookie(headers, SESSION_COOKIE) {
         if auth.session_login(&session).is_some() {
             return true;
         }
     }
-    // A bearer carries a GitHub token, or on the machine's own network a
-    // bare login.
+    // A bearer carries the shared session token, or on the machine's own
+    // network a bare login.
     //
-    // A bare login is what the CLI presents on a LAN. It is compared as a login
-    // rather than verified as a token, so nothing has to call GitHub to answer
-    // — and for that same reason it is not accepted while a tunnel exposes the
-    // engine, where the login is public knowledge rather than a secret.
+    // The session token is the way in for the app: it reads the token from
+    // the rendezvous announcement this account's engines publish, so the
+    // phone never presents its GitHub token to an engine. A session value
+    // minted for a browser is not a bearer here: sessions are cookies from
+    // pairing, checked above, and nothing else presents them.
     //
-    // A GitHub token presented directly is the way in for the app: it signs
-    // in with GitHub once and holds that token on the phone, and every engine
-    // the account owns can verify it the same way. The first presentation
-    // costs one call to GitHub; the cache in
-    // [`Auth::github_login_cached`] carries the rest. A session value minted
-    // for a browser is not a bearer here: sessions are cookies from pairing,
-    // checked above, and nothing else presents them.
+    // A bare login is what the CLI presents on a LAN. It is compared as a
+    // login rather than verified as a token, so nothing has to call
+    // GitHub to answer — and for that same reason it is not accepted while
+    // a tunnel exposes the engine, where the login is public knowledge
+    // rather than a secret.
     let presented = bearer(headers);
     if presented.is_empty() {
         return false;
     }
-    if !public && auth.is_owner(presented) {
-        return true;
+    if let Ok(held) = auth.session_token.lock() {
+        if crate::http::constant_time_eq(held.as_bytes(), presented.as_bytes()) {
+            return true;
+        }
     }
-    auth.github_login_cached(presented).await.is_some()
+    !public && auth.is_owner(presented)
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
@@ -509,8 +504,7 @@ mod tests {
         Auth {
             allowed: allowed.iter().map(|l| l.to_ascii_lowercase()).collect(),
             secret: b"test-secret".to_vec(),
-            github_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            github_base: "https://api.github.com".to_string(),
+            session_token: Arc::new(std::sync::Mutex::new("test-session-token".to_string())),
         }
     }
 
@@ -545,10 +539,8 @@ mod tests {
         assert!(!auth.is_owner("other"));
     }
 
-    #[tokio::test]
-    async fn a_bare_login_opens_the_lan_but_not_a_tunnel() {
-        let mut no_github = auth(&["owner"]);
-        no_github.github_base = "http://127.0.0.1:1".to_string();
+    #[test]
+    fn a_bare_login_opens_the_lan_but_not_a_tunnel() {
         let auth = auth(&["owner"]);
         let mut bare = HeaderMap::new();
         bare.insert(
@@ -556,69 +548,44 @@ mod tests {
             HeaderValue::from_static("Bearer owner"),
         );
         assert!(
-            allowed_caller(&auth, &bare, false).await,
+            allowed_caller(&auth, &bare, false),
             "the CLI's login is enough on the machine's own network"
         );
         assert!(
-            !allowed_caller(&auth, &bare, true).await,
+            !allowed_caller(&auth, &bare, true),
             "a public GitHub login proves nothing once a tunnel exposes the engine"
         );
 
         // A session value minted for a browser cookie is not a bearer: the
-        // app presents its GitHub token instead, and a session string
-        // presented as one is just an unknown token. The GitHub lookup is
-        // pointed at a dead local port so the refusal does not depend on
-        // the real API answering about a fake token.
-        let cookie = no_github.session_cookie("owner", crate::tunnel::now_unix() + 60);
+        // app presents the shared session token instead, and a cookie
+        // string presented as one is just a different unknown token.
+        let cookie = auth.session_cookie("owner", crate::tunnel::now_unix() + 60);
         let mut signed = HeaderMap::new();
         signed.insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {cookie}")).unwrap(),
         );
         assert!(
-            !allowed_caller(&no_github, &signed, true).await,
+            !allowed_caller(&auth, &signed, true),
             "a pairing session presented as a bearer opens nothing"
         );
     }
 
-    /// A GitHub token presented directly: proved against GitHub once, then
-    /// accepted like a session — and a stranger's token refused, so the
-    /// tunnel path cannot be opened by any GitHub account that can sign in.
+    /// The shared session token presented directly opens the door — and
+    /// nothing else does: a GitHub-shaped token in particular is refused,
+    /// so the tunnel path cannot be opened by a credential this engine
+    /// never issued.
     #[tokio::test]
-    async fn a_github_token_opens_the_door_without_an_exchange() {
-        use std::io::{Read as _, Write as _};
+    async fn the_session_token_opens_the_door_without_an_exchange() {
         use tower::ServiceExt as _;
 
-        // A fake GitHub answering `/user` with whichever login the test has
-        // currently chosen, so the proof runs without the real API.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let login = std::sync::Arc::new(std::sync::Mutex::new("owner".to_string()));
-        let served = login.clone();
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(mut stream) = conn else { continue };
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let name = served.lock().unwrap().clone();
-                let body = format!(r#"{{"login":"{name}"}}"#);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        let mut only = auth(&["owner"]);
-        only.github_base = format!("http://127.0.0.1:{port}");
-        let auth = Arc::new(only);
+        let auth = Arc::new(auth(&["owner"]));
         let door = Router::new()
             .route("/secret", axum::routing::get(|| async { "open" }))
             .layer(axum::middleware::from_fn_with_state(auth.clone(), guard))
             .merge(router(auth.clone()));
 
-        for token in ["ghp_owner-token", "ghp_owner-token"] {
+        for token in ["test-session-token", "test-session-token"] {
             let opened = door
                 .clone()
                 .oneshot(
@@ -633,26 +600,28 @@ mod tests {
             assert_eq!(
                 opened.status(),
                 StatusCode::OK,
-                "the owner's GitHub token opens the door directly"
+                "the shared session token opens the door directly"
             );
         }
 
-        *login.lock().unwrap() = "stranger".to_string();
-        let refused = door
-            .oneshot(
-                Request::builder()
-                    .uri("/secret")
-                    .header(header::AUTHORIZATION, "Bearer ghp_stranger-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            refused.status(),
-            StatusCode::UNAUTHORIZED,
-            "a GitHub account outside the allowlist is refused"
-        );
+        for token in ["ghp_owner-token", "wrong-token", ""] {
+            let refused = door
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/secret")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                refused.status(),
+                StatusCode::UNAUTHORIZED,
+                "anything but the shared session token is refused"
+            );
+        }
     }
 
     #[test]

@@ -43,13 +43,19 @@ struct Rendezvous {
 }
 
 /// Everything the variable holds: every engine that ever published, one entry
-/// each. Several machines under one account share the single variable, so a
-/// publish is a read-modify-write that keeps the other entries and replaces
-/// only its own — writing just itself would make the last machine to boot
-/// the only one a phone can find.
+/// each, plus the one session token all of them share. Several machines under
+/// one account share the single variable, so a publish is a
+/// read-modify-write that keeps the other entries and replaces only its own
+/// — writing just itself would make the last machine to boot the only one a
+/// phone can find. The token works the same way: an announced token is
+/// adopted as-is, and a new one is only minted (by the guard's slot) when
+/// the announcement has none yet, so the fleet converges on one credential
+/// the phone can present to any of its engines.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RendezvousSet {
     engines: Vec<Rendezvous>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    session_token: String,
 }
 
 /// The entries a stored value describes. The old single-pointer shape parses
@@ -64,6 +70,12 @@ fn parse_entries(raw: &str) -> Vec<Rendezvous> {
         .unwrap_or_default()
 }
 
+/// The shared session token a stored value carries, if it has one yet.
+fn parse_session_token(raw: &str) -> Option<String> {
+    let set: RendezvousSet = serde_json::from_str(raw).ok()?;
+    (!set.session_token.is_empty()).then_some(set.session_token)
+}
+
 /// The set to store for one engine's publish: everyone else's entries kept,
 /// this machine's entry replaced by name, ordered by name so an unchanged
 /// fleet compares equal and publishes write nothing.
@@ -72,7 +84,10 @@ fn merged(current: Option<&str>, own: Rendezvous) -> RendezvousSet {
     engines.retain(|entry| entry.engine != own.engine);
     engines.push(own);
     engines.sort_by(|a, b| a.engine.cmp(&b.engine));
-    RendezvousSet { engines }
+    RendezvousSet {
+        engines,
+        session_token: String::new(),
+    }
 }
 
 pub struct Publication {
@@ -160,9 +175,15 @@ fn gh(args: &[&str]) -> Result<String, String> {
 }
 
 /// Checks GitHub once and writes the pointer if it is missing or different.
+///
+/// `tokens` is the guard's shared session-token slot: an announced token
+/// is adopted into it (and persisted) so every engine of the account
+/// converges on the one credential the phone presents, and when the
+/// announcement has none yet, the slot's own token is the one published.
 pub fn publish(
     engine: &str,
     tunnel_base: impl FnOnce() -> Option<String>,
+    tokens: &std::sync::Arc<std::sync::Mutex<String>>,
 ) -> Result<Publication, String> {
     let repo = repo()?;
     // A manual publish and the running keeper share this state directory.
@@ -191,11 +212,25 @@ pub fn publish(
     ensure_repository(&repo)?;
     let endpoint = format!("repos/{repo}/actions/variables/{VAR_NAME}");
     let current = gh_get(&endpoint, ".value")?;
-    let set = merged(current.as_deref(), own);
-    if current
-        .as_deref()
-        .is_some_and(|raw| parse_entries(raw) == set.engines)
-    {
+    let announced = current.as_deref().and_then(parse_session_token);
+    let token = match &announced {
+        Some(token) => {
+            if let Err(err) = crate::auth::store_session_token(token) {
+                tracing::warn!("rendezvous: cannot persist the session token: {err}");
+            }
+            if let Ok(mut held) = tokens.lock() {
+                *held = token.clone();
+            }
+            token.clone()
+        }
+        None => tokens.lock().map(|held| held.clone()).unwrap_or_default(),
+    };
+    let mut set = merged(current.as_deref(), own);
+    set.session_token = token.clone();
+    if current.as_deref().is_some_and(|raw| {
+        parse_entries(raw) == set.engines
+            && parse_session_token(raw).as_deref() == Some(token.as_str())
+    }) {
         return Ok(Publication {
             repo,
             changed: false,
@@ -229,6 +264,7 @@ pub fn publish(
 pub async fn watch_gateway(
     mut address: watch::Receiver<gateway::Address>,
     engine: String,
+    tokens: std::sync::Arc<std::sync::Mutex<String>>,
     cancel: CancellationToken,
 ) {
     while !cancel.is_cancelled() {
@@ -237,11 +273,16 @@ pub async fn watch_gateway(
         drop(address.borrow_and_update());
         let latest = address.clone();
         let engine = engine.clone();
+        let tokens = tokens.clone();
         let publish = tokio::task::spawn_blocking(move || {
-            publish(&engine, || match &*latest.borrow() {
-                gateway::Address::Tunnel(url) => Some(url.clone()),
-                gateway::Address::Lan | gateway::Address::Starting => None,
-            })
+            publish(
+                &engine,
+                || match &*latest.borrow() {
+                    gateway::Address::Tunnel(url) => Some(url.clone()),
+                    gateway::Address::Lan | gateway::Address::Starting => None,
+                },
+                &tokens,
+            )
         });
         match publish.await {
             Ok(Ok(result)) if result.changed => {
@@ -277,6 +318,7 @@ mod tests {
     fn the_published_value_lists_every_engine() {
         let set = RendezvousSet {
             engines: vec![entry("http://172.16.0.2:8787", "m-63887f74")],
+            session_token: String::new(),
         };
         assert_eq!(
             serde_json::to_value(&set).unwrap(),
@@ -319,6 +361,14 @@ mod tests {
             ]
         );
         assert_eq!(parse_entries("not json"), Vec::<Rendezvous>::new());
+        // The shared token reads back out of a set value, and stays absent
+        // (rather than erroring) in legacy shapes that predate it.
+        assert_eq!(
+            parse_session_token(r#"{"engines":[],"session_token":"shared-secret"}"#).as_deref(),
+            Some("shared-secret")
+        );
+        assert_eq!(parse_session_token(legacy), None);
+        assert_eq!(parse_session_token("not json"), None);
         assert_eq!(
             merged(None, entry("http://172.16.0.3:8787", "m-bbbb"))
                 .engines

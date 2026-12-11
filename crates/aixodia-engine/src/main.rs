@@ -172,6 +172,7 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     tokio::spawn(rendezvous::watch_gateway(
         address,
         keys.name().to_string(),
+        auth.session_tokens(),
         cancel.clone(),
     ));
 
@@ -468,7 +469,10 @@ async fn update_once() -> i32 {
 fn publish_once() -> i32 {
     let result = instance::machine_name()
         .map_err(|err| err.to_string())
-        .and_then(|engine| rendezvous::publish(&engine, gateway::published_base));
+        .and_then(|engine| {
+            let tokens = auth::session_token_slot().map_err(|err| err.to_string())?;
+            rendezvous::publish(&engine, gateway::published_base, &tokens)
+        });
     match result {
         Ok(result) => {
             if result.changed {
