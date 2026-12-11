@@ -1,0 +1,944 @@
+//! A small self-drawn window asking to install Chromium.
+//!
+//! These machines have no browser and no dialog toolkit either — that is
+//! the whole problem — so the prompt is drawn by hand: a raw Wayland client
+//! over the pane's own socket, one shared-memory buffer, and an embedded
+//! 8x8 bitmap font. Nothing here needs a package the engine does not
+//! already run beside, and if the display cannot be reached the worst case
+//! is the old behaviour (a warning in the log), never a hang.
+
+use std::collections::HashMap;
+use std::io::{self, Read};
+use std::os::unix::io::{AsRawFd, IntoRawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use aixodia_wayland::protocol::{take, Args, Writer};
+use aixodia_wayland::sys;
+
+/// Asks on the desktop whether to install Chromium, and installs it when
+/// the answer is yes. True only when an install ran to a successful end.
+pub(super) fn prompt_and_install(runtime_dir: &Path, socket: &str) -> bool {
+    let mut dialog = match Dialog::connect(runtime_dir, socket) {
+        Ok(dialog) => dialog,
+        Err(err) => {
+            tracing::warn!("desktop: the install prompt could not open: {err}");
+            return false;
+        }
+    };
+    dialog.run(runtime_dir)
+}
+
+struct Dialog {
+    stream: UnixStream,
+    read_buffer: Vec<u8>,
+    next_id: u32,
+    globals: HashMap<String, (u32, u32)>,
+    compositor: u32,
+    shm: u32,
+    seat: u32,
+    wm_base: u32,
+    pointer: u32,
+    keyboard: u32,
+    surface: u32,
+    xdg_surface: u32,
+    toplevel: u32,
+    pool: u32,
+    buffer_id: u32,
+    buffer_released: bool,
+    pool_fd: i32,
+    pixels: *mut u8,
+    pixels_len: usize,
+    hover: Option<Btn>,
+    dirty: bool,
+    pointer_pos: (f64, f64),
+}
+
+/// One parsed Wayland message, owned so the read buffer can be drained
+/// while the event is being handled.
+struct Event {
+    object: u32,
+    opcode: u16,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Btn {
+    Install,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Ask,
+    Installing,
+    Failed,
+}
+
+impl Dialog {
+    fn connect(runtime_dir: &Path, socket: &str) -> io::Result<Self> {
+        let path = runtime_dir.join(socket);
+        let stream = UnixStream::connect(&path)?;
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let mut dialog = Dialog {
+            stream,
+            read_buffer: Vec::new(),
+            next_id: 4,
+            globals: HashMap::new(),
+            compositor: 0,
+            shm: 0,
+            seat: 0,
+            wm_base: 0,
+            pointer: 0,
+            keyboard: 0,
+            surface: 0,
+            xdg_surface: 0,
+            toplevel: 0,
+            pool: 0,
+            buffer_id: 0,
+            buffer_released: true,
+            pool_fd: -1,
+            pixels: std::ptr::null_mut(),
+            pixels_len: 0,
+            hover: None,
+            dirty: true,
+            pointer_pos: (0.0, 0.0),
+        };
+        dialog.handshake()?;
+        Ok(dialog)
+    }
+
+    fn alloc(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn send(&mut self, writer: Writer) -> io::Result<()> {
+        let mut sent = 0usize;
+        while sent < writer.bytes().len() {
+            let n = sys::send(
+                self.stream.as_raw_fd(),
+                &writer.bytes()[sent..],
+                if sent == 0 { &writer.fds } else { &[] },
+            )?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "dialog socket closed",
+                ));
+            }
+            sent += n;
+        }
+        Ok(())
+    }
+
+    /// Reads for up to `wait`, returning every complete message that arrived.
+    fn poll(&mut self, wait: Duration) -> io::Result<Vec<Event>> {
+        self.stream
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let mut out: Vec<Event> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the pane closed the dialog socket",
+                    ))
+                }
+                Ok(n) => {
+                    self.read_buffer.extend_from_slice(&chunk[..n]);
+                    loop {
+                        match take(&self.read_buffer) {
+                            Ok(Some((message, used))) => {
+                                let owned = Event {
+                                    object: message.object,
+                                    opcode: message.opcode,
+                                    body: message.body.to_vec(),
+                                };
+                                self.read_buffer.drain(..used);
+                                out.push(owned);
+                                continue;
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("unreadable wayland message: {err:?}"),
+                                ))
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(out),
+                Err(ref err) if err.kind() == io::ErrorKind::TimedOut => return Ok(out),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn roundtrip(&mut self) -> io::Result<Vec<Event>> {
+        let callback = self.alloc();
+        self.send(Writer::new(1, 0).object(callback).finish())?;
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for message in self.poll(Duration::from_millis(100))? {
+                let done = message.object == callback && message.opcode == 0;
+                seen.push(message);
+                if done {
+                    return Ok(seen);
+                }
+            }
+            if Instant::now() > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the pane did not answer a sync",
+                ));
+            }
+        }
+    }
+
+    fn handshake(&mut self) -> io::Result<()> {
+        let registry = self.alloc();
+        self.send(Writer::new(1, 1).object(registry).finish())?;
+        for message in self.roundtrip()? {
+            if message.object == registry && message.opcode == 0 {
+                let mut args = Args::new(&message.body);
+                let name = args.uint();
+                let interface = args.string().unwrap_or_default();
+                let version = args.uint();
+                self.globals.insert(interface, (name, version));
+            }
+        }
+        let bind = |dialog: &mut Self, interface: &str, cap: u32| -> io::Result<u32> {
+            let Some(&(name, version)) = dialog.globals.get(interface) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("the pane does not offer {interface}"),
+                ));
+            };
+            let id = dialog.alloc();
+            dialog.send(
+                Writer::new(3, 0)
+                    .uint(name)
+                    .string(Some(interface))
+                    .uint(version.min(cap))
+                    .object(id)
+                    .finish(),
+            )?;
+            Ok(id)
+        };
+        self.compositor = bind(self, "wl_compositor", 4)?;
+        self.shm = bind(self, "wl_shm", 1)?;
+        self.seat = bind(self, "wl_seat", 5)?;
+        self.wm_base = bind(self, "xdg_wm_base", 2)?;
+        // Objects arrive with the seat's capabilities event, which the
+        // binding roundtrip below collects.
+        let mut events = self.roundtrip()?;
+        for message in &events {
+            if message.object == self.seat && message.opcode == 0 {
+                let mut args = Args::new(&message.body);
+                let caps = args.uint();
+                if caps & 1 != 0 && self.pointer == 0 {
+                    let pointer = self.alloc();
+                    self.send(Writer::new(self.seat, 0).object(pointer).finish())?;
+                    self.pointer = pointer;
+                }
+                if caps & 2 != 0 && self.keyboard == 0 {
+                    let keyboard = self.alloc();
+                    self.send(Writer::new(self.seat, 1).object(keyboard).finish())?;
+                    self.keyboard = keyboard;
+                }
+            }
+        }
+        events.clear();
+        Ok(())
+    }
+
+    fn open_window(&mut self) -> io::Result<()> {
+        self.surface = self.alloc();
+        self.send(
+            Writer::new(self.compositor, 0)
+                .object(self.surface)
+                .finish(),
+        )?;
+        self.xdg_surface = self.alloc();
+        self.send(
+            Writer::new(self.wm_base, 2)
+                .object(self.xdg_surface)
+                .object(self.surface)
+                .finish(),
+        )?;
+        self.toplevel = self.alloc();
+        self.send(
+            Writer::new(self.xdg_surface, 1)
+                .object(self.toplevel)
+                .finish(),
+        )?;
+        self.send(
+            Writer::new(self.toplevel, 2)
+                .string(Some("Install Chromium"))
+                .finish(),
+        )?;
+        self.send(
+            Writer::new(self.toplevel, 3)
+                .string(Some("aixodia-install"))
+                .finish(),
+        )?;
+        // An initial empty commit is what makes the compositor answer with
+        // its first configure; the buffer goes on after we ack it.
+        self.send(Writer::new(self.surface, 6).finish())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            for message in self.poll(Duration::from_millis(100))? {
+                self.handle_prelude(&message)?;
+                if message.object == self.xdg_surface && message.opcode == 0 {
+                    let mut args = Args::new(&message.body);
+                    let serial = args.uint();
+                    self.send(Writer::new(self.xdg_surface, 4).uint(serial).finish())?;
+                    return Ok(());
+                }
+            }
+            if Instant::now() > deadline {
+                // No configure is coming; attach anyway rather than leave
+                // the user with nothing at all.
+                return Ok(());
+            }
+        }
+    }
+
+    /// Events that must be answered even before the window is on screen.
+    fn handle_prelude(&mut self, message: &Event) -> io::Result<()> {
+        if message.object == self.wm_base && message.opcode == 0 {
+            let mut args = Args::new(&message.body);
+            let serial = args.uint();
+            self.send(Writer::new(self.wm_base, 3).uint(serial).finish())?;
+        }
+        Ok(())
+    }
+
+    fn make_buffer(&mut self) -> io::Result<()> {
+        let size = (WIDTH * HEIGHT * 4) as i64;
+        let fd = unsafe { libc::memfd_create(c"aixodia-dialog".as_ptr(), 0) };
+        let fd = if fd >= 0 {
+            fd
+        } else {
+            // An older kernel without memfd: an unlinked temp file mmaps
+            // just as well for a buffer that lives only here.
+            let path = std::env::temp_dir().join(format!("aixodia-dialog-{}", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&path)?;
+            std::fs::remove_file(&path)?;
+            file.into_raw_fd()
+        };
+        if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        self.pool_fd = fd;
+        self.pixels = ptr.cast::<u8>();
+        self.pixels_len = size as usize;
+        self.pool = self.alloc();
+        self.send(
+            Writer::new(self.shm, 0)
+                .object(self.pool)
+                .fd(fd)
+                .int(size as i32)
+                .finish(),
+        )?;
+        self.buffer_id = self.alloc();
+        self.send(
+            Writer::new(self.pool, 0)
+                .object(self.buffer_id)
+                .int(0)
+                .int(WIDTH as i32)
+                .int(HEIGHT as i32)
+                .int((WIDTH * 4) as i32)
+                .uint(0)
+                .finish(),
+        )?;
+        self.buffer_released = true;
+        Ok(())
+    }
+
+    fn redraw(&mut self, phase: Phase, started: Instant) -> io::Result<()> {
+        if !self.buffer_released {
+            self.dirty = true;
+            return Ok(());
+        }
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.pixels.cast::<u32>(),
+                self.pixels_len / std::mem::size_of::<u32>(),
+            )
+        };
+        render(
+            slice,
+            phase,
+            self.hover,
+            started.elapsed().as_millis() as u64,
+        );
+        self.send(
+            Writer::new(self.surface, 1)
+                .object(self.buffer_id)
+                .int(0)
+                .int(0)
+                .finish(),
+        )?;
+        self.send(
+            Writer::new(self.surface, 2)
+                .int(0)
+                .int(0)
+                .int(WIDTH as i32)
+                .int(HEIGHT as i32)
+                .finish(),
+        )?;
+        self.send(Writer::new(self.surface, 6).finish())?;
+        self.buffer_released = false;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        let _ = self.send(Writer::new(self.toplevel, 0).finish());
+        let _ = self.send(Writer::new(self.xdg_surface, 0).finish());
+        let _ = self.send(Writer::new(self.surface, 0).finish());
+        if !self.pixels.is_null() {
+            unsafe {
+                libc::munmap(self.pixels.cast::<libc::c_void>(), self.pixels_len);
+            }
+            self.pixels = std::ptr::null_mut();
+        }
+        if self.pool_fd >= 0 {
+            unsafe {
+                libc::close(self.pool_fd);
+            }
+            self.pool_fd = -1;
+        }
+    }
+
+    fn run(&mut self, runtime_dir: &Path) -> bool {
+        if let Err(err) = self.open_window().and_then(|()| self.make_buffer()) {
+            tracing::warn!("desktop: the install prompt could not open: {err}");
+            return false;
+        }
+        let mut phase = Phase::Ask;
+        let started = Instant::now();
+        let mut install_child: Option<std::process::Child> = None;
+        let mut outcome = false;
+        'wait: loop {
+            if self.dirty {
+                if let Err(err) = self.redraw(phase, started) {
+                    tracing::warn!("desktop: the install prompt could not draw: {err}");
+                    break 'wait;
+                }
+            }
+            let messages = match self.poll(Duration::from_millis(100)) {
+                Ok(messages) => messages,
+                Err(_) => break 'wait,
+            };
+            if install_child.is_some() && messages.is_empty() {
+                // The installer is running; fall through to the completion
+                // check below without busy-spinning on an empty poll.
+            }
+            let mut clicked: Option<Btn> = None;
+            let mut escape = false;
+            for message in &messages {
+                if message.object == self.buffer_id && message.opcode == 0 {
+                    self.buffer_released = true;
+                    self.dirty = true;
+                    continue;
+                }
+                if message.object == self.wm_base && message.opcode == 0 {
+                    let _ = self.handle_prelude(message);
+                    continue;
+                }
+                if message.object == self.xdg_surface && message.opcode == 0 {
+                    let mut args = Args::new(&message.body);
+                    let serial = args.uint();
+                    let _ = self.send(Writer::new(self.xdg_surface, 4).uint(serial).finish());
+                    self.dirty = true;
+                    continue;
+                }
+                if message.object == self.toplevel && message.opcode == 1 {
+                    break 'wait;
+                }
+                if message.object == self.pointer && message.opcode == 2 {
+                    let mut args = Args::new(&message.body);
+                    let _time = args.uint();
+                    let x = args.fixed();
+                    let y = args.fixed();
+                    self.pointer_pos = (x, y);
+                    let hit = hit_button(x, y, phase);
+                    if hit != self.hover {
+                        self.hover = hit;
+                        self.dirty = true;
+                    }
+                } else if message.object == self.pointer && message.opcode == 0 {
+                    let mut args = Args::new(&message.body);
+                    let _serial = args.uint();
+                    let _surface = args.object();
+                    let x = args.fixed();
+                    let y = args.fixed();
+                    self.pointer_pos = (x, y);
+                    let hit = hit_button(x, y, phase);
+                    if hit != self.hover {
+                        self.hover = hit;
+                        self.dirty = true;
+                    }
+                } else if message.object == self.pointer && message.opcode == 3 {
+                    let mut args = Args::new(&message.body);
+                    let _serial = args.uint();
+                    let _time = args.uint();
+                    let button = args.uint();
+                    let state = args.uint();
+                    if button == 0x110 && state == 1 {
+                        clicked = hit_button(self.pointer_pos.0, self.pointer_pos.1, phase);
+                    }
+                } else if message.object == self.keyboard && message.opcode == 3 {
+                    let mut args = Args::new(&message.body);
+                    let _serial = args.uint();
+                    let _time = args.uint();
+                    let key = args.uint();
+                    let state = args.uint();
+                    if state == 1 {
+                        if key == 9 {
+                            escape = true;
+                        } else if key == 36 || key == 104 {
+                            clicked = Some(match phase {
+                                Phase::Ask => Btn::Install,
+                                Phase::Failed => Btn::Cancel,
+                                Phase::Installing => Btn::Cancel,
+                            });
+                        }
+                    }
+                }
+            }
+            match phase {
+                Phase::Ask => {
+                    if escape || clicked == Some(Btn::Cancel) {
+                        break 'wait;
+                    }
+                    if clicked == Some(Btn::Install) {
+                        phase = Phase::Installing;
+                        self.dirty = true;
+                        install_child = spawn_install(runtime_dir);
+                        if install_child.is_none() {
+                            phase = Phase::Failed;
+                        }
+                    }
+                }
+                Phase::Installing => {
+                    let done = match install_child.as_mut() {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(status)) => Some(status.success()),
+                            Ok(None) => None,
+                            Err(_) => Some(false),
+                        },
+                        None => Some(false),
+                    };
+                    if let Some(ok) = done {
+                        outcome = ok;
+                        install_child = None;
+                        if ok {
+                            break 'wait;
+                        }
+                        phase = Phase::Failed;
+                        self.dirty = true;
+                    }
+                }
+                Phase::Failed => {
+                    if escape || clicked == Some(Btn::Cancel) || clicked == Some(Btn::Install) {
+                        break 'wait;
+                    }
+                }
+            }
+        }
+        self.close();
+        outcome
+    }
+}
+
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 300;
+const INSTALL_RECT: (i32, i32, i32, i32) = (24, 232, 280, 44);
+const CANCEL_RECT: (i32, i32, i32, i32) = (336, 232, 280, 44);
+
+fn hit_button(x: f64, y: f64, phase: Phase) -> Option<Btn> {
+    let inside = |rect: (i32, i32, i32, i32)| {
+        let (rx, ry, w, h) = rect;
+        x >= rx as f64 && x < (rx + w) as f64 && y >= ry as f64 && y < (ry + h) as f64
+    };
+    match phase {
+        Phase::Ask => {
+            if inside(INSTALL_RECT) {
+                Some(Btn::Install)
+            } else if inside(CANCEL_RECT) {
+                Some(Btn::Cancel)
+            } else {
+                None
+            }
+        }
+        Phase::Installing => None,
+        Phase::Failed => {
+            if inside(CANCEL_RECT) {
+                Some(Btn::Cancel)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+const BG: u32 = 0xFF23_252B;
+const BORDER: u32 = 0xFF45_4B57;
+const TEXT: u32 = 0xFFE8_EBF0;
+const SUBTEXT: u32 = 0xFFB9_C0CC;
+const ACCENT: u32 = 0xFF3D_7BFF;
+const ACCENT_HOVER: u32 = 0xFF5B_8EFF;
+const BTN_BG: u32 = 0xFF38_3E48;
+const BTN_BG_HOVER: u32 = 0xFF45_4C59;
+
+fn fill_rect(px: &mut [u32], w: u32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x + rw).min(w as i32).max(0) as u32;
+    let y1 = (y + rh).min(HEIGHT as i32).max(0) as u32;
+    for row in y0..y1 {
+        for col in x0..x1 {
+            px[(row * w + col) as usize] = color;
+        }
+    }
+}
+
+fn border_rect(px: &mut [u32], w: u32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
+    fill_rect(px, w, x, y, rw, 2, color);
+    fill_rect(px, w, x, y + rh - 2, rw, 2, color);
+    fill_rect(px, w, x, y, 2, rh, color);
+    fill_rect(px, w, x + rw - 2, y, 2, rh, color);
+}
+
+fn draw_text(px: &mut [u32], w: u32, mut x: i32, y: i32, scale: i32, color: u32, text: &str) {
+    for ch in text.chars() {
+        let glyph = glyph_for(ch);
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..8 {
+                if bits >> (7 - col) & 1 == 1 {
+                    fill_rect(
+                        px,
+                        w,
+                        x + (col as i32) * scale,
+                        y + (row as i32) * scale,
+                        scale,
+                        scale,
+                        color,
+                    );
+                }
+            }
+        }
+        x += 8 * scale;
+    }
+}
+
+fn text_width(text: &str, scale: i32) -> i32 {
+    text.chars().count() as i32 * 8 * scale
+}
+
+fn draw_centered(px: &mut [u32], w: u32, cy: i32, scale: i32, color: u32, text: &str) {
+    let x = (w as i32 - text_width(text, scale)) / 2;
+    draw_text(px, w, x, cy, scale, color, text);
+}
+
+fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
+    fill_rect(px, WIDTH, 0, 0, WIDTH as i32, HEIGHT as i32, BG);
+    border_rect(
+        px,
+        WIDTH,
+        8,
+        8,
+        (WIDTH - 16) as i32,
+        (HEIGHT - 16) as i32,
+        BORDER,
+    );
+    match phase {
+        Phase::Ask => {
+            draw_text(px, WIDTH, 28, 30, 2, TEXT, "INSTALL CHROMIUM?");
+            let lines = [
+                "NO BROWSER IS INSTALLED",
+                "ON THIS MACHINE.",
+                "CHROMIUM CAN BE INSTALLED NOW.",
+                "IT TAKES A MINUTE OR TWO.",
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                draw_text(px, WIDTH, 28, 84 + i as i32 * 26, 2, SUBTEXT, line);
+            }
+            let (ix, iy, iw, ih) = INSTALL_RECT;
+            fill_rect(
+                px,
+                WIDTH,
+                ix,
+                iy,
+                iw,
+                ih,
+                if hover == Some(Btn::Install) {
+                    ACCENT_HOVER
+                } else {
+                    ACCENT
+                },
+            );
+            draw_centered(px, WIDTH, iy + 14, 2, TEXT, "INSTALL");
+            let (cx, cy, cw, ch) = CANCEL_RECT;
+            fill_rect(
+                px,
+                WIDTH,
+                cx,
+                cy,
+                cw,
+                ch,
+                if hover == Some(Btn::Cancel) {
+                    BTN_BG_HOVER
+                } else {
+                    BTN_BG
+                },
+            );
+            draw_centered(px, WIDTH, cy + 14, 2, TEXT, "NOT NOW");
+        }
+        Phase::Installing => {
+            draw_text(px, WIDTH, 28, 30, 2, TEXT, "INSTALLING CHROMIUM");
+            let dots = ".".repeat((elapsed_ms / 500 % 3 + 1) as usize);
+            draw_text(px, WIDTH, 28, 84, 2, SUBTEXT, &format!("PLEASE WAIT{dots}"));
+            fill_rect(px, WIDTH, 28, 140, 280, 10, BTN_BG);
+            let filled = ((elapsed_ms / 200) % 280).min(280) as i32;
+            fill_rect(px, WIDTH, 28, 140, filled, 10, ACCENT);
+        }
+        Phase::Failed => {
+            draw_text(px, WIDTH, 28, 30, 2, TEXT, "INSTALL FAILED");
+            draw_text(px, WIDTH, 28, 84, 2, SUBTEXT, "SEE BROWSER-INSTALL.LOG");
+            let (cx, cy, cw, ch) = CANCEL_RECT;
+            fill_rect(
+                px,
+                WIDTH,
+                cx,
+                cy,
+                cw,
+                ch,
+                if hover == Some(Btn::Cancel) {
+                    BTN_BG_HOVER
+                } else {
+                    BTN_BG
+                },
+            );
+            draw_centered(px, WIDTH, cy + 14, 2, TEXT, "OK");
+        }
+    }
+}
+
+fn spawn_install(runtime_dir: &Path) -> Option<std::process::Child> {
+    let command = install_command()?;
+    let log_path = runtime_dir.join("browser-install.log");
+    let log = std::fs::File::create(&log_path).ok()?;
+    let err = log.try_clone().ok()?;
+    let child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .spawn()
+        .ok()?;
+    tracing::info!(
+        "desktop: installing a browser ({command}); log {}",
+        log_path.display()
+    );
+    Some(child)
+}
+
+fn install_command() -> Option<String> {
+    let os_release = std::fs::read_to_string("/etc/os-release").ok()?;
+    let field = |key: &str| -> String {
+        os_release
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!("{key}="))
+                    .map(|value| value.trim().trim_matches('"').to_string())
+            })
+            .unwrap_or_default()
+    };
+    let id = field("ID");
+    let like = field("ID_LIKE");
+    let sudo = if unsafe { libc::getuid() } == 0 {
+        String::new()
+    } else if super::on_path("sudo", &std::env::var_os("PATH")?) {
+        "sudo -n ".to_string()
+    } else {
+        return None;
+    };
+    let has = |needle: &str| id == needle || like.split_whitespace().any(|part| part == needle);
+    if has("debian") || has("ubuntu") || has("linuxmint") || has("pop") || has("raspbian") {
+        Some(format!(
+            "{sudo}apt-get update && {sudo}apt-get install -y chromium"
+        ))
+    } else if has("arch") || has("manjaro") || has("endeavouros") {
+        Some(format!("{sudo}pacman -Sy --noconfirm chromium"))
+    } else if has("fedora") || has("rhel") || has("centos") || has("rocky") || has("almalinux") {
+        Some(format!("{sudo}dnf install -y chromium"))
+    } else if has("alpine") {
+        Some(format!("{sudo}apk add chromium"))
+    } else if id.starts_with("opensuse") || has("suse") || has("sles") {
+        Some(format!("{sudo}zypper install -y chromium"))
+    } else {
+        None
+    }
+}
+
+/// One 8x8 glyph per row byte, most-significant bit at the left. Lowercase
+/// is drawn as its uppercase — the dialog only ever shows capital text.
+fn glyph_for(ch: char) -> [u8; 8] {
+    match ch.to_ascii_uppercase() {
+        ' ' => [0; 8],
+        '!' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00],
+        '?' => [0x3C, 0x42, 0x06, 0x0C, 0x18, 0x00, 0x18, 0x00],
+        '.' => [0, 0, 0, 0, 0, 0, 0x18, 0x18],
+        ',' => [0, 0, 0, 0, 0, 0x18, 0x18, 0x08],
+        ':' => [0, 0x18, 0x18, 0, 0, 0x18, 0x18, 0],
+        '-' => [0, 0, 0, 0x7E, 0x7E, 0, 0, 0],
+        '/' => [0x02, 0x04, 0x04, 0x08, 0x10, 0x20, 0x20, 0x40],
+        '(' => [0x06, 0x0C, 0x18, 0x18, 0x18, 0x18, 0x0C, 0x06],
+        ')' => [0x60, 0x30, 0x18, 0x18, 0x18, 0x18, 0x30, 0x60],
+        '+' => [0, 0x18, 0x18, 0x7E, 0x7E, 0x18, 0x18, 0],
+        '0' => [0x3C, 0x66, 0x6E, 0x7E, 0x76, 0x66, 0x3C, 0x00],
+        '1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
+        '2' => [0x3C, 0x66, 0x06, 0x0C, 0x18, 0x30, 0x7E, 0x00],
+        '3' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
+        '4' => [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
+        '5' => [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
+        '6' => [0x3C, 0x66, 0x60, 0x7C, 0x66, 0x66, 0x3C, 0x00],
+        '7' => [0x7E, 0x06, 0x0C, 0x18, 0x18, 0x18, 0x18, 0x00],
+        '8' => [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
+        '9' => [0x3C, 0x66, 0x66, 0x66, 0x3E, 0x06, 0x3C, 0x00],
+        'A' => [0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
+        'B' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
+        'C' => [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00],
+        'D' => [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00],
+        'E' => [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x7E, 0x00],
+        'F' => [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x60, 0x00],
+        'G' => [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3C, 0x00],
+        'H' => [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
+        'I' => [0x3E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3E, 0x00],
+        'J' => [0x07, 0x06, 0x06, 0x06, 0x06, 0x66, 0x3C, 0x00],
+        'K' => [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00],
+        'L' => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00],
+        'M' => [0x66, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63, 0x00],
+        'N' => [0x66, 0x66, 0x76, 0x7E, 0x6E, 0x66, 0x66, 0x00],
+        'O' => [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
+        'P' => [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00],
+        'Q' => [0x3C, 0x66, 0x66, 0x66, 0x6A, 0x66, 0x3E, 0x02],
+        'R' => [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00],
+        'S' => [0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00],
+        'T' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+        'U' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
+        'V' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
+        'W' => [0x63, 0x63, 0x63, 0x6B, 0x77, 0x77, 0x63, 0x00],
+        'X' => [0x66, 0x3C, 0x18, 0x18, 0x18, 0x3C, 0x66, 0x00],
+        'Y' => [0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x18, 0x00],
+        'Z' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00],
+        _ => [0x3C, 0x66, 0x06, 0x0C, 0x18, 0x00, 0x18, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_glyph_the_dialog_uses_has_pixels() {
+        for text in [
+            "INSTALL CHROMIUM?",
+            "NO BROWSER IS INSTALLED",
+            "ON THIS MACHINE.",
+            "CHROMIUM CAN BE INSTALLED NOW.",
+            "IT TAKES A MINUTE OR TWO.",
+            "INSTALLING CHROMIUM",
+            "PLEASE WAIT...",
+            "INSTALL FAILED",
+            "SEE BROWSER-INSTALL.LOG",
+            "INSTALL",
+            "NOT NOW",
+            "OK",
+        ] {
+            for ch in text.chars() {
+                if ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    glyph_for(ch).iter().any(|row| *row != 0),
+                    "glyph for {ch:?} is empty"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn buttons_hit_test_by_phase() {
+        assert_eq!(hit_button(30.0, 240.0, Phase::Ask), Some(Btn::Install));
+        assert_eq!(hit_button(400.0, 240.0, Phase::Ask), Some(Btn::Cancel));
+        assert_eq!(hit_button(320.0, 240.0, Phase::Ask), None);
+        assert_eq!(hit_button(30.0, 240.0, Phase::Installing), None);
+        assert_eq!(hit_button(400.0, 240.0, Phase::Failed), Some(Btn::Cancel));
+        assert_eq!(hit_button(30.0, 240.0, Phase::Failed), None);
+    }
+
+    #[test]
+    fn the_ask_state_paints_title_body_and_buttons() {
+        let mut px = vec![BG; (WIDTH * HEIGHT) as usize];
+        render(&mut px, Phase::Ask, None, 0);
+        let at = |x: u32, y: u32| px[(y * WIDTH + x) as usize];
+        // Title strokes somewhere in the top band.
+        assert!(
+            (28..48).any(|y| (0..WIDTH).any(|x| at(x, y) == TEXT)),
+            "title text was not painted"
+        );
+        // Inside the install button but clear of its label: the accent fill.
+        // (30, 238) is top-left inside the rect; the label starts lower.
+        assert_eq!(at(30, 238), ACCENT);
+        // Inside the cancel button, same geometry.
+        assert_eq!(at(342, 238), BTN_BG);
+        // A body glyph pixel is the subtext colour.
+        assert!(
+            (84..104).any(|y| (0..WIDTH).any(|x| at(x, y) == SUBTEXT)),
+            "body text was not painted"
+        );
+    }
+
+    #[test]
+    fn the_installing_state_paints_a_progress_bar() {
+        let mut px = vec![BG; (WIDTH * HEIGHT) as usize];
+        render(&mut px, Phase::Installing, None, 800);
+        let at = |x: u32, y: u32| px[(y * WIDTH + x) as usize];
+        // Ten pixels into the bar at 800ms (800/200 % 280 = 4px in, so the
+        // bar covers x=28..32); just past it stays the track colour.
+        assert_eq!(at(30, 144), ACCENT);
+        assert_eq!(at(200, 144), BTN_BG);
+    }
+}

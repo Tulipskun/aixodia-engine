@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
+mod install_dialog;
+
 struct BrowserSettings {
     executable: Option<String>,
     profiles: PathBuf,
@@ -316,6 +318,18 @@ pub(crate) fn launch_browser(runtime_dir: &Path, socket: &str) {
         path.as_deref().is_some_and(|path| on_path(name, path))
     }) else {
         tracing::warn!("desktop: no browser found on PATH; set browser= in screen.conf to select an executable");
+        // Nothing to show a browser window with, so ask on the desktop
+        // itself: a small self-drawn dialog offering to install Chromium
+        // (see install_dialog). Spawned so the pane that asked for a
+        // browser is not held up while a person decides.
+        let runtime_dir = runtime_dir.to_path_buf();
+        let socket = socket.to_owned();
+        drop(held);
+        std::thread::spawn(move || {
+            if install_dialog::prompt_and_install(&runtime_dir, &socket) {
+                launch_browser(&runtime_dir, &socket);
+            }
+        });
         return;
     };
     let profiles = settings.map_or_else(
