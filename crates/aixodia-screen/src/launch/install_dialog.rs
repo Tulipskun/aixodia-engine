@@ -225,7 +225,7 @@ impl Dialog {
             };
             let id = dialog.alloc();
             dialog.send(
-                Writer::new(3, 0)
+                Writer::new(registry, 0)
                     .uint(name)
                     .string(Some(interface))
                     .uint(version.min(cap))
