@@ -118,11 +118,17 @@ impl Dialog {
     fn send(&mut self, writer: Writer) -> io::Result<()> {
         let mut sent = 0usize;
         while sent < writer.bytes().len() {
-            let n = sys::send(
+            let n = match sys::send(
                 self.stream.as_raw_fd(),
                 &writer.bytes()[sent..],
                 if sent == 0 { &writer.fds } else { &[] },
-            )?;
+            ) {
+                Ok(n) => n,
+                // A signal (for example SIGCHLD when the installer exits)
+                // interrupting the send is not the pane going away.
+                Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -177,6 +183,10 @@ impl Dialog {
                 }
                 Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(out),
                 Err(ref err) if err.kind() == io::ErrorKind::TimedOut => return Ok(out),
+                // Interrupted by a signal: no data was lost, just retry.
+                // Fatal here, it silently killed the dialog exactly when
+                // the installer child exited and raised SIGCHLD.
+                Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -448,6 +458,28 @@ impl Dialog {
         let mut install_child: Option<std::process::Child> = None;
         let mut outcome = false;
         'wait: loop {
+            // The installer's result is taken before any socket wait, so
+            // a socket failure at the very moment it exits cannot lose a
+            // successful install (and the browser launch that follows).
+            if phase == Phase::Installing {
+                let done = match install_child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => Some(status.success()),
+                        Ok(None) => None,
+                        Err(_) => Some(false),
+                    },
+                    None => Some(false),
+                };
+                if let Some(ok) = done {
+                    outcome = ok;
+                    install_child = None;
+                    if ok {
+                        break 'wait;
+                    }
+                    phase = Phase::Failed;
+                    self.dirty = true;
+                }
+            }
             if self.dirty {
                 if let Err(err) = self.redraw(phase, started) {
                     tracing::warn!("desktop: the install prompt could not draw: {err}");
@@ -456,7 +488,10 @@ impl Dialog {
             }
             let messages = match self.poll(Duration::from_millis(100)) {
                 Ok(messages) => messages,
-                Err(_) => break 'wait,
+                Err(err) => {
+                    tracing::warn!("desktop: the install prompt stopped listening: {err}");
+                    break 'wait;
+                }
             };
             if install_child.is_some() && messages.is_empty() {
                 // The installer is running; fall through to the completion
@@ -549,31 +584,21 @@ impl Dialog {
                         }
                     }
                 }
-                Phase::Installing => {
-                    let done = match install_child.as_mut() {
-                        Some(child) => match child.try_wait() {
-                            Ok(Some(status)) => Some(status.success()),
-                            Ok(None) => None,
-                            Err(_) => Some(false),
-                        },
-                        None => Some(false),
-                    };
-                    if let Some(ok) = done {
-                        outcome = ok;
-                        install_child = None;
-                        if ok {
-                            break 'wait;
-                        }
-                        phase = Phase::Failed;
-                        self.dirty = true;
-                    }
-                }
+                // Checked at the top of the loop, before the socket wait.
+                Phase::Installing => {}
                 Phase::Failed => {
                     if escape || clicked == Some(Btn::Cancel) || clicked == Some(Btn::Install) {
                         break 'wait;
                     }
                 }
             }
+        }
+        // If the window went away while the installer was still running,
+        // its result still decides: wait for it on this dedicated thread
+        // rather than dropping the child and reporting a failure for an
+        // install that went on to succeed (leaving a zombie behind).
+        if let Some(mut child) = install_child.take() {
+            outcome = matches!(child.wait(), Ok(status) if status.success());
         }
         self.close();
         outcome
