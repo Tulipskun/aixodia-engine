@@ -458,12 +458,35 @@ fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
     if presented.is_empty() {
         return false;
     }
-    if let Ok(held) = auth.session_token.lock() {
-        if crate::http::constant_time_eq(held.as_bytes(), presented.as_bytes()) {
-            return true;
-        }
+    let held_hash = {
+        use sha2::Digest as _;
+        auth.session_token.lock().map(|held| {
+            let matches = crate::http::constant_time_eq(held.as_bytes(), presented.as_bytes());
+            (
+                matches,
+                hex(&sha2::Sha256::digest(held.as_bytes()))[..12].to_string(),
+            )
+        })
+    };
+    if let Ok((true, _)) = held_hash {
+        return true;
     }
-    !public && auth.is_owner(presented)
+    if !public && auth.is_owner(presented) {
+        return true;
+    }
+    // Hashes only, never a credential: enough to tell a blank bearer, the
+    // shared token, and some other token apart from the log line alone.
+    {
+        use sha2::Digest as _;
+        let presented_hash = hex(&sha2::Sha256::digest(presented.as_bytes()));
+        tracing::warn!(
+            "auth: rejected bearer len={} sha256={} held_sha256={}",
+            presented.len(),
+            &presented_hash[..12],
+            held_hash.map(|(_, hash)| hash).unwrap_or_default(),
+        );
+    }
+    false
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
