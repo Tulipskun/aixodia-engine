@@ -13,8 +13,7 @@
 //!   the engine's state directory and prints the link that carries it for a
 //!   browser to open.
 //!   The exchange endpoint spends the code and hands back a signed session
-//!   cookie. The app can get the same session from `/auth/token` by presenting
-//!   its GitHub token.
+//!   cookie.
 //! * That session cookie, on every request after.
 //! * The GitHub token itself, presented directly as a bearer. The app signs
 //!   in with GitHub once and holds that token on the phone; every engine it
@@ -58,11 +57,6 @@ pub const PAIR_PATH: &str = "/auth/connect";
 
 /// The file `aixodia start` writes its code and expiry into.
 pub const PAIR_FILE: &str = "pair.code";
-
-/// Where the app trades the GitHub token it signed in with for this engine's
-/// own session. Public, because holding a valid GitHub token *is* the
-/// credential; the answer is a cookie value, not a GitHub token.
-pub const TOKEN_PATH: &str = "/auth/token";
 
 /// The owner's GitHub login and the extra logins allowed beside it, as the
 /// launcher recorded them.
@@ -342,70 +336,6 @@ fn next_path(next: &str) -> String {
     }
 }
 
-/// Body of the token exchange: the GitHub access token the app holds.
-#[derive(Debug, Deserialize)]
-pub struct TokenBody {
-    /// A `gho_`/`ghu_`/`ghp_` token, or the login itself when the caller has
-    /// already proved who it is some other way (the CLI).
-    pub token: String,
-}
-
-/// Answers with this engine's session value for a caller who can prove they
-/// are the owner.
-///
-/// The proof is a GitHub token: `GET https://api.github.com/user` with it names
-/// an account, and that account has to be on the allowlist. The token is not
-/// stored and never leaves this function — what the app keeps is the signed
-/// session value, which the engine can check without any network at all. So
-/// signing in needs GitHub once, and every request afterwards is offline.
-async fn exchange(State(auth): State<Arc<Auth>>, Json(body): Json<TokenBody>) -> Response {
-    let presented = body.token.trim().to_string();
-    if presented.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "a token is required"})),
-        )
-            .into_response();
-    }
-
-    // A login (not a token) is accepted directly on the engine's own network:
-    // the CLI signs in with `gh` and already knows who it is. Once a tunnel
-    // makes the engine public, a login is a name anyone can read from GitHub,
-    // so only a real token — checked against GitHub below — is proof.
-    if !crate::gateway::is_public() && auth.is_owner(&presented) {
-        return session_answer(&auth, &presented);
-    }
-
-    match github_login(&presented).await {
-        Ok(login) if auth.is_owner(&login) => session_answer(&auth, &login),
-        Ok(login) => (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "not the owner", "login": login})),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "GitHub refused the token", "detail": err})),
-        )
-            .into_response(),
-    }
-}
-
-fn session_answer(auth: &Auth, login: &str) -> Response {
-    let expires = crate::tunnel::now_unix() + SESSION_TTL.as_secs() as i64;
-    Json(json!({
-        "login": login.to_ascii_lowercase(),
-        "token": auth.session_cookie(login, expires),
-        "expires_at": expires,
-    }))
-    .into_response()
-}
-
-/// The login a token belongs to, or the reason it could not be asked.
-async fn github_login(token: &str) -> Result<String, String> {
-    github_login_at(&github_api_base(), token).await
-}
-
 /// Where GitHub is asked. Overridable so the tests can answer locally
 /// instead of calling the real API with a fake token.
 fn github_api_base() -> String {
@@ -438,7 +368,6 @@ async fn github_login_at(base: &str, token: &str) -> Result<String, String> {
 pub fn router(auth: Arc<Auth>) -> Router {
     Router::new()
         .route(PAIR_PATH, get(connect))
-        .route(TOKEN_PATH, axum::routing::post(exchange))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(auth)
 }
@@ -474,7 +403,7 @@ fn bearer(headers: &HeaderMap) -> &str {
 /// credential. A socket dial that carries a ticket is let through here because
 /// only the handler that minted the ticket can spend it.
 fn is_public(path: &str, query: Option<&str>) -> bool {
-    if path == "/healthz" || path == PAIR_PATH || path == TOKEN_PATH {
+    if path == "/healthz" || path == PAIR_PATH {
         return true;
     }
     matches!(path, "/terminal" | "/api/screen") && query.is_some_and(|q| q.contains("ticket="))
@@ -517,29 +446,26 @@ async fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool 
             return true;
         }
     }
-    // A bearer can carry either of the two things this engine mints.
-    //
-    // The session value is what `/auth/token` answers with, and every transport
-    // in the app sends it as `Authorization: Bearer`. It is the same signed
-    // value the cookie holds, so it is checked the same way — signature,
-    // expiry, allowlist — and a token issued for a browser cannot outlive the
-    // account it names.
+    // A bearer carries a GitHub token, or on the machine's own network a
+    // bare login.
     //
     // A bare login is what the CLI presents on a LAN. It is compared as a login
     // rather than verified as a token, so nothing has to call GitHub to answer
     // — and for that same reason it is not accepted while a tunnel exposes the
     // engine, where the login is public knowledge rather than a secret.
     //
-    // A GitHub token presented directly is the third way in: the app signs in
-    // with GitHub once and holds that token on the phone, and every engine
-    // the account owns can verify it the same way the exchange does. The
-    // first presentation costs one call to GitHub; the cache in
-    // [`Auth::github_login_cached`] carries the rest.
+    // A GitHub token presented directly is the way in for the app: it signs
+    // in with GitHub once and holds that token on the phone, and every engine
+    // the account owns can verify it the same way. The first presentation
+    // costs one call to GitHub; the cache in
+    // [`Auth::github_login_cached`] carries the rest. A session value minted
+    // for a browser is not a bearer here: sessions are cookies from pairing,
+    // checked above, and nothing else presents them.
     let presented = bearer(headers);
     if presented.is_empty() {
         return false;
     }
-    if auth.session_login(presented).is_some() || (!public && auth.is_owner(presented)) {
+    if !public && auth.is_owner(presented) {
         return true;
     }
     auth.github_login_cached(presented).await.is_some()
@@ -621,6 +547,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_bare_login_opens_the_lan_but_not_a_tunnel() {
+        let mut no_github = auth(&["owner"]);
+        no_github.github_base = "http://127.0.0.1:1".to_string();
         let auth = auth(&["owner"]);
         let mut bare = HeaderMap::new();
         bare.insert(
@@ -636,15 +564,20 @@ mod tests {
             "a public GitHub login proves nothing once a tunnel exposes the engine"
         );
 
-        let cookie = auth.session_cookie("owner", crate::tunnel::now_unix() + 60);
+        // A session value minted for a browser cookie is not a bearer: the
+        // app presents its GitHub token instead, and a session string
+        // presented as one is just an unknown token. The GitHub lookup is
+        // pointed at a dead local port so the refusal does not depend on
+        // the real API answering about a fake token.
+        let cookie = no_github.session_cookie("owner", crate::tunnel::now_unix() + 60);
         let mut signed = HeaderMap::new();
         signed.insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {cookie}")).unwrap(),
         );
         assert!(
-            allowed_caller(&auth, &signed, true).await,
-            "the session the exchange mints still opens a tunnel"
+            !allowed_caller(&no_github, &signed, true).await,
+            "a pairing session presented as a bearer opens nothing"
         );
     }
 
@@ -823,93 +756,13 @@ mod tests {
         std::env::remove_var("AIXODIA_STATE_DIR");
     }
 
-    /// The exchange the app uses: the login it proved is traded for a cookie,
-    /// and that cookie opens the door. A login outside the allowlist is
-    /// refused before any cookie is minted.
-    #[tokio::test]
-    async fn a_proven_login_is_traded_for_a_cookie_that_opens_the_door() {
-        use tower::ServiceExt as _;
-
-        let auth = Arc::new(auth(&["owner"]));
-        let door = Router::new()
-            .route("/secret", axum::routing::get(|| async { "open" }))
-            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard))
-            .merge(router(auth.clone()));
-
-        let refused = door
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(TOKEN_PATH)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"token":"stranger"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
-
-        let granted = door
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(TOKEN_PATH)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"token":"owner"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(granted.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(granted.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let session = json["token"].as_str().unwrap();
-        assert_eq!(json["login"], "owner");
-
-        let opened = door
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/secret")
-                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(opened.status(), StatusCode::OK);
-
-        // The app's transports carry the same value as a bearer, so it has to
-        // be accepted there too — otherwise a sign-in succeeds and every
-        // request after it is refused.
-        let as_bearer = door
-            .oneshot(
-                Request::builder()
-                    .uri("/secret")
-                    .header(header::AUTHORIZATION, format!("Bearer {session}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            as_bearer.status(),
-            StatusCode::OK,
-            "the session the exchange answers with has to work as a bearer"
-        );
-    }
-
     #[test]
-    fn healthz_and_the_exchange_are_reachable_without_a_session() {
+    fn healthz_and_pairing_are_reachable_without_a_session() {
         assert!(is_public("/healthz", None));
         assert!(is_public(PAIR_PATH, Some("code=x")));
         assert!(
-            is_public(TOKEN_PATH, None),
-            "the token exchange is the door"
+            !is_public("/auth/token", None),
+            "there is no token exchange to reach without a credential"
         );
         assert!(is_public("/terminal", Some("ticket=abc")));
         assert!(!is_public("/api/settings", None));
