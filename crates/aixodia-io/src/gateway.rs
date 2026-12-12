@@ -151,6 +151,15 @@ impl Gateway {
 
 async fn healthz(State(g): State<Arc<Gateway>>) -> Response {
     let metrics = system_metrics().await;
+    let cores = usable_cores().await;
+    let started = g.started_at();
+    let cpu_percent = metrics.cpu_percent;
+    let memory_percent = percent_of(metrics.memory_used, metrics.memory_total);
+    let memory_used_bytes = metrics.memory_used;
+    let memory_total_bytes = metrics.memory_total;
+    let disk_percent = percent_of(metrics.disk_used, metrics.disk_total);
+    let disk_used_bytes = metrics.disk_used;
+    let disk_total_bytes = metrics.disk_total;
     write_json(
         StatusCode::OK,
         json!({
@@ -158,11 +167,32 @@ async fn healthz(State(g): State<Arc<Gateway>>) -> Response {
             "instance": g.instance.read().unwrap_or_else(|e| e.into_inner()).clone(),
             "version": VERSION,
             "pid": std::process::id(),
-            "started": g.started_at(),
-            "uptime": uptime(g.started_at()),
+            "started": started,
+            "uptime": uptime(started),
             "metrics": metrics,
+            // The same readings flat, in the shape the phone's card
+            // parser was built against. Nested-only replies left every
+            // metric null on the phone (percentages are derived here,
+            // from the same numbers, so the two shapes cannot drift).
+            "cpu_percent": cpu_percent,
+            "cpu_cores": cores,
+            "memory_percent": memory_percent,
+            "memory_used_bytes": memory_used_bytes,
+            "memory_total_bytes": memory_total_bytes,
+            "disk_percent": disk_percent,
+            "disk_used_bytes": disk_used_bytes,
+            "disk_total_bytes": disk_total_bytes,
+            "uptime_seconds": (now_unix() - started).max(0) as f64,
         }),
     )
+}
+
+/// A used/total share as a percentage, clamped to what a bar can draw.
+fn percent_of(used: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
 }
 
 fn uptime(started: i64) -> String {
@@ -426,5 +456,13 @@ mod tests {
     fn uptime_is_truncated_to_seconds() {
         let now = now_unix();
         assert_eq!(uptime(now - 3661), "1h1m1s");
+    }
+
+    #[test]
+    fn percent_of_shares_and_clamps() {
+        assert_eq!(percent_of(50, 200), 25.0);
+        assert!((percent_of(1, 3) - 33.3333).abs() < 0.001);
+        assert_eq!(percent_of(10, 0), 0.0);
+        assert_eq!(percent_of(300, 200), 100.0);
     }
 }
