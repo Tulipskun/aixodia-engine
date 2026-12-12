@@ -33,6 +33,18 @@ pub struct Config {
     pub shutdown: CancellationToken,
     /// Shared session token slot; the direct-UDP key derives from it.
     pub session_token: Arc<std::sync::Mutex<String>>,
+    /// Direct-UDP socket bound once per process (fixed port), shared by
+    /// the one live session instead of rebinding per session.
+    pub direct: tokio::sync::OnceCell<Option<(udp::DirectUdp, std::net::SocketAddr)>>,
+    /// Routes of the currently live session (tagged with its generation
+    /// so a stale session cannot clear a newer one's routes).
+    pub direct_routes: Arc<std::sync::Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
+    pub direct_recv_started: std::sync::atomic::AtomicBool,
+    pub direct_session_gen: std::sync::atomic::AtomicU64,
+    /// Live session's shutdown token: a new session cancels it, so only
+    /// one phone uses the engine (and its single learned UDP peer) at a
+    /// time instead of two phones cross-delivering each other's packets.
+    pub direct_kick: Arc<std::sync::Mutex<Option<CancellationToken>>>,
 }
 
 /// Mount behind the engine's authentication guard, which strips any external
@@ -78,20 +90,28 @@ impl WebSocketOut {
 async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
     let shutdown = cfg.shutdown.child_token();
     let _close_children = shutdown.clone().drop_guard();
+    // One live session at a time: kick the previous phone's session off
+    // so the shared direct socket's single learned peer can only ever
+    // belong to the session currently being served.
+    if let Ok(mut kick) = cfg.direct_kick.lock() {
+        if let Some(previous) = kick.replace(shutdown.clone()) {
+            previous.cancel();
+        }
+    }
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel(4 * WINDOW);
     let out = WebSocketOut(tx);
-    // One UDP socket per room session: a process-wide socket with a
-    // single learned peer cross-delivers packets when two phones share
-    // this engine at once (the other phone's replies never arrive).
-    let direct = {
-        let token = cfg
-            .session_token
-            .lock()
-            .map(|token| token.clone())
-            .unwrap_or_default();
-        udp::DirectUdp::bind(udp::derive_key(&token)).await
-    };
+    let direct = cfg
+        .direct
+        .get_or_init(|| async {
+            let token = cfg
+                .session_token
+                .lock()
+                .map(|token| token.clone())
+                .unwrap_or_default();
+            udp::DirectUdp::bind(udp::derive_key(&token)).await
+        })
+        .await;
     let direct_handle = direct.as_ref().map(|(direct, _)| direct.clone());
     let udp_endpoint = direct.as_ref().map(|(_, addr)| addr.to_string());
     let channels = Channel::ALL.map(|channel| {
@@ -117,11 +137,26 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
         });
         events
     });
-    if let Some((direct, _)) = &direct {
-        direct
-            .clone()
-            .spawn_recv(channels.clone(), shutdown.clone());
-        direct.clone().spawn_probe(shutdown.clone());
+    if let Some((direct, _)) = direct.as_ref() {
+        if !cfg
+            .direct_recv_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Process-lifetime tasks on the root shutdown token, NOT this
+            // session's child token: tying them to the first session made
+            // them die with it, leaving the bound socket unread forever.
+            direct
+                .clone()
+                .spawn_recv(cfg.direct_routes.clone(), cfg.shutdown.clone());
+            direct.clone().spawn_probe(cfg.shutdown.clone());
+        }
+    }
+    let session_gen = cfg
+        .direct_session_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    if let Ok(mut routes) = cfg.direct_routes.lock() {
+        *routes = Some((session_gen, channels.clone()));
     }
     let read = async {
         while let Some(message) =
@@ -163,9 +198,15 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
             tokio::time::timeout(Duration::from_secs(15), sink.send(message)).await??;
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = read => result,
         result = write => result,
         _ = shutdown.cancelled() => Ok(()),
+    };
+    if let Ok(mut routes) = cfg.direct_routes.lock() {
+        if routes.as_ref().is_some_and(|(gen, _)| *gen == session_gen) {
+            *routes = None;
+        }
     }
+    result
 }
