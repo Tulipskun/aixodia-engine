@@ -38,6 +38,47 @@ use aixodia_terminal::Server as TerminalServer;
 
 use tunnel::{now_unix, version_string};
 
+/// Reloadable log filter. The launcher strips AIXODIA_* env vars before
+/// spawning the engine, so the level cannot be changed on a running
+/// engine from outside that way. Instead a background task re-reads
+/// <state-dir>/log-filter every few seconds and swaps this filter in
+/// place: writing e.g. `info,rtc_ice=debug` there changes verbosity
+/// with no restart. Deleting the file keeps the last filter.
+struct DynFilter(Arc<std::sync::RwLock<tracing_subscriber::EnvFilter>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DynFilter {
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.0
+            .read()
+            .map(|filter| filter.enabled(metadata, ctx))
+            .unwrap_or(true)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing_subscriber::filter::LevelFilter> {
+        self.0
+            .read()
+            .ok()
+            .and_then(|filter| filter.max_level_hint())
+    }
+}
+
+fn init_logging() -> Arc<std::sync::RwLock<tracing_subscriber::EnvFilter>> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let filter = tracing_subscriber::EnvFilter::try_from_env("AIXODIA_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let shared = Arc::new(std::sync::RwLock::new(filter));
+    let _ = tracing_subscriber::registry()
+        .with(DynFilter(shared.clone()))
+        .with(tracing_subscriber::fmt::layer())
+        .try_init();
+    shared
+}
+
 fn main() {
     // `publish` is a one-shot command using the blocking gh CLI. It does not
     // need the server runtime.
@@ -52,9 +93,31 @@ fn main() {
 }
 
 async fn async_main() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AIXODIA_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let log_filter = init_logging();
+    {
+        let shared = log_filter.clone();
+        tokio::spawn(async move {
+            let path = aixodia_state::state_dir().join("log-filter");
+            let mut last = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Ok(text) = tokio::fs::read_to_string(&path).await else {
+                    continue;
+                };
+                let text = text.trim();
+                if text.is_empty() || text == last {
+                    continue;
+                }
+                if let Ok(filter) = tracing_subscriber::EnvFilter::try_new(text) {
+                    if let Ok(mut current) = shared.write() {
+                        *current = filter;
+                    }
+                    last = text.to_string();
+                    eprintln!("log filter reloaded from {}: {text}", path.display());
+                }
+            }
+        });
+    }
 
     tunnel::set_started_at(now_unix());
 
