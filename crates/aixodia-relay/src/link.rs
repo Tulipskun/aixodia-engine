@@ -32,7 +32,10 @@ pub(crate) struct Link {
     pending: BTreeMap<u64, Bytes>,
     reorder: BTreeMap<u64, Packet>,
     last_attempt: u32,
-    direct: Option<Attempt>,
+    /// Live sub-attempts racing in parallel for this channel, and the
+    /// wire id of the first to prove (the winner carries traffic).
+    attempts: Vec<Attempt>,
+    winner: Option<u32>,
 }
 
 impl Link {
@@ -54,7 +57,8 @@ impl Link {
             pending: BTreeMap::new(),
             reorder: BTreeMap::new(),
             last_attempt: 0,
-            direct: None,
+            attempts: Vec::new(),
+            winner: None,
         }
     }
 
@@ -70,10 +74,14 @@ impl Link {
                     }
                 }
                 _ = timer.tick() => {
-                    if let Some(direct) = self.direct.as_mut() {
+                    let mut dead = Vec::new();
+                    for direct in &mut self.attempts {
                         if !direct.heartbeat().await {
-                            self.fallback(true).await?;
+                            dead.push(direct.id);
                         }
+                    }
+                    for id in dead {
+                        self.remove_attempt(id, true).await?;
                     }
                 }
             }
@@ -85,24 +93,47 @@ impl Link {
             Event::Control(control) => self.control(control).await?,
             Event::Packet(seq, packet) => self.receive(seq, packet).await?,
             Event::Open(attempt, dc) if self.is_current(attempt) => {
-                let direct = self.direct.as_mut().unwrap();
-                direct.channel = Some(dc);
-                if !direct.heartbeat().await {
-                    self.fallback(true).await?;
+                let connected = {
+                    let direct = self
+                        .attempts
+                        .iter_mut()
+                        .find(|direct| direct.id == attempt)
+                        .unwrap();
+                    direct.channel = Some(dc);
+                    direct.heartbeat().await
+                };
+                if !connected {
+                    self.remove_attempt(attempt, true).await?;
                 }
             }
             Event::Direct(attempt, is_text, bytes) if self.is_current(attempt) => {
                 if is_text {
-                    if !self.direct.as_mut().unwrap().probe_message(&bytes).await {
-                        self.fallback(true).await?;
+                    let alive = {
+                        let direct = self
+                            .attempts
+                            .iter_mut()
+                            .find(|direct| direct.id == attempt)
+                            .unwrap();
+                        direct.probe_message(&bytes).await
+                    };
+                    if !alive {
+                        self.remove_attempt(attempt, true).await?;
+                    } else {
+                        self.elect_if_first(attempt).await?;
                     }
-                } else if self.direct.as_ref().unwrap().echoed {
+                } else if self
+                    .attempts
+                    .iter()
+                    .any(|direct| direct.id == attempt && direct.echoed)
+                {
                     let (channel, seq, packet) = Packet::decode(bytes)?;
                     ensure!(channel == self.channel, "packet on the wrong data channel");
                     self.receive(seq, packet).await?;
                 }
             }
-            Event::Closed(attempt) if self.is_current(attempt) => self.fallback(true).await?,
+            Event::Closed(attempt) if self.is_current(attempt) => {
+                self.remove_attempt(attempt, true).await?
+            }
             _ => {}
         }
         Ok(())
@@ -117,8 +148,7 @@ impl Link {
             Control::Credit { stream, .. } => self.streams.credit(stream)?,
             Control::Offer { attempt, sdp, .. } if attempt > self.last_attempt => {
                 self.last_attempt = attempt;
-                self.fallback(false).await?;
-                self.direct = Some(rtc::start(
+                self.attempts.push(rtc::start(
                     self.channel,
                     attempt,
                     sdp,
@@ -129,20 +159,20 @@ impl Link {
             Control::Ice {
                 attempt, candidate, ..
             } if self.is_current(attempt) => {
-                if self
-                    .direct
-                    .as_ref()
-                    .unwrap()
-                    .candidates
-                    .try_send(candidate)
-                    .is_err()
-                    && !self.direct.as_ref().unwrap().ever_proved
-                {
-                    self.fallback(true).await?;
+                let full = {
+                    let direct = self
+                        .attempts
+                        .iter()
+                        .find(|direct| direct.id == attempt)
+                        .unwrap();
+                    direct.candidates.try_send(candidate).is_err() && !direct.ever_proved
+                };
+                if full {
+                    self.remove_attempt(attempt, true).await?;
                 }
             }
             Control::Down { attempt, .. } if self.is_current(attempt) => {
-                self.fallback(false).await?
+                self.remove_attempt(attempt, false).await?
             }
             _ => {}
         }
@@ -150,9 +180,38 @@ impl Link {
     }
 
     fn is_current(&self, attempt: u32) -> bool {
-        self.direct
-            .as_ref()
-            .is_some_and(|direct| direct.id == attempt)
+        self.attempts.iter().any(|direct| direct.id == attempt)
+    }
+
+    /// The first sub-attempt to prove wins the channel; later provers and
+    /// never-proved losers are closed so only the punched path remains.
+    async fn elect_if_first(&mut self, attempt: u32) -> Result<()> {
+        let proved = self
+            .attempts
+            .iter()
+            .any(|direct| direct.id == attempt && direct.ever_proved);
+        if !proved {
+            return Ok(());
+        }
+        match self.winner {
+            None => {
+                self.winner = Some(attempt);
+                let losers: Vec<u32> = self
+                    .attempts
+                    .iter()
+                    .map(|direct| direct.id)
+                    .filter(|&id| id != attempt)
+                    .collect();
+                for loser in losers {
+                    self.remove_attempt(loser, true).await?;
+                }
+            }
+            Some(winner) if winner != attempt => {
+                self.remove_attempt(attempt, true).await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn receive(&mut self, seq: u64, packet: Packet) -> Result<()> {
@@ -184,39 +243,56 @@ impl Link {
         self.sent += 1;
         let bytes = packet.encode(self.channel, self.sent);
         self.pending.insert(self.sent, bytes.clone());
-        if self.direct.as_ref().is_some_and(|direct| direct.proved) {
-            let sent = self.direct.as_ref().unwrap().send_binary(&bytes).await;
+        let winner = self
+            .winner
+            .filter(|id| self.attempts.iter().any(|a| a.id == *id && a.proved));
+        if let Some(winner) = winner {
+            let sent = self
+                .attempts
+                .iter()
+                .find(|direct| direct.id == winner)
+                .unwrap()
+                .send_binary(&bytes)
+                .await;
             if sent {
                 return Ok(());
             }
             // The packet that failed to send is already in the journal.
-            // A once-proved attempt is only suspended — traffic returns to
-            // the WebSocket while its probes keep trying to reprove on
-            // the same punched pair — instead of being torn down and
-            // redialed from zero at the next hiccup.
-            if self.direct.as_ref().unwrap().ever_proved {
-                self.direct.as_mut().unwrap().suspend();
-                tracing::debug!(
-                    channel = self.channel.label(),
-                    "room channel suspended direct path, probing to reprove"
-                );
-                for pending in self.pending.values() {
-                    self.ws.send(Message::Binary(pending.to_vec())).await?;
-                }
-                return Ok(());
+            // The winner is only suspended — traffic returns to the
+            // WebSocket while its probes keep trying to reprove on the
+            // same punched pair — instead of being torn down and
+            // redialed from zero at the next hiccup. (Proved implies
+            // ever-proved, so no removal branch is needed here.)
+            self.attempts
+                .iter_mut()
+                .find(|direct| direct.id == winner)
+                .unwrap()
+                .suspend();
+            tracing::debug!(
+                channel = self.channel.label(),
+                "room channel suspended direct path, probing to reprove"
+            );
+            for pending in self.pending.values() {
+                self.ws.send(Message::Binary(pending.to_vec())).await?;
             }
-            return self.fallback(true).await;
+            return Ok(());
         }
         self.ws.send(Message::Binary(bytes.to_vec())).await
     }
 
-    async fn fallback(&mut self, notify: bool) -> Result<()> {
-        let Some(direct) = self.direct.take() else {
+    /// Close one sub-attempt, optionally telling the phone. Removing the
+    /// winner replays the journal over the WebSocket, since its packets
+    /// may have gone direct.
+    async fn remove_attempt(&mut self, id: u32, notify: bool) -> Result<()> {
+        let Some(pos) = self.attempts.iter().position(|direct| direct.id == id) else {
             return Ok(());
         };
-        let id = direct.id;
-        let was_direct = direct.proved;
-        drop(direct);
+        let attempt = self.attempts.remove(pos);
+        let was_winner = self.winner == Some(id) && attempt.ever_proved;
+        if self.winner == Some(id) {
+            self.winner = None;
+        }
+        drop(attempt);
         if notify {
             self.ws
                 .control(Control::Down {
@@ -225,7 +301,7 @@ impl Link {
                 })
                 .await?;
         }
-        if was_direct {
+        if was_winner {
             tracing::debug!(
                 channel = self.channel.label(),
                 attempt = id,

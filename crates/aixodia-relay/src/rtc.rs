@@ -44,8 +44,14 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 const PREDICT_RANGE: i32 = 120;
 
 /// Guessed neighbours of a received srflx candidate: same address and
-/// related address, ports shifted by every offset in ±PREDICT_RANGE.
-fn predicted_candidates(candidate: &RTCIceCandidateInit) -> Vec<RTCIceCandidateInit> {
+/// related address, ports shifted by the offsets for this sub-attempt.
+///
+/// Parallel sub-attempts partition the delta range instead of repeating
+/// the same window: sub 0 covers ±PREDICT_RANGE (the likeliest deltas),
+/// sub 1 covers the next band above (+121..=+360), sub 2 the band below
+/// (-121..=-360). Each sub stays within the agent's 256-candidate table,
+/// but the group covers ±360 ports of delta per dial round.
+fn predicted_candidates(candidate: &RTCIceCandidateInit, sub: u32) -> Vec<RTCIceCandidateInit> {
     let tokens: Vec<&str> = candidate.candidate.split_whitespace().collect();
     if tokens.len() < 8 || tokens[6] != "typ" || tokens[7] != "srflx" {
         return Vec::new();
@@ -54,27 +60,38 @@ fn predicted_candidates(candidate: &RTCIceCandidateInit) -> Vec<RTCIceCandidateI
         return Vec::new();
     };
     let priority: u32 = tokens[3].parse().unwrap_or(1);
-    let mut out = Vec::new();
-    // Near ports first, and priority tapering with distance, so the
-    // likeliest mapping is checked early in the dial window instead of
-    // after a thousand long shots.
-    for radius in 1..=PREDICT_RANGE {
-        for delta in [radius, -radius] {
-            let guessed = port + delta;
-            if !(1..=65535).contains(&guessed) {
-                continue;
+    // Near ports first within each band, priority tapering with distance,
+    // so the likeliest mapping is checked early in the dial window.
+    let mut deltas: Vec<i32> = Vec::new();
+    match sub {
+        1 => deltas.extend((PREDICT_RANGE + 1)..=(3 * PREDICT_RANGE)),
+        2 => deltas.extend((-(3 * PREDICT_RANGE))..=-(PREDICT_RANGE + 1)),
+        _ => {
+            for radius in 1..=PREDICT_RANGE {
+                deltas.push(radius);
+                deltas.push(-radius);
             }
-            let mut parts: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
-            parts[0] = format!("{}p{}", tokens[0], guessed);
-            parts[3] = priority
-                .saturating_sub(radius as u32 * 100_000)
-                .max(1)
-                .to_string();
-            parts[5] = guessed.to_string();
-            let mut guess = candidate.clone();
-            guess.candidate = parts.join(" ");
-            out.push(guess);
         }
+    }
+    if sub == 2 {
+        deltas.reverse();
+    }
+    let mut out = Vec::new();
+    for delta in deltas {
+        let guessed = port + delta;
+        if !(1..=65535).contains(&guessed) {
+            continue;
+        }
+        let mut parts: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+        parts[0] = format!("{}p{}", tokens[0], guessed);
+        parts[3] = priority
+            .saturating_sub(delta.unsigned_abs() * 100_000)
+            .max(1)
+            .to_string();
+        parts[5] = guessed.to_string();
+        let mut guess = candidate.clone();
+        guess.candidate = parts.join(" ");
+        out.push(guess);
     }
     out
 }
@@ -261,7 +278,9 @@ async fn run(
         loop {
             tokio::select! {
                 Some(candidate) = remote.recv() => {
-                    let predicted = predicted_candidates(&candidate);
+                    // Wire ids encode group*8+sub (see the app's RoomClient);
+                    // the sub selects this attempt's spray band.
+                    let predicted = predicted_candidates(&candidate, attempt % 8);
                     if let Err(err) = peer.add_candidate(candidate).await {
                         tracing::debug!(%err, "room ICE candidate unavailable");
                     }
@@ -351,7 +370,7 @@ mod tests {
         let srflx = candidate(
             "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
         );
-        let guesses = predicted_candidates(&srflx);
+        let guesses = predicted_candidates(&srflx, 0);
         assert_eq!(guesses.len(), 240);
         assert!(guesses
             .iter()
@@ -380,17 +399,38 @@ mod tests {
     }
 
     #[test]
+    fn sub_attempts_spray_disjoint_bands() {
+        let srflx = candidate(
+            "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
+        );
+        let port_of =
+            |text: &str| -> i32 { text.split_whitespace().nth(5).unwrap().parse().unwrap() };
+        let above = predicted_candidates(&srflx, 1);
+        assert_eq!(above.len(), 240);
+        assert!(above
+            .iter()
+            .all(|g| (121..=360).contains(&(port_of(&g.candidate) - 53489))));
+        assert_eq!(port_of(&above[0].candidate) - 53489, 121);
+        let below = predicted_candidates(&srflx, 2);
+        assert_eq!(below.len(), 240);
+        assert!(below
+            .iter()
+            .all(|g| (-360..=-121).contains(&(port_of(&g.candidate) - 53489))));
+        assert_eq!(port_of(&below[0].candidate) - 53489, -121);
+    }
+
+    #[test]
     fn non_srflx_and_garbage_yield_no_guesses() {
         let host = candidate("candidate:1 1 udp 2122260223 192.168.0.100 53489 typ host");
-        assert!(predicted_candidates(&host).is_empty());
-        assert!(predicted_candidates(&candidate("not a candidate")).is_empty());
-        assert!(predicted_candidates(&candidate("")).is_empty());
+        assert!(predicted_candidates(&host, 0).is_empty());
+        assert!(predicted_candidates(&candidate("not a candidate"), 0).is_empty());
+        assert!(predicted_candidates(&candidate(""), 0).is_empty());
     }
 
     #[test]
     fn guesses_stay_inside_the_port_range() {
         let edge = candidate("candidate:1 1 udp 1 10.0.0.1 10 typ srflx raddr 10.0.0.1 rport 10");
-        let guesses = predicted_candidates(&edge);
+        let guesses = predicted_candidates(&edge, 0);
         assert!(guesses.iter().all(|g| {
             let port: i32 = g
                 .candidate
