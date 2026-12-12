@@ -250,8 +250,19 @@ async fn build(
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(servers.into_iter().map(IceServer::into_rtc).collect())
         .build();
+    // Answer as the DTLS server. The default (ICE-derived) answering role
+    // makes this side the DTLS client, which leaves both peers acting as
+    // SCTP clients: simultaneous INITs that neither endpoint accepts
+    // (the SCTP endpoint refuses the peer's first packet indefinitely),
+    // so channels stall after ICE and abort seconds later. The phone
+    // offers, so it is the DTLS+SCTP client; answering as server keeps
+    // exactly one initiator.
+    let setting_engine = webrtc::peer_connection::SettingEngineBuilder::new()
+        .with_answering_dtls_role(rtc::peer_connection::transport::RTCDtlsRole::Server)
+        .build();
     let connection = PeerConnectionBuilder::new()
         .with_configuration(config)
+        .with_setting_engine(setting_engine)
         .with_handler(Arc::new(Handler {
             candidates: candidate_tx,
             channels: channel_tx.clone(),
