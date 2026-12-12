@@ -71,6 +71,11 @@ pub(crate) struct Attempt {
     pub candidates: mpsc::Sender<RTCIceCandidateInit>,
     pub channel: Option<DataChannel>,
     pub proved: bool,
+    /// Whether this attempt has ever proved. A proved attempt that stalls
+    /// is suspended (traffic goes back to the WebSocket) but kept alive
+    /// to reprove on its own, exactly like a mesh VPN's persistent path —
+    /// only a never-proved attempt is dialed out after DIAL_TIMEOUT.
+    pub ever_proved: bool,
     pub echoed: bool,
     started: Instant,
     last_probe: Instant,
@@ -80,15 +85,34 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    /// Stop sending over the direct path without giving up on it: the
+    /// WebSocket carries traffic while probes keep trying to reprove.
+    pub fn suspend(&mut self) {
+        self.proved = false;
+    }
+
     pub async fn heartbeat(&mut self) -> bool {
-        if !self.proved && self.started.elapsed() >= DIAL_TIMEOUT {
+        if !self.ever_proved && self.started.elapsed() >= DIAL_TIMEOUT {
             return false;
         }
         let Some(channel) = &self.channel else {
             return true;
         };
         if self.awaiting_echo {
-            return self.last_probe.elapsed() < PROBE_TIMEOUT;
+            if self.last_probe.elapsed() < PROBE_TIMEOUT {
+                return true;
+            }
+            // The echo is overdue. If this attempt once proved, suspend
+            // direct sending and keep probing on the next cycles rather
+            // than tearing the peer down — the ICE agent recovers the
+            // pair on its own once the path does, and throwing the
+            // punched mapping away is what made recovery start from
+            // zero every hiccup.
+            self.proved = false;
+            self.awaiting_echo = false;
+            if !self.ever_proved {
+                return false;
+            }
         }
         if self.nonce != 0 && self.last_probe.elapsed() < PROBE_EVERY {
             return true;
@@ -96,7 +120,12 @@ impl Attempt {
         self.nonce += 1;
         self.last_probe = Instant::now();
         self.awaiting_echo = true;
-        send_text(channel, &format!("probe:{}", self.nonce)).await
+        let sent = send_text(channel, &format!("probe:{}", self.nonce)).await;
+        if !sent {
+            self.awaiting_echo = false;
+            self.proved = false;
+        }
+        sent || self.ever_proved
     }
 
     pub async fn probe_message(&mut self, message: &[u8]) -> bool {
@@ -111,7 +140,13 @@ impl Attempt {
             .and_then(|value| value.parse::<u64>().ok())
         {
             self.echoed = send_text(channel, &format!("echo:{nonce}")).await;
-            return self.echoed;
+            if !self.echoed {
+                // Congested or stalled direct path: suspend sending on
+                // it, but a once-proved attempt stays alive to reprove.
+                self.proved = false;
+                return self.ever_proved;
+            }
+            return true;
         }
         if text
             .strip_prefix("echo:")
@@ -121,6 +156,7 @@ impl Attempt {
         {
             self.awaiting_echo = false;
             self.proved = true;
+            self.ever_proved = true;
         }
         true
     }
@@ -166,6 +202,7 @@ pub(crate) fn start(
         candidates,
         channel: None,
         proved: false,
+        ever_proved: false,
         echoed: false,
         started: Instant::now(),
         last_probe: Instant::now(),
