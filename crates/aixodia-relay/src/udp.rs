@@ -181,8 +181,10 @@ impl DirectUdp {
                     Err(_) => continue,
                 };
                 let Some((kind, payload)) = self.open(&buf[..n]) else {
+                    tracing::debug!(%src, len = n, "room udp: undecryptable datagram dropped");
                     continue;
                 };
+                tracing::debug!(%src, kind, len = n, "room udp: datagram received");
                 // Any authenticated datagram teaches us the peer's real
                 // address (including HELLO_ACK replies to our spray).
                 self.learn(src);
@@ -267,6 +269,7 @@ impl DirectUdp {
                 if noted_at.elapsed() > Duration::from_secs(120) {
                     continue;
                 }
+                let mut sent = 0u32;
                 for _ in 0..64 {
                     let delta = offsets[index % offsets.len()];
                     index += 1;
@@ -278,7 +281,12 @@ impl DirectUdp {
                     }
                     let mut target = base;
                     target.set_port(port);
-                    self.seal_send(target, T_HELLO, b"probe").await;
+                    if self.seal_send(target, T_HELLO, b"probe").await {
+                        sent += 1;
+                    }
+                }
+                if index % offsets.len() < 64 {
+                    tracing::debug!(%base, sent, "room udp: probe sweep wrapped");
                 }
             }
         });
