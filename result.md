@@ -1,6 +1,7 @@
 # AIxodia Direct P2P — ผลลัพธ์และข้อจำกัด
 
-อัปเดต: 2026-12-12T15:53Z  
+อัปเดตล่าสุด: 2026-12-12T15:55:52Z  
+สถานะในเอกสารอ้างอิง commit: `27285ed` (docs: fix result.md line breaks and numbering)  
 อ้างอิงแผน: `task.md` (commit `e36ccef`)  
 Engine HEAD ที่ release แล้ว: `e43cff3` (release digest `acbeb9b4cbb16d1404fb6077c7f9143f53c6e9457c00be267f21e3be39c49a74`)  
 App HEAD ที่ release แล้ว: `a44a78b` (`versionName 1.0.202612121539`)  
@@ -77,7 +78,7 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 
 ### 5.1 ยังไม่ยืนยัน / ค้างอยู่
 
-1. **fix `e43cff3` ทำให้ learn เกิดแล้ว 1 ครั้ง (15:53:42Z) แต่ยังไม่ proved ต่อเนื่อง** — ยังไม่เห็น PING/DATA ต่อหลัง HELLO_ACK ในรอบเฝ้าแรก ต้องเฝ้า log รอบยาวและเช็ค Transport ในแอปว่าหลุดกลับ WSS หรือไม่2. **public port ที่ STUN คืนมาไม่คงที่** — หลัง restart 15:53 engine publish `172.241.7.165:64342` ทั้งที่ bind โลคัล 40241 ขัดกับสมมติฐาน port-preserving เดิม ชี้ว่า mapping ของ provider เป็น endpoint-dependent/phone-initiated ไปยังพอร์ตที่ publish อาจถูกทิ้งได้แม้ spray reply จะผ่าน3. **hard bound ของเวลาไป P2P ยังไม่มี** ต่อ dial เป็นอิสระต่อกัน การโดนพอร์ตเป็นความน่าจะเป็นภายใต้ NAT ปัจจุบัน4. **sg6 ยังไม่ deploy v2 + probe fix** ตามวินัย verify sg3 ก่อน ค่อย deploy sg65. **main phone ตรวจระยะไกลไม่ได้** ไม่ทราบ `versionName` ที่แสดงจริงบนเครื่องนั้น อย่า overwrite งานนี้ด้วยการเดาว่าอัปเดต/ไม่อัปเดต6. **ยังไม่มี packet capture ยืนยันว่าไม่มี TURN/DERP traffic** (Phase 6 acceptance ของ task.md ยังไม่เสร็จ)7. **ยังไม่ได้ทดสอบจริงทุกเครือข่าย** (cellular หลายค่าย, WiFi หลาย router, NAT rebinding/handover, restart WiFi/app)
+1. **fix `e43cff3` ทำให้ learn เกิดแล้ว 2 ครั้ง (15:53:42Z และ 15:55:49Z คนละพอร์ตต้นทาง) แต่ยังไม่ proved ต่อเนื่อง** — ยังไม่เห็น PING (kind=4) หรือ DATA (kind=3) ต่อหลัง HELLO_ACK ต้องเฝ้า log รอบยาวและเช็ค Transport ในแอปว่าหลุดกลับ WSS หรือไม่2. **public port ที่ STUN คืนมาไม่คงที่** — หลัง restart 15:53 engine publish `172.241.7.165:64342` ทั้งที่ bind โลคัล 40241 ขัดกับสมมติฐาน port-preserving เดิม ชี้ว่า mapping ของ provider เป็น endpoint-dependent/phone-initiated ไปยังพอร์ตที่ publish อาจถูกทิ้งได้แม้ spray reply จะผ่าน3. **hard bound ของเวลาไป P2P ยังไม่มี** ต่อ dial เป็นอิสระต่อกัน การโดนพอร์ตเป็นความน่าจะเป็นภายใต้ NAT ปัจจุบัน4. **sg6 ยังไม่ deploy v2 + probe fix** ตามวินัย verify sg3 ก่อน ค่อย deploy sg65. **main phone ตรวจระยะไกลไม่ได้** ไม่ทราบ `versionName` ที่แสดงจริงบนเครื่องนั้น อย่า overwrite งานนี้ด้วยการเดาว่าอัปเดต/ไม่อัปเดต6. **ยังไม่มี packet capture ยืนยันว่าไม่มี TURN/DERP traffic** (Phase 6 acceptance ของ task.md ยังไม่เสร็จ)7. **ยังไม่ได้ทดสอบจริงทุกเครือข่าย** (cellular หลายค่าย, WiFi หลาย router, NAT rebinding/handover, restart WiFi/app)
 ### 5.2 ข้อจำกัดเชิงออกแบบที่ยอมรับ/ยังอยู่
 
 7. **Spray budget ยังถูก reset ทุกครั้งที่ base เปลี่ยน** (`episode_sent = 0`, `episode_start = now`) ดังนั้นในทางปฏิบัติ spray วิ่งต่อเนื่องตราบที่ยังไม่ proved และยังมี candidate เข้ามา budget จึงยังไม่เป็น hard cap จริงตามเจตนา task.md P0 ต้องออกแบบ episode ใหม่ถ้าต้องการเพดานแข็ง
