@@ -47,8 +47,10 @@ const T_PONG: u8 = 5;
 /// How long the direct path counts as proved after the last valid
 /// packet from the phone. Past this, sending falls back to the
 /// WebSocket while HELLO/PING keep trying to reprove — the same
-/// suspend-not-teardown semantics as the RTC attempts.
-const PROVED_WINDOW: Duration = Duration::from_secs(6);
+/// suspend-not-teardown semantics as the RTC attempts. Generous
+/// versus the phone's 2s ping cadence: a single lost ping must not
+/// flap the transport to the WebSocket.
+const PROVED_WINDOW: Duration = Duration::from_secs(15);
 
 const MAX_DATAGRAM: usize = 64 * 1024;
 
