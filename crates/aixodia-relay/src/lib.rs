@@ -4,6 +4,7 @@
 mod link;
 mod rtc;
 mod streams;
+mod udp;
 mod wire;
 
 use std::sync::Arc;
@@ -27,6 +28,8 @@ pub struct Config {
     pub term: Arc<aixodia_terminal::Server>,
     pub screen: Arc<aixodia_screen::ScreenHub>,
     pub shutdown: CancellationToken,
+    /// Shared session token slot; the direct-UDP key derives from it.
+    pub session_token: Arc<std::sync::Mutex<String>>,
 }
 
 /// Mount behind the engine's authentication guard, which strips any external
@@ -75,9 +78,25 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel(4 * WINDOW);
     let out = WebSocketOut(tx);
+    let direct = {
+        let token = cfg
+            .session_token
+            .lock()
+            .map(|token| token.clone())
+            .unwrap_or_default();
+        udp::DirectUdp::bind(udp::derive_key(&token)).await
+    };
+    let direct_handle = direct.as_ref().map(|(direct, _)| direct.clone());
+    let udp_endpoint = direct.as_ref().map(|(_, addr)| addr.to_string());
     let channels = Channel::ALL.map(|channel| {
         let (events, inbox) = mpsc::channel(4 * WINDOW);
-        let link = Link::new(channel, cfg.clone(), out.clone(), events.clone());
+        let link = Link::new(
+            channel,
+            cfg.clone(),
+            out.clone(),
+            events.clone(),
+            direct_handle.clone(),
+        );
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             tokio::select! {
@@ -92,6 +111,11 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
         });
         events
     });
+    if let Some((direct, _)) = &direct {
+        direct
+            .clone()
+            .spawn_recv(channels.clone(), shutdown.clone());
+    }
     let read = async {
         while let Some(message) =
             tokio::time::timeout(Duration::from_secs(75), source.next()).await?
@@ -118,6 +142,10 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
     let write = async {
         let hello = serde_json::to_string(&Control::Hello { version: 1 })?;
         sink.send(Message::Text(hello)).await?;
+        if let Some(addr) = udp_endpoint {
+            let endpoint = serde_json::to_string(&Control::UdpEndpoint { addr })?;
+            sink.send(Message::Text(endpoint)).await?;
+        }
         let period = Duration::from_secs(20);
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {

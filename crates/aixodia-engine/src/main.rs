@@ -374,6 +374,7 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         term: terminal.clone(),
         screen,
         shutdown: cancel.clone(),
+        session_token: auth.session_tokens(),
     });
 
     let mux = api

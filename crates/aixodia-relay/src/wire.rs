@@ -65,6 +65,11 @@ pub(crate) enum Control {
         ch: Channel,
         attempt: u32,
     },
+    /// Engine-to-phone only: our public direct-UDP endpoint, sent once
+    /// per room session so the phone can dial it without any discovery.
+    UdpEndpoint {
+        addr: String,
+    },
 }
 
 impl Control {
@@ -75,7 +80,7 @@ impl Control {
             | Self::Offer { ch, .. }
             | Self::Ice { ch, .. }
             | Self::Down { ch, .. } => Some(ch),
-            Self::Hello { .. } | Self::Answer { .. } => None,
+            Self::Hello { .. } | Self::Answer { .. } | Self::UdpEndpoint { .. } => None,
         }
     }
 }

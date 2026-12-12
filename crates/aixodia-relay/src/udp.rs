@@ -1,0 +1,295 @@
+//! Direct UDP transport: a Tailscale-style magicsock-lite for the room.
+//!
+//! The engine binds a fixed UDP port. Its NAT has been measured to be
+//! port-preserving, so the STUN-mapped address of that socket is a
+//! stable public endpoint the phone can dial directly — no candidate
+//! guessing on this side at all. The phone sends authenticated HELLO
+//! packets to that endpoint; the engine learns the phone's real
+//! address from the packet source (endpoint learning, exactly like a
+//! mesh VPN's roaming) and replies to it. Once a HELLO is acked, every
+//! channel's packets flow over this socket; the WebSocket remains the
+//! fallback and the rendezvous that tells the phone where to dial.
+//!
+//! Every datagram is ChaCha20-Poly1305 sealed with a key derived from
+//! the shared session token, so an address is only ever learned from a
+//! packet that proves knowledge of the token.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chacha20poly1305::{
+    ChaCha20Poly1305, Key, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+use crate::link::Event;
+use crate::wire::Packet;
+
+pub(crate) const UDP_PORT: u16 = 40241;
+
+const MAGIC: u8 = 0xA1;
+const T_HELLO: u8 = 1;
+const T_HELLO_ACK: u8 = 2;
+const T_DATA: u8 = 3;
+const T_PING: u8 = 4;
+const T_PONG: u8 = 5;
+
+/// How long the direct path counts as proved after the last valid
+/// packet from the phone. Past this, sending falls back to the
+/// WebSocket while HELLO/PING keep trying to reprove — the same
+/// suspend-not-teardown semantics as the RTC attempts.
+const PROVED_WINDOW: Duration = Duration::from_secs(6);
+
+const MAX_DATAGRAM: usize = 64 * 1024;
+
+/// Key for the UDP sealing, derived from the shared session token.
+pub(crate) fn derive_key(session_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(session_token.as_bytes());
+    hasher.update(b"aixodia-udp-v1");
+    hasher.finalize().into()
+}
+
+#[derive(Clone)]
+pub(crate) struct DirectUdp {
+    socket: Arc<UdpSocket>,
+    cipher: ChaCha20Poly1305,
+    peer: Arc<Mutex<Option<SocketAddr>>>,
+    last_rx: Arc<Mutex<Option<Instant>>>,
+}
+
+impl DirectUdp {
+    /// Bind the fixed port and discover our public endpoint via STUN
+    /// (from this very socket, so the published address is the mapping
+    /// a peer actually reaches). Falls back to the local address when
+    /// STUN is unreachable — direct then only works locally, and the
+    /// WebSocket fallback covers the rest.
+    pub(crate) async fn bind(key: [u8; 32]) -> Option<(Self, SocketAddr)> {
+        let socket = match UdpSocket::bind(("0.0.0.0", UDP_PORT)).await {
+            Ok(socket) => socket,
+            Err(err) => {
+                tracing::warn!(%err, "room udp: cannot bind port {UDP_PORT}, direct disabled");
+                return None;
+            }
+        };
+        let public = discover_public(&socket).await.unwrap_or_else(|| {
+            socket
+                .local_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], UDP_PORT)))
+        });
+        let direct = Self {
+            socket: Arc::new(socket),
+            cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
+            peer: Arc::new(Mutex::new(None)),
+            last_rx: Arc::new(Mutex::new(None)),
+        };
+        tracing::info!(%public, "room udp: direct endpoint published");
+        Some((direct, public))
+    }
+
+    pub(crate) fn is_proved(&self) -> bool {
+        let peer_ok = self.peer.lock().map(|peer| peer.is_some()).unwrap_or(false);
+        let fresh = self
+            .last_rx
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .is_some_and(|at| at.elapsed() < PROVED_WINDOW);
+        peer_ok && fresh
+    }
+
+    /// Seal and send one room packet (already wire-encoded) to the
+    /// learned phone address. False when no peer is known yet or the
+    /// socket refuses — the caller falls back to the WebSocket.
+    pub(crate) async fn send_packet(&self, packet: &[u8]) -> bool {
+        let Some(peer) = self.peer.lock().ok().and_then(|peer| *peer) else {
+            return false;
+        };
+        self.seal_send(peer, T_DATA, packet).await
+    }
+
+    async fn seal_send(&self, peer: SocketAddr, kind: u8, payload: &[u8]) -> bool {
+        let mut nonce = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let mut plain = Vec::with_capacity(2 + payload.len());
+        plain.push(MAGIC);
+        plain.push(kind);
+        plain.extend_from_slice(payload);
+        let Ok(sealed) = self
+            .cipher
+            .encrypt(&Nonce::from_slice(&nonce), Payload::from(plain.as_slice()))
+        else {
+            return false;
+        };
+        let mut datagram = Vec::with_capacity(12 + sealed.len());
+        datagram.extend_from_slice(&nonce);
+        datagram.extend_from_slice(&sealed);
+        self.socket.send_to(&datagram, peer).await.is_ok()
+    }
+
+    fn open(&self, datagram: &[u8]) -> Option<(u8, Vec<u8>)> {
+        if datagram.len() <= 12 + 16 {
+            return None;
+        }
+        let (nonce, sealed) = datagram.split_at(12);
+        let plain = self
+            .cipher
+            .decrypt(Nonce::from_slice(nonce), Payload::from(sealed))
+            .ok()?;
+        if plain.len() < 2 || plain[0] != MAGIC {
+            return None;
+        }
+        Some((plain[1], plain[2..].to_vec()))
+    }
+
+    /// Receive loop: authenticates every datagram before trusting its
+    /// source address, learns/refreshes the peer endpoint from valid
+    /// HELLO/PING/DATA, answers probes, and routes DATA room packets
+    /// into their channel links.
+    pub(crate) fn spawn_recv(
+        self,
+        channels: [mpsc::Sender<Event>; 4],
+        shutdown: tokio_util::sync::CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_DATAGRAM];
+            loop {
+                let received = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    result = self.socket.recv_from(&mut buf) => result,
+                };
+                let (n, src) = match received {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let Some((kind, payload)) = self.open(&buf[..n]) else {
+                    continue;
+                };
+                match kind {
+                    T_HELLO => {
+                        self.learn(src);
+                        self.seal_send(src, T_HELLO_ACK, &payload).await;
+                    }
+                    T_PING => {
+                        self.learn(src);
+                        self.seal_send(src, T_PONG, &payload).await;
+                    }
+                    T_DATA => {
+                        self.learn(src);
+                        match Packet::decode(payload.into()) {
+                            Ok((channel, seq, packet)) => {
+                                let event = Event::Packet(seq, packet);
+                                let _ = channels[channel as usize].send(event).await;
+                            }
+                            Err(err) => {
+                                tracing::debug!(%err, "room udp: bad data packet");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn learn(&self, src: SocketAddr) {
+        if let Ok(mut peer) = self.peer.lock() {
+            *peer = Some(src);
+        }
+        if let Ok(mut last) = self.last_rx.lock() {
+            *last = Some(Instant::now());
+        }
+    }
+}
+
+async fn discover_public(socket: &UdpSocket) -> Option<SocketAddr> {
+    let mut txn = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut txn);
+    let mut request = Vec::with_capacity(20);
+    request.extend_from_slice(&0x0001u16.to_be_bytes());
+    request.extend_from_slice(&0u16.to_be_bytes());
+    request.extend_from_slice(&0x2112A442u32.to_be_bytes());
+    request.extend_from_slice(&txn);
+    socket
+        .send_to(&request, ("stun.l.google.com", 19302))
+        .await
+        .ok()?;
+    let mut buf = [0u8; 1024];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    parse_xor_mapped(&buf[..n])
+}
+
+fn parse_xor_mapped(message: &[u8]) -> Option<SocketAddr> {
+    let mut off = 20;
+    while off + 4 <= message.len() {
+        let typ = u16::from_be_bytes([message[off], message[off + 1]]);
+        let len = u16::from_be_bytes([message[off + 2], message[off + 3]]) as usize;
+        off += 4;
+        if typ == 0x0020 && len >= 8 && off + 8 <= message.len() {
+            let xport = u16::from_be_bytes([message[off + 2], message[off + 3]]) ^ 0x2112;
+            let xip = u32::from_be_bytes([
+                message[off + 4],
+                message[off + 5],
+                message[off + 6],
+                message[off + 7],
+            ]) ^ 0x2112A442;
+            return Some(SocketAddr::from((
+                std::net::Ipv4Addr::from(xip),
+                xport,
+            )));
+        }
+        off += len + ((4 - len % 4) % 4);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_key_is_stable_and_token_bound() {
+        let a = derive_key("00".repeat(32).as_str());
+        let b = derive_key("00".repeat(32).as_str());
+        let c = derive_key("11".repeat(32).as_str());
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[tokio::test]
+    async fn seal_open_roundtrip_rejects_tamper() {
+        let key = derive_key("test-token-material-for-udp-unit-test");
+        let direct = DirectUdp {
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
+            peer: Arc::new(Mutex::new(None)),
+            last_rx: Arc::new(Mutex::new(None)),
+        };
+        // Build a datagram the way seal_send does, then open it back.
+        let payload = b"hello-room";
+        let nonce = [7u8; 12];
+        let mut plain = vec![MAGIC, T_DATA];
+        plain.extend_from_slice(payload);
+        let sealed = direct
+            .cipher
+            .encrypt(&Nonce::from_slice(&nonce), Payload::from(plain.as_slice()))
+            .unwrap();
+        let mut datagram = nonce.to_vec();
+        datagram.extend_from_slice(&sealed);
+        let (kind, opened) = direct.open(&datagram).expect("opens");
+        assert_eq!(kind, T_DATA);
+        assert_eq!(opened, payload);
+        let mut tampered = datagram.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(direct.open(&tampered).is_none());
+    }
+}

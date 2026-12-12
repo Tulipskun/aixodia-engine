@@ -36,6 +36,9 @@ pub(crate) struct Link {
     /// wire id of the first to prove (the winner carries traffic).
     attempts: Vec<Attempt>,
     winner: Option<u32>,
+    /// Direct UDP transport (shared across channels), preferred over
+    /// both WebRTC and the WebSocket while it keeps proving fresh.
+    direct: Option<crate::udp::DirectUdp>,
 }
 
 impl Link {
@@ -44,6 +47,7 @@ impl Link {
         cfg: Arc<Config>,
         ws: WebSocketOut,
         events: mpsc::Sender<Event>,
+        direct: Option<crate::udp::DirectUdp>,
     ) -> Self {
         let (streams, output) = Streams::new(channel, cfg, ws.clone());
         Self {
@@ -59,6 +63,7 @@ impl Link {
             last_attempt: 0,
             attempts: Vec::new(),
             winner: None,
+            direct,
         }
     }
 
@@ -243,6 +248,14 @@ impl Link {
         self.sent += 1;
         let bytes = packet.encode(self.channel, self.sent);
         self.pending.insert(self.sent, bytes.clone());
+        // Direct UDP first: one socket for all channels, learned peer
+        // address, no per-channel dial. A refused packet falls through
+        // to the paths below and stays in the journal either way.
+        if let Some(direct) = &self.direct {
+            if direct.is_proved() && direct.send_packet(&bytes).await {
+                return Ok(());
+            }
+        }
         let winner = self
             .winner
             .filter(|id| self.attempts.iter().any(|a| a.id == *id && a.proved));
