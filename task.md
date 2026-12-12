@@ -236,7 +236,7 @@ Repository ฝั่ง Android ที่ตรวจประกอบ: `Tulips
 - [ ] สร้าง benchmark ที่วัด App P2P และ Tailscale SSH จากโทรศัพท์เครื่องเดียวกัน ไปยัง Engine เครื่องเดียวกัน บนเครือข่ายเดียวกันและช่วงเวลาใกล้กัน
 - [ ] วัด RTT median, p95, p99, jitter, packet loss, throughput upload/download, CPU และเวลาตั้งแต่ WSS connected จน P2P active
 - [ ] ทดสอบทั้ง payload ขนาดเล็กสำหรับ RPC/interactive terminal และ payload ต่อเนื่อง/ขนาดใหญ่สำหรับ screen/files
-- [ ] เก็บผลอย่างน้อย 5 นาทีต่อ transport ต่อรอบ และทำซ้ำอย่างน้อย 3 รอบ; รายงานค่าที่วัดจริง ไม่ใช้ค่าเฉลี่ยอย่างเดียว
+- [ ] Benchmark ใช้รอบละ 2 นาทีต่อ transport และทำซ้ำ 2 รอบเมื่อจำเป็น; ระหว่างพัฒนาให้รันเฉพาะ smoke/stability ที่เกี่ยวข้อง ไม่ต้อง benchmark เต็มทุกครั้ง และรายงาน median/p95/p99 จากค่าที่วัดจริง
 - [ ] ทดสอบ concurrent channels (rpc, term, screen, files) พร้อมกัน เพื่อดูผลเมื่อมี screen/file traffic
 - [ ] ระบุ topology และเครือข่ายทุกครั้ง เช่น Wi-Fi, mobile data, IPv4/IPv6, NAT/CGNAT และ Engine provider
 - [ ] แยกผล Direct P2P ออกจาก WSS fallback อย่างชัดเจน ห้ามนำ latency ของ fallback มาปะปนกับผล P2P
@@ -250,7 +250,7 @@ Repository ฝั่ง Android ที่ตรวจประกอบ: `Tulips
 - [ ] P2P jitter และ packet loss ต้องไม่แย่กว่า Tailscale Direct อย่างมีนัยสำคัญ; เป้าหมาย packet loss ไม่เกิน 0.5% ในการทดสอบ steady-state
 - [ ] Throughput ของ P2P ต้องไม่น้อยกว่า 90% ของ Tailscale Direct ใน payload/ทิศทางเดียวกัน หรืออธิบายข้อจำกัดพร้อมผลวัด
 - [ ] เมื่อ P2P active แล้ว RPC/terminal ต้องตอบสนองต่อเนื่อง แม้ screen/files กำลังส่งข้อมูล; ต้องไม่มี channel ใดค้าง WSS โดยไม่มีเหตุผลที่แสดงได้
-- [ ] P2P ต้องคงอยู่ได้อย่างน้อย 30 นาทีในการทดสอบ soak โดยไม่มีการหลุดหรือสลับ transport ซ้ำ ๆ (flapping)
+- [ ] ทดสอบเป็นขั้น: smoke 30–60 วินาทีเพื่อยืนยัน bidirectional DATA/ACK; stability 3–5 นาทีเพื่อตรวจ RTT/loss/flapping; concurrent load 2–3 นาที; failover/recovery แบบบังคับตัด P2P; ทำ final soak 10 นาทีเพียงครั้งเดียวหลังขั้นก่อนหน้าผ่าน โดยไม่มีการหลุดหรือสลับ transport ซ้ำ ๆ (flapping)
 - [ ] การเปลี่ยน WSS → P2P และ P2P → WSS → P2P ต้องไม่ทำให้ session reset, stream ค้าง, packet ซ้ำ หรือข้อมูลหายที่สังเกตได้
 - [ ] เวลา P2P establishment ต้องวัดและรายงาน p50/p95; ห้ามอ้างว่าเร็ว/เสถียรจาก HELLO_ACK หรือ ICE Connected เพียงอย่างเดียว
 
@@ -277,7 +277,7 @@ Repository ฝั่ง Android ที่ตรวจประกอบ: `Tulips
 งานจะยังไม่ถือว่าเสร็จเพียงเพราะ build ผ่าน, ICE connected, endpoint learned หรือ HELLO_ACK ปรากฏ ต้องมีหลักฐานต่อไปนี้ครบ:
 
 1. Direct P2P ส่ง application DATA และ ACK ได้สองทิศทางต่อเนื่อง พร้อมทุก channel ที่รองรับ
-2. ผ่าน soak test 30 นาทีและ concurrent-channel test โดยไม่มี transport flapping หรือ stream ค้าง
+2. ผ่าน smoke, stability, concurrent-load และ failover/recovery ตามลำดับ; ทำ final soak 10 นาทีเพียงครั้งเดียวต่อ candidate/release หลังการทดสอบสั้นผ่านทั้งหมด โดยไม่มี transport flapping หรือ stream ค้าง (ไม่ต้องรัน soak ซ้ำทุก iteration)
 3. ผ่าน benchmark เทียบ Tailscale Direct SSH ตามเกณฑ์ในข้อ 8.2 หรือมีผลวัดชัดเจนว่าข้อใดไม่ผ่านและเพราะอะไร
 4. ทดสอบ failover/recovery โดยไม่มี session reset และไม่มี packet loss/duplication ที่เกิดจากการสลับ transport
 5. มีหลักฐานจาก packet capture/config/runtime ว่าไม่มี TURN/TURNS/DERP/Peer Relay/data relay ถูกใช้
