@@ -64,7 +64,8 @@ pub struct DirectUdp {
     /// Phone's srflx base address from ICE trickle, sprayed with HELLOs
     /// until a packet from the phone lands: this NAT filters inbound by
     /// exact endpoint, so the engine must send first to open the door.
-    probe_base: Arc<Mutex<Option<SocketAddr>>>,
+    /// Timestamped so the spray stops when the phone goes away.
+    probe_base: Arc<Mutex<Option<(SocketAddr, Instant)>>>,
 }
 
 impl DirectUdp {
@@ -222,23 +223,27 @@ impl DirectUdp {
         };
         let addr = SocketAddr::from((ip, port));
         if let Ok(mut base) = self.probe_base.lock() {
-            if *base != Some(addr) {
+            if base.map(|(seen, _)| seen) != Some(addr) {
                 tracing::debug!(%addr, "room udp: probing toward phone candidate");
-                *base = Some(addr);
             }
+            *base = Some((addr, Instant::now()));
         }
     }
 
     /// Spray HELLOs across the phone's predicted port range until a
     /// packet from the phone lands (which sets the learned peer and
-    /// stops the spray). The first spray packet overwrites the NAT
-    /// permission question entirely: if filtering is address-based the
-    /// first packet opens it; if endpoint-based, the sweep eventually
-    /// hits the phone's exact mapping and its reply teaches us.
+    /// stops the spray). The window is wide (±16384) because this
+    /// phone's CGNAT allocation counter moves thousands of ports per
+    /// second — observed candidate bases jump by that much between
+    /// dials — so a narrow sweep around the STUN port misses the live
+    /// mapping for the direct socket entirely. Sweeps stop when no
+    /// candidate has been noted for two minutes (phone gone) or once
+    /// learned.
     pub(crate) fn spawn_probe(self, shutdown: tokio_util::sync::CancellationToken) {
         tokio::spawn(async move {
+            const RANGE: i32 = 16384;
             let mut offsets: Vec<i32> = vec![0];
-            for radius in 1..=2048 {
+            for radius in 1..=RANGE {
                 offsets.push(radius);
                 offsets.push(-radius);
             }
@@ -246,14 +251,19 @@ impl DirectUdp {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
                 if self.peer.lock().map(|peer| peer.is_some()).unwrap_or(false) {
                     continue;
                 }
-                let base = self.probe_base.lock().ok().and_then(|base| *base);
-                let Some(base) = base else { continue };
-                for _ in 0..32 {
+                let noted = self.probe_base.lock().ok().and_then(|base| *base);
+                let Some((base, noted_at)) = noted else {
+                    continue;
+                };
+                if noted_at.elapsed() > Duration::from_secs(120) {
+                    continue;
+                }
+                for _ in 0..64 {
                     let delta = offsets[index % offsets.len()];
                     index += 1;
                     let Some(port) = base.port().checked_add_signed(delta as i16) else {
