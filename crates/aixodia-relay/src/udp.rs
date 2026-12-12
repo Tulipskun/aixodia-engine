@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chacha20poly1305::{
-    ChaCha20Poly1305, Key, Nonce,
     aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Key, Nonce,
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -241,10 +241,7 @@ fn parse_xor_mapped(message: &[u8]) -> Option<SocketAddr> {
                 message[off + 6],
                 message[off + 7],
             ]) ^ 0x2112A442;
-            return Some(SocketAddr::from((
-                std::net::Ipv4Addr::from(xip),
-                xport,
-            )));
+            return Some(SocketAddr::from((std::net::Ipv4Addr::from(xip), xport)));
         }
         off += len + ((4 - len % 4) % 4);
     }
