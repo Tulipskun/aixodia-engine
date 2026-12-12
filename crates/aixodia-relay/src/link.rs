@@ -185,18 +185,27 @@ impl Link {
         let bytes = packet.encode(self.channel, self.sent);
         self.pending.insert(self.sent, bytes.clone());
         if self.direct.as_ref().is_some_and(|direct| direct.proved) {
-            if self.direct.as_ref().unwrap().send_binary(&bytes).await {
+            let sent = self.direct.as_ref().unwrap().send_binary(&bytes).await;
+            if sent {
                 return Ok(());
             }
-            // The send buffer refused this packet (congestion, loss
-            // retransmits queued) — that is not path death. Fall
-            // through and send this packet over the WebSocket instead,
-            // keeping the direct path: the packet stays in the journal
-            // until acked either way, the receiver's reorder buffer
-            // tolerates the mix, and the probe-echo timeout remains
-            // the only judge of a dead path. Suspending here flapped
-            // bulk transfers between direct and WebSocket on every
-            // full buffer.
+            // The packet that failed to send is already in the journal.
+            // A once-proved attempt is only suspended — traffic returns to
+            // the WebSocket while its probes keep trying to reprove on
+            // the same punched pair — instead of being torn down and
+            // redialed from zero at the next hiccup.
+            if self.direct.as_ref().unwrap().ever_proved {
+                self.direct.as_mut().unwrap().suspend();
+                tracing::debug!(
+                    channel = self.channel.label(),
+                    "room channel suspended direct path, probing to reprove"
+                );
+                for pending in self.pending.values() {
+                    self.ws.send(Message::Binary(pending.to_vec())).await?;
+                }
+                return Ok(());
+            }
+            return self.fallback(true).await;
         }
         self.ws.send(Message::Binary(bytes.to_vec())).await
     }

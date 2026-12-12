@@ -20,13 +20,9 @@ pub(crate) type DataChannel = Arc<dyn peer::DataChannelHandle>;
 /// registers, so a dial still checking after this has missed its window
 /// — redial sooner (a fresh STUN binding rolls a fresh delta) instead
 /// of sitting out a full minute per attempt.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_EVERY: Duration = Duration::from_secs(2);
-/// How long a probe may go unanswered before the path counts as dead.
-/// Long enough to ride out a Wi-Fi roam or a loss burst (seconds) —
-/// suspending at the first hiccup is what made the transport flap
-/// between direct and WebSocket during otherwise healthy sessions.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Ports either side of a received srflx candidate to also try. A
@@ -101,6 +97,12 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    /// Stop sending over the direct path without giving up on it: the
+    /// WebSocket carries traffic while probes keep trying to reprove.
+    pub fn suspend(&mut self) {
+        self.proved = false;
+    }
+
     pub async fn heartbeat(&mut self) -> bool {
         if !self.ever_proved && self.started.elapsed() >= DIAL_TIMEOUT {
             return false;
@@ -132,11 +134,8 @@ impl Attempt {
         self.awaiting_echo = true;
         let sent = send_text(channel, &format!("probe:{}", self.nonce)).await;
         if !sent {
-            // A probe that cannot enter the send buffer is congestion,
-            // not death: skip this cycle and let the echo timeout (or
-            // the peer's own) judge the path instead of suspending on
-            // every full buffer.
             self.awaiting_echo = false;
+            self.proved = false;
         }
         sent || self.ever_proved
     }
@@ -153,13 +152,12 @@ impl Attempt {
             .and_then(|value| value.parse::<u64>().ok())
         {
             self.echoed = send_text(channel, &format!("echo:{nonce}")).await;
-            if !self.echoed && !self.ever_proved {
-                return false;
+            if !self.echoed {
+                // Congested or stalled direct path: suspend sending on
+                // it, but a once-proved attempt stays alive to reprove.
+                self.proved = false;
+                return self.ever_proved;
             }
-            // A failed echo on a once-proved attempt is transient
-            // congestion: the peer re-probes every 2s, and the echo
-            // timeouts judge a genuinely dead path. Suspending here
-            // flapped the transport on every full send buffer.
             return true;
         }
         if text
