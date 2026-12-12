@@ -1,6 +1,6 @@
 # AIxodia Direct P2P — ผลลัพธ์และข้อจำกัด
 
-อัปเดตล่าสุด: 2026-12-12T18:32Z  
+อัปเดตล่าสุด: 2026-12-12T18:54Z  
 สถานะในเอกสารอ้างอิง commit: engine `a926be6`, app `ebb3960` (`versionName 1.0.202612121709`)  
 ขอบเขตที่ตัดออก: **IPv6 ไม่ทำ** ตามคำสั่งผู้ใช้ 2026-12-12 — ไม่เช็คและไม่ implement IPv6 direct ในงานนี้ (รายการ IPv6 ใน task.md ให้ข้าม)  
 อ้างอิงแผน: `task.md` (commit `e36ccef`)  
@@ -93,6 +93,12 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 - **แก้ app:** STUN จาก data socket ตัวเองตอนเริ่ม loop แล้วรายงาน `udp_peer` ผ่าน `/room` (`ebb3960`) พร้อม endpoint-learning จาก packet source ที่ทำไว้ก่อนหน้า (`88849da`)
 - **ผลที่วัดได้:** หน้าต่างที่ allocation ตรงกัน proved ทันที (<1 วิหลังรายงาน) เช่น 17:50:52Z และ 17:55:04Z มี PING ต่อเนื่องทุก 2 วิเต็มหน้าต่าง 31 วิ; วันที่ 18:18:17–18:18:28Z มี DATA (kind=3) จาก phone ผ่าน direct UDP 10 แพ็กเก็ตระหว่างพิมพ์คำสั่งทดสอบใน terminal; หลายหน้าต่างยังไม่ land เพราะ allocation ของ provider สำหรับ destination tuple นั้น variances ตามเวลา แต่ priming retry ต่อเนื่องทำให้หน้าต่างถัดไปมีโอกาสใหม่โดยไม่ต้องแตะ phone
 - **sg6:** deploy ผ่าน SSH `root@nl-ams01.altare.global -p 25065` เสร็จและยืนยันแล้ว (2026-12-12T18:31Z): self-update สลับ binary เป็น release ล่าสุดแล้ว (digest `8b22349c...`) แต่ process ไม่ได้รันต่อหลังสลับ จึง start engine ใหม่ทาง SSH — gateway ใหม่ `https://sail-dynamic-objects-pets.trycloudflare.com`, publish ลง rendezvous แล้ว และ `POST /api/update` ตอบ `update:false` (published `2026-12-12T18:24:48Z`) ยืนยันว่าอยู่ build ล่าสุดจริง
+
+### 3.3 Files ใช้ WSS ตลอด (ข้อกำหนดใหม่ 2026-12-12T18:xxZ)
+
+- ผู้ใช้กำหนดว่าไฟล์ไม่ต้องใช้ความหน่วงต่ำ ใช้ WSS ตลอดได้: engine ไม่รับ offer ของ files และส่ง packets ของ files ผ่าน WebSocket เสมอ (`25a0818`); app ไม่ launch direct attempt ให้ files, ไม่นับ files ใน publishDirect และส่ง files ผ่าน WebSocket เสมอ (`2b92cf3`, มี regression test `filesAlwaysUseTheWebSocketEvenWhenDirectIsProved`)
+- Deploy แล้วทั้ง sg3 และ sg6 (SSH, digest `3f740162...`), ติดตั้ง app `1.0.202612121847` บน test device และยืนยัน Files panel ใช้งานได้จริง (รายการไฟล์จาก engine แสดงปกติ)
+- ผลคือ bulk transfer ไม่แย่ง direct path ของ rpc/term/screen อีก และเกณฑ์เสร็จสิ้นของงานนี้ไม่รวม files บน direct path แล้ว
 
 ## 4. อาการที่รายงานและสถานะปัจจุบัน
 
