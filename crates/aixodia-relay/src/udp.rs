@@ -56,7 +56,7 @@ pub(crate) fn derive_key(session_token: &str) -> [u8; 32] {
 }
 
 #[derive(Clone)]
-pub(crate) struct DirectUdp {
+pub struct DirectUdp {
     socket: Arc<UdpSocket>,
     cipher: ChaCha20Poly1305,
     peer: Arc<Mutex<Option<SocketAddr>>>,
@@ -150,10 +150,12 @@ impl DirectUdp {
     /// Receive loop: authenticates every datagram before trusting its
     /// source address, learns/refreshes the peer endpoint from valid
     /// HELLO/PING/DATA, answers probes, and routes DATA room packets
-    /// into their channel links.
+    /// into their channel links. Routes come from the live-session
+    /// slot (set/cleared by serve()); with no live session, DATA is
+    /// dropped but HELLO/PING still get answers.
     pub(crate) fn spawn_recv(
         self,
-        channels: [mpsc::Sender<Event>; 4],
+        routes: Arc<Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
         tokio::spawn(async move {
@@ -183,8 +185,13 @@ impl DirectUdp {
                         self.learn(src);
                         match Packet::decode(payload.into()) {
                             Ok((channel, seq, packet)) => {
-                                let event = Event::Packet(seq, packet);
-                                let _ = channels[channel as usize].send(event).await;
+                                let sender = routes.lock().ok().and_then(|slot| {
+                                    slot.as_ref()
+                                        .map(|(_, chans)| chans[channel as usize].clone())
+                                });
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Event::Packet(seq, packet)).await;
+                                }
                             }
                             Err(err) => {
                                 tracing::debug!(%err, "room udp: bad data packet");
@@ -199,6 +206,9 @@ impl DirectUdp {
 
     fn learn(&self, src: SocketAddr) {
         if let Ok(mut peer) = self.peer.lock() {
+            if *peer != Some(src) {
+                tracing::info!(%src, "room udp: peer endpoint learned");
+            }
             *peer = Some(src);
         }
         if let Ok(mut last) = self.last_rx.lock() {

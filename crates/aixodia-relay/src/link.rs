@@ -12,7 +12,7 @@ use crate::streams::Streams;
 use crate::wire::{Channel, Control, Packet, WINDOW};
 use crate::{Config, WebSocketOut};
 
-pub(crate) enum Event {
+pub enum Event {
     Control(Control),
     Packet(u64, Packet),
     Open(u32, rtc::DataChannel),

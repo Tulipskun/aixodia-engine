@@ -375,6 +375,10 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         screen,
         shutdown: cancel.clone(),
         session_token: auth.session_tokens(),
+        direct: tokio::sync::OnceCell::new(),
+        direct_routes: Arc::new(std::sync::Mutex::new(None)),
+        direct_recv_started: std::sync::atomic::AtomicBool::new(false),
+        direct_session_gen: std::sync::atomic::AtomicU64::new(0),
     });
 
     let mux = api
