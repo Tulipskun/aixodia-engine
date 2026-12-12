@@ -20,6 +20,45 @@ const PROBE_EVERY: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Ports either side of a received srflx candidate to also try. A
+/// symmetric NAT hands the peer a different external port per
+/// destination, so the candidate learned via a public STUN server is
+/// not the port this engine can actually reach — but allocations are
+/// usually near-sequential, and checking the neighbourhood (the same
+/// birthday-style spray a mesh VPN does) lands on the live mapping
+/// often enough to matter. Bounded: one spray per received candidate,
+/// dropped the moment a pair nominates.
+const PREDICT_RANGE: i32 = 48;
+
+/// Guessed neighbours of a received srflx candidate: same address and
+/// related address, ports shifted by every offset in ±PREDICT_RANGE.
+fn predicted_candidates(candidate: &RTCIceCandidateInit) -> Vec<RTCIceCandidateInit> {
+    let tokens: Vec<&str> = candidate.candidate.split_whitespace().collect();
+    if tokens.len() < 8 || tokens[6] != "typ" || tokens[7] != "srflx" {
+        return Vec::new();
+    }
+    let Ok(port) = tokens[5].parse::<i32>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for delta in -PREDICT_RANGE..=PREDICT_RANGE {
+        if delta == 0 {
+            continue;
+        }
+        let guessed = port + delta;
+        if !(1..=65535).contains(&guessed) {
+            continue;
+        }
+        let mut parts: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+        parts[0] = format!("{}p{}", tokens[0], guessed);
+        parts[5] = guessed.to_string();
+        let mut guess = candidate.clone();
+        guess.candidate = parts.join(" ");
+        out.push(guess);
+    }
+    out
+}
+
 pub(crate) struct Attempt {
     pub id: u32,
     pub candidates: mpsc::Sender<RTCIceCandidateInit>,
@@ -158,8 +197,14 @@ async fn run(
         loop {
             tokio::select! {
                 Some(candidate) = remote.recv() => {
+                    let predicted = predicted_candidates(&candidate);
                     if let Err(err) = peer.add_candidate(candidate).await {
                         tracing::debug!(%err, "room ICE candidate unavailable");
+                    }
+                    for guess in predicted {
+                        if let Err(err) = peer.add_candidate(guess).await {
+                            tracing::debug!(%err, "room ICE candidate unavailable");
+                        }
                     }
                 }
                 Some(candidate) = local.recv() => {
@@ -217,4 +262,66 @@ async fn read(dc: DataChannel, attempt: u32, events: mpsc::Sender<Event>) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(text: &str) -> RTCIceCandidateInit {
+        RTCIceCandidateInit {
+            candidate: text.to_string(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+            username_fragment: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn predicted_neighbours_shift_only_the_port() {
+        let srflx = candidate(
+            "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
+        );
+        let guesses = predicted_candidates(&srflx);
+        assert_eq!(guesses.len(), 96);
+        assert!(guesses
+            .iter()
+            .any(|g| g.candidate.contains(" 1.20.154.87 53490 ")));
+        assert!(guesses
+            .iter()
+            .any(|g| g.candidate.contains(" 1.20.154.87 53441 ")));
+        // Every guess keeps the related address and gets its own foundation.
+        assert!(guesses
+            .iter()
+            .all(|g| g.candidate.contains("raddr 192.168.0.100 rport 53489")));
+        assert!(guesses
+            .iter()
+            .all(|g| g.candidate.starts_with("candidate:1p")));
+    }
+
+    #[test]
+    fn non_srflx_and_garbage_yield_no_guesses() {
+        let host = candidate("candidate:1 1 udp 2122260223 192.168.0.100 53489 typ host");
+        assert!(predicted_candidates(&host).is_empty());
+        assert!(predicted_candidates(&candidate("not a candidate")).is_empty());
+        assert!(predicted_candidates(&candidate("")).is_empty());
+    }
+
+    #[test]
+    fn guesses_stay_inside_the_port_range() {
+        let edge = candidate("candidate:1 1 udp 1 10.0.0.1 10 typ srflx raddr 10.0.0.1 rport 10");
+        let guesses = predicted_candidates(&edge);
+        assert!(guesses.iter().all(|g| {
+            let port: i32 = g
+                .candidate
+                .split_whitespace()
+                .nth(5)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (1..=65535).contains(&port)
+        }));
+        assert_eq!(guesses.len(), 57);
+    }
 }
