@@ -1,7 +1,8 @@
 # AIxodia Direct P2P — ผลลัพธ์และข้อจำกัด
 
-อัปเดตล่าสุด: 2026-12-12T16:23Z  
+อัปเดตล่าสุด: 2026-12-12T16:35Z  
 สถานะในเอกสารอ้างอิง commit: `0725ac5` (Adjust P2P verification to staged short tests)  
+ขอบเขตที่ตัดออก: **IPv6 ไม่ทำ** ตามคำสั่งผู้ใช้ 2026-12-12 — ไม่เช็คและไม่ implement IPv6 direct ในงานนี้ (รายการ IPv6 ใน task.md ให้ข้าม)  
 อ้างอิงแผน: `task.md` (commit `e36ccef`)  
 Engine HEAD ที่ release แล้ว: `e43cff3` (release digest `acbeb9b4cbb16d1404fb6077c7f9143f53c6e9457c00be267f21e3be39c49a74`)  
 App HEAD ที่ release แล้ว: `a44a78b` (`versionName 1.0.202612121539`)  
@@ -70,13 +71,17 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 
 ### 3.1 Phase A diagnostics (2026-12-12T16:13Z–16:23Z, ไม่แก้โค้ด)
 
-- **IPv6:** sg3 มีแค่ ULA `fdba:17c8:6c94::17/64` ผ่าน NAT64 gateway ไม่มี global IPv6 (`curl -6` ไม่ผ่าน) และ wlan0 ของ test device ก็ไม่มี GUA (มีแค่ Tailscale `fd7a:...`) หมายความว่าเส้นทาง IPv6 ตรง ๆ ใช้ไม่ได้ใน topology ทดสอบนี้ ส่วน cellular ของ main phone ยังไม่ยืนยัน
+- **IPv6:** sg3 มีแค่ ULA `fdba:17c8:6c94::17/64` ผ่าน NAT64 gateway ไม่มี global IPv6 (`curl -6` ไม่ผ่าน) และ wlan0 ของ test device ก็ไม่มี GUA (มีแค่ Tailscale `fd7a:...`) หมายความว่าเส้นทาง IPv6 ตรง ๆ ใช้ไม่ได้ใน topology ทดสอบนี้ ส่วน cellular ของ main phone ยังไม่ยืนยัน — **อัปเดต: ผู้ใช้สั่งตัด IPv6 ออกจากขอบเขตแล้ว ไม่ทำต่อ**
 - **STUN mapping:** ยิง STUN จาก socket เดียวไป 3 servers ได้ mapped port ตรงกับ local port ทุกครั้ง (endpoint-independent, port-preserving เมื่อพอร์ตว่าง) แต่พอร์ตที่ engine publish ข้าม restart ไม่คงที่ (40241, 16167, 64342 ทั้งที่ bind 40241) สอดคล้องกับ shared pool ของ provider ที่แทนพอร์ตเมื่อชนกับผู้เช่ารายอื่น — เป็นข้อสันนิษฐานที่สอดคล้องข้อมูล ไม่ใช่ข้อสรุปเด็ดขาด
 - **แก้ข้อสันนิษฐานในรีวิว:** STUN ใช้ socket เดียวกับ data socket (`discover_public(&socket)` ใน `udp.rs`) ไม่ใช่คนละ socket ดังนั้นพอร์ตไม่ตรงมาจาก NAT ของ provider ไม่ใช่บั๊ก socket ฝั่ง engine
 - **Session churn ทุก ~30–60 วิ:** log `attach` สลับขนาดจอ `54x43` / `49x16` สลับกันและ `udp_endpoint` ถูกประกาศใหม่ทุกนาที ขณะที่ทั้ง test device และ main phone เปิดแอปค้างไว้ — ตรงกับพฤติกรรม kick/grace 30 วิของ engine (`lib.rs`): สองแอปเตะกันไปมา แต่ละ session ใหม่เรียก `clear_peer()` ทำให้ proved UDP หลุดทุกครั้ง
 - **หลัง force-stop แอปบน test device (16:18:38Z):** session นิ่งทันที (0 `room closed` ใน 4 นาที, offers ยังมาทุก ~20 วิ) แต่ main phone ไม่ส่ง UDP datagram เลยใน 4+ นาทีทั้งที่ spray ทำงาน (restart sweep ต่อเนื่อง) — สอดคล้องกับสมมติฐานว่า CGNAT ฝั่ง cellular เป็น endpoint-restricted (ยอมรับเฉพาะพอร์ตต้นทางที่ publish ไว้) ต่างจาก WiFi router ของ test device ที่เป็น address-restricted แล้วยังไม่ยืนยัน ต้องใช้ capture ยืนยัน
 - **tcpdump:** sg3 ไม่มี binary และยังไม่ได้ติดตั้ง (ต้องอนุมัติ package ก่อน); ฝั่ง test phone มี `/system/bin/tcpdump` พร้อมใช้; metadata endpoint ของ provider ไม่ตอบจากในเครื่อง (host คือ NAT 172.18.0.24) จึงเช็ค security group จากในเครื่องไม่ได้ ต้องดูจาก console ของ provider
+- **capture/tcpdump ฝั่ง phone (16:30–16:32Z):** ใช้ `/system/bin/tcpdump` ผ่าน KernelSU ได้ (sg3 capture ตรงไม่ได้: ไม่มี tcpdump และ AF_PACKET ถูกปฏิเสธ) ในหน้าต่าง ~90 วิเห็น app HELLO ออก 32 แพ็กเก็ตไป `172.241.7.165:64342` จาก local port 40029 แต่ **ไม่มี spray packet มาถึง socket นั้นเลย** ทั้งที่ engine log ยืนยันว่า spray ทำงานอยู่
+- **NAT ฝั่ง phone (WiFi):** STUN ซ้ำ 6 รอบจาก socket เดียวได้ mapped port = local port (40123) คงที่ทุกแพ็กเก็ตและทุกปลายทาง — เป็น port-preserving, endpoint-independent mapping อย่างน้อยในเส้นทาง WiFi นี้
+- **filter test:** ส่งจาก sg3 ทั้งจาก ephemeral port และ bind พอร์ต 64342 ตรง ๆ ไปยัง phone socket ที่เพิ่ง outbound ไป engine endpoint ก่อน — ไม่มีแพ็กเก็ตไหนมาถึง phone เลย (public src port จริงหลัง NAT ของ sg3 ไม่รู้ จึงแยก filtering ของ phone ไม่ขาด); ตัวควบคุมด้วยเครื่อง build (Altare Go) ก็ถูก inbound filtering ของฝั่งนั้นทิ้งเช่นกัน สรุปได้เพียงว่า unsolicited inbound UDP ผ่านไม่ได้ทั้งคู่ ห้ามสรุปชนิด filtering ของ CGNAT จากชุดนี้
 - **สรุป Phase A:** ปัญหาหลักแยกเป็น 3 ชั้นที่ต้องไม่ปนกัน — (ก) session churn จากสองแอปเปิดพร้อมกัน (แก้เชิงปฏิบัติการได้แล้ว), (ข) provider NAT/firewall ฝั่ง sg3 ที่ทิ้ง inbound ไม่ primed, (ค) CGNAT ฝั่ง phone ที่ต่างชนิดกันตามเครือข่าย Phase B (birthday spray หรือ simultaneous-open แบบ ICE) ต้องออกแบบหลังแยก (ข)/(ค) ด้วย capture ก่อน
+- **Phase B ขั้นแรก (แก้ฝั่ง phone):** ให้ phone ตอบ HELLO_ACK และส่งต่อยัง endpoint ต้นทางจริงของแพ็กเก็ตที่ได้รับ (packet source) แทนพอร์ตที่ publish จาก STUN — เพราะ flow ที่ spray เปิดจริงที่ provider NAT อาจใช้ public port คนละตัวกับ STUN mapping การตอบไปยัง published endpoint จึงอาจถูกทิ้งทั้งที่ spray ไปถึง phone แล้ว วิธีนี้เลียนแบบ endpoint learning แบบ ICE และไม่ต้องเปลี่ยน wire protocol
 
 ## 4. อาการที่รายงานและสถานะปัจจุบัน
 
