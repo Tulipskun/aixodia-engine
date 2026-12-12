@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ pub(crate) type DataChannel = Arc<dyn peer::DataChannelHandle>;
 /// registers, so a dial still checking after this has missed its window
 /// — redial sooner (a fresh STUN binding rolls a fresh delta) instead
 /// of sitting out a full minute per attempt.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const SEND_TIMEOUT: Duration = Duration::from_millis(250);
@@ -250,6 +251,13 @@ async fn run(
         let sdp = peer.accept_offer(&sdp).await?;
         ws.control(Control::Answer { ch, attempt, sdp }).await?;
         let mut pump = tokio::task::JoinSet::new();
+        // Spray guesses queue here and register in small batches between
+        // other signaling work. Adding them all inline blocked this loop
+        // — including forwarding our own srflx candidates to the peer —
+        // behind hundreds of adds. The peer's first checks (and the NAT
+        // mapping they create) were delayed by seconds, inflating the
+        // port delta the spray then had to hit.
+        let mut spray: VecDeque<RTCIceCandidateInit> = VecDeque::new();
         loop {
             tokio::select! {
                 Some(candidate) = remote.recv() => {
@@ -257,11 +265,7 @@ async fn run(
                     if let Err(err) = peer.add_candidate(candidate).await {
                         tracing::debug!(%err, "room ICE candidate unavailable");
                     }
-                    for guess in predicted {
-                        if let Err(err) = peer.add_candidate(guess).await {
-                            tracing::debug!(%err, "room ICE candidate unavailable");
-                        }
-                    }
+                    spray.extend(predicted);
                 }
                 Some(candidate) = local.recv() => {
                     ws.control(Control::Ice { ch, attempt, candidate }).await?;
@@ -276,6 +280,14 @@ async fn run(
                 Some(result) = pump.join_next() => return result?,
                 _ = async { drop(disconnected.wait_for(|down| *down).await) } => {
                     bail!("peer disconnected");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(1)), if !spray.is_empty() => {
+                    for _ in 0..16 {
+                        let Some(guess) = spray.pop_front() else { break };
+                        if let Err(err) = peer.add_candidate(guess).await {
+                            tracing::debug!(%err, "room ICE candidate unavailable");
+                        }
+                    }
                 }
             }
         }
