@@ -15,7 +15,12 @@ use crate::WebSocketOut;
 
 pub(crate) type DataChannel = Arc<dyn peer::DataChannelHandle>;
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a never-proved attempt may dial. The sprayed set is fixed
+/// per attempt and a correct pair validates about a second after it
+/// registers, so a dial still checking after this has missed its window
+/// — redial sooner (a fresh STUN binding rolls a fresh delta) instead
+/// of sitting out a full minute per attempt.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const SEND_TIMEOUT: Duration = Duration::from_millis(250);
@@ -24,11 +29,18 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 /// symmetric NAT hands the peer a different external port per
 /// destination, so the candidate learned via a public STUN server is
 /// not the port this engine can actually reach — but allocations are
-/// usually near-sequential, and checking the neighbourhood (the same
-/// birthday-style spray a mesh VPN does) lands on the live mapping
-/// often enough to matter. Bounded: one spray per received candidate,
-/// dropped the moment a pair nominates.
-const PREDICT_RANGE: i32 = 4096;
+/// usually near-sequential, and checking the neighbourhood lands on
+/// the live mapping often enough to matter.
+///
+/// The window is capped by the agent, not by taste: rtc-ice holds at
+/// most 256 remote candidates and silently drops the rest, so a wider
+/// spray never existed — it only filled the table with guesses. Worse,
+/// a full table also rejects the peer-reflexive candidate the agent
+/// creates from the source address of an inbound binding request,
+/// which is the one path that needs no guessing at all. Keep the
+/// guesses at 240 so the originals and a few peer-reflexive slots
+/// always fit.
+const PREDICT_RANGE: i32 = 120;
 
 /// Guessed neighbours of a received srflx candidate: same address and
 /// related address, ports shifted by every offset in ±PREDICT_RANGE.
@@ -328,13 +340,13 @@ mod tests {
             "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
         );
         let guesses = predicted_candidates(&srflx);
-        assert_eq!(guesses.len(), 8192);
+        assert_eq!(guesses.len(), 240);
         assert!(guesses
             .iter()
             .any(|g| g.candidate.contains(" 1.20.154.87 53490 ")));
         assert!(guesses
             .iter()
-            .any(|g| g.candidate.contains(" 1.20.154.87 52977 ")));
+            .any(|g| g.candidate.contains(" 1.20.154.87 53377 ")));
         // Every guess keeps the related address and gets its own foundation.
         assert!(guesses
             .iter()
@@ -377,6 +389,6 @@ mod tests {
                 .unwrap();
             (1..=65535).contains(&port)
         }));
-        assert_eq!(guesses.len(), 4105);
+        assert_eq!(guesses.len(), 129);
     }
 }
