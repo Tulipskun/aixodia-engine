@@ -61,6 +61,10 @@ pub struct DirectUdp {
     cipher: ChaCha20Poly1305,
     peer: Arc<Mutex<Option<SocketAddr>>>,
     last_rx: Arc<Mutex<Option<Instant>>>,
+    /// Phone's srflx base address from ICE trickle, sprayed with HELLOs
+    /// until a packet from the phone lands: this NAT filters inbound by
+    /// exact endpoint, so the engine must send first to open the door.
+    probe_base: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 impl DirectUdp {
@@ -87,6 +91,7 @@ impl DirectUdp {
             cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
             peer: Arc::new(Mutex::new(None)),
             last_rx: Arc::new(Mutex::new(None)),
+            probe_base: Arc::new(Mutex::new(None)),
         };
         tracing::info!(%public, "room udp: direct endpoint published");
         Some((direct, public))
@@ -204,6 +209,69 @@ impl DirectUdp {
         });
     }
 
+    /// Remember the phone's srflx base address from an ICE-trickled
+    /// candidate, so the probe spray below can sweep its port range.
+    pub(crate) fn note_peer_candidate(&self, candidate: &str) {
+        let tokens: Vec<&str> = candidate.split_whitespace().collect();
+        if tokens.len() < 8 || tokens[6] != "typ" || tokens[7] != "srflx" {
+            return;
+        }
+        let (Ok(ip), Ok(port)) = (
+            tokens[4].parse::<std::net::Ipv4Addr>(),
+            tokens[5].parse::<u16>(),
+        ) else {
+            return;
+        };
+        let addr = SocketAddr::from((ip, port));
+        if let Ok(mut base) = self.probe_base.lock() {
+            if *base != Some(addr) {
+                tracing::debug!(%addr, "room udp: probing toward phone candidate");
+                *base = Some(addr);
+            }
+        }
+    }
+
+    /// Spray HELLOs across the phone's predicted port range until a
+    /// packet from the phone lands (which sets the learned peer and
+    /// stops the spray). The first spray packet overwrites the NAT
+    /// permission question entirely: if filtering is address-based the
+    /// first packet opens it; if endpoint-based, the sweep eventually
+    /// hits the phone's exact mapping and its reply teaches us.
+    pub(crate) fn spawn_probe(self, shutdown: tokio_util::sync::CancellationToken) {
+        tokio::spawn(async move {
+            let mut offsets: Vec<i32> = vec![0];
+            for radius in 1..=2048 {
+                offsets.push(radius);
+                offsets.push(-radius);
+            }
+            let mut index = 0usize;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                if self.peer.lock().map(|peer| peer.is_some()).unwrap_or(false) {
+                    continue;
+                }
+                let base = self.probe_base.lock().ok().and_then(|base| *base);
+                let Some(base) = base else { continue };
+                for _ in 0..32 {
+                    let delta = offsets[index % offsets.len()];
+                    index += 1;
+                    let Some(port) = base.port().checked_add_signed(delta as i16) else {
+                        continue;
+                    };
+                    if port == 0 {
+                        continue;
+                    }
+                    let mut target = base;
+                    target.set_port(port);
+                    self.seal_send(target, T_HELLO, b"probe").await;
+                }
+            }
+        });
+    }
+
     fn learn(&self, src: SocketAddr) {
         if let Ok(mut peer) = self.peer.lock() {
             if *peer != Some(src) {
@@ -279,6 +347,7 @@ mod tests {
             cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
             peer: Arc::new(Mutex::new(None)),
             last_rx: Arc::new(Mutex::new(None)),
+            probe_base: Arc::new(Mutex::new(None)),
         };
         // Build a datagram the way seal_send does, then open it back.
         let payload = b"hello-room";

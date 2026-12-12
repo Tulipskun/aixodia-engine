@@ -164,6 +164,9 @@ impl Link {
             Control::Ice {
                 attempt, candidate, ..
             } if self.is_current(attempt) => {
+                if let Some(direct) = &self.direct {
+                    direct.note_peer_candidate(&candidate.candidate);
+                }
                 let full = {
                     let direct = self
                         .attempts
