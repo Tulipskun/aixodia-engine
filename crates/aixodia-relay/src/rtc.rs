@@ -100,6 +100,11 @@ pub(crate) struct Attempt {
     pub id: u32,
     pub candidates: mpsc::Sender<RTCIceCandidateInit>,
     pub channel: Option<DataChannel>,
+    /// When ICE first connected (set by the run task). The dial deadline
+    /// counts from here when present: DTLS/SCTP/probe still have to
+    /// complete after ICE, and killing a connected attempt at a flat
+    /// 15s from dial start aborted handshakes that were seconds away.
+    pub ice_connected_at: Arc<std::sync::Mutex<Option<Instant>>>,
     pub proved: bool,
     /// Whether this attempt has ever proved. A proved attempt that stalls
     /// is suspended (traffic goes back to the WebSocket) but kept alive
@@ -122,8 +127,16 @@ impl Attempt {
     }
 
     pub async fn heartbeat(&mut self) -> bool {
-        if !self.ever_proved && self.started.elapsed() >= DIAL_TIMEOUT {
-            return false;
+        if !self.ever_proved {
+            let deadline_start = self
+                .ice_connected_at
+                .lock()
+                .ok()
+                .and_then(|slot| *slot)
+                .unwrap_or(self.started);
+            if deadline_start.elapsed() >= DIAL_TIMEOUT {
+                return false;
+            }
         }
         let Some(channel) = &self.channel else {
             return true;
@@ -219,8 +232,20 @@ pub(crate) fn start(
     let (candidates, remote) = mpsc::channel(64);
     let cancel = CancellationToken::new();
     let close = cancel.clone().drop_guard();
+    let ice_connected_at = Arc::new(std::sync::Mutex::new(None));
+    let ice_connected_run = ice_connected_at.clone();
     tokio::spawn(async move {
-        let result = run(ch, attempt, sdp, ws, &events, remote, &cancel).await;
+        let result = run(
+            ch,
+            attempt,
+            sdp,
+            ws,
+            &events,
+            remote,
+            &cancel,
+            ice_connected_run,
+        )
+        .await;
         if !cancel.is_cancelled() {
             if let Err(err) = result {
                 tracing::debug!(%err, channel = ch.label(), "room data channel unavailable");
@@ -231,6 +256,7 @@ pub(crate) fn start(
         id: attempt,
         candidates,
         channel: None,
+        ice_connected_at,
         proved: false,
         ever_proved: false,
         echoed: false,
@@ -250,6 +276,7 @@ async fn run(
     events: &mpsc::Sender<Event>,
     mut remote: mpsc::Receiver<RTCIceCandidateInit>,
     cancel: &CancellationToken,
+    ice_connected_at: Arc<std::sync::Mutex<Option<Instant>>>,
 ) -> Result<()> {
     let answer = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
@@ -263,6 +290,7 @@ async fn run(
         }
     };
     let mut disconnected = peer.disconnects();
+    let mut conn_state = peer.connection_state();
     let (mut local, mut channels) = peer.take_event_streams();
     let exchange = async {
         let sdp = peer.accept_offer(&sdp).await?;
@@ -299,6 +327,15 @@ async fn run(
                 Some(result) = pump.join_next() => return result?,
                 _ = async { drop(disconnected.wait_for(|down| *down).await) } => {
                     bail!("peer disconnected");
+                }
+                _ = conn_state.changed() => {
+                    if *conn_state.borrow() == peer::RTCPeerConnectionState::Connected {
+                        if let Ok(mut slot) = ice_connected_at.lock() {
+                            if slot.is_none() {
+                                *slot = Some(Instant::now());
+                            }
+                        }
+                    }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(1)), if !spray.is_empty() => {
                     for _ in 0..16 {

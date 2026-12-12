@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer, RTCPeerConnectionState,
+    RTCIceServer,
 };
 
 pub use webrtc::data_channel::{
@@ -21,7 +21,8 @@ pub use webrtc::data_channel::{
     RTCDataChannelState,
 };
 pub use webrtc::peer_connection::{
-    RTCIceCandidateInit, RTCPeerConnectionIceEvent, RTCSdpType, RTCSessionDescription,
+    RTCIceCandidateInit, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType,
+    RTCSessionDescription,
 };
 
 /// The channels the engine exposes. Kept in one place so the phone and the
@@ -70,6 +71,7 @@ struct Handler {
     candidates: mpsc::UnboundedSender<RTCIceCandidateInit>,
     channels: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
     disconnected: watch::Sender<bool>,
+    conn_state: watch::Sender<RTCPeerConnectionState>,
 }
 
 #[async_trait]
@@ -84,6 +86,7 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let _ = self.conn_state.send_replace(state);
         // Disconnected is transient by spec: the pair can return to
         // Connected on its own after a loss burst or a NAT rebinding, and
         // reporting it as gone here tore the attempt down (and dropped
@@ -118,12 +121,19 @@ where
     candidate_rx: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
     channel_rx: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
     disconnected: watch::Receiver<bool>,
+    conn_state: watch::Receiver<RTCPeerConnectionState>,
 }
 
 impl<C> Peer<C>
 where
     C: PeerConnection,
 {
+    /// Current peer-connection state (new/connecting/connected/...),
+    /// updated live as the driver reports transitions.
+    pub fn connection_state(&self) -> watch::Receiver<RTCPeerConnectionState> {
+        self.conn_state.clone()
+    }
+
     /// Produces an SDP offer and installs it as the local description. The
     /// candidates are trickled separately through the event stream.
     pub async fn create_offer(&self) -> anyhow::Result<String> {
@@ -236,6 +246,7 @@ async fn build(
     let (candidate_tx, candidate_rx) = mpsc::unbounded_channel();
     let (channel_tx, channel_rx) = mpsc::unbounded_channel();
     let (disconnected_tx, disconnected) = watch::channel(false);
+    let (conn_state_tx, conn_state) = watch::channel(RTCPeerConnectionState::New);
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(servers.into_iter().map(IceServer::into_rtc).collect())
         .build();
@@ -245,6 +256,7 @@ async fn build(
             candidates: candidate_tx,
             channels: channel_tx.clone(),
             disconnected: disconnected_tx,
+            conn_state: conn_state_tx,
         }))
         .with_data_channel_send_buffer_limit(1024 * 1024)
         .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
@@ -263,6 +275,7 @@ async fn build(
         candidate_rx,
         channel_rx,
         disconnected,
+        conn_state,
     })
 }
 
