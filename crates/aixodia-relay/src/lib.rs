@@ -125,6 +125,9 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
             udp::DirectUdp::bind(udp::derive_key(&token)).await
         })
         .await;
+    if let Some((direct, _)) = direct.as_ref() {
+        direct.clear_peer();
+    }
     let direct_handle = direct.as_ref().map(|(direct, _)| direct.clone());
     let udp_endpoint = direct.as_ref().map(|(_, addr)| addr.to_string());
     let channels = Channel::ALL.map(|channel| {

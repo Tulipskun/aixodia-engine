@@ -103,6 +103,18 @@ impl DirectUdp {
         Some((direct, public))
     }
 
+    /// Forget the learned peer. Called at each new session start: the
+    /// socket is process-wide, so a previous phone's address must not
+    /// suppress probing for the phone that just connected.
+    pub(crate) fn clear_peer(&self) {
+        if let Ok(mut peer) = self.peer.lock() {
+            *peer = None;
+        }
+        if let Ok(mut last) = self.last_rx.lock() {
+            *last = None;
+        }
+    }
+
     pub(crate) fn is_proved(&self) -> bool {
         let peer_ok = self.peer.lock().map(|peer| peer.is_some()).unwrap_or(false);
         let fresh = self
@@ -259,7 +271,7 @@ impl DirectUdp {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
-                if self.peer.lock().map(|peer| peer.is_some()).unwrap_or(false) {
+                if self.is_proved() {
                     continue;
                 }
                 let noted = self.probe_base.lock().ok().and_then(|base| *base);
