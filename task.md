@@ -224,6 +224,69 @@ Repository ฝั่ง Android ที่ตรวจประกอบ: `Tulips
 - `app/src/main/kotlin/com/tulipskun/aixodia/data/remote/RoomWire.kt` — room packet framing
 - `README.md`, `docs/P2P-PLAN.md` — documentation that must be reconciled with current source
 
+
+## 8. เป้าหมายหลักฉบับปรับปรุง: ความเสถียรและประสิทธิภาพระดับ Tailscale SSH
+
+เป้าหมายของงานนี้ไม่ใช่แค่ทำให้ P2P เชื่อมติดเป็นครั้งคราว แต่ต้องได้การเชื่อมต่อที่ **เสถียร ลื่นไหล และมี latency/throughput เทียบเท่าหรือดีกว่าการ SSH ผ่าน Tailscale Direct** โดยไม่ใช้ TURN, DERP, Peer Relay หรือ server relay สำหรับ P2P
+
+### 8.1 Baseline และวิธีเปรียบเทียบ
+
+ค่าที่มีอยู่ใน `result.md` คือ Tailscale Direct SSH latency ประมาณ **36 ms** (เป็น baseline เบื้องต้น ยังต้องวัดซ้ำภายใต้เงื่อนไขเดียวกัน)
+
+- [ ] สร้าง benchmark ที่วัด App P2P และ Tailscale SSH จากโทรศัพท์เครื่องเดียวกัน ไปยัง Engine เครื่องเดียวกัน บนเครือข่ายเดียวกันและช่วงเวลาใกล้กัน
+- [ ] วัด RTT median, p95, p99, jitter, packet loss, throughput upload/download, CPU และเวลาตั้งแต่ WSS connected จน P2P active
+- [ ] ทดสอบทั้ง payload ขนาดเล็กสำหรับ RPC/interactive terminal และ payload ต่อเนื่อง/ขนาดใหญ่สำหรับ screen/files
+- [ ] เก็บผลอย่างน้อย 5 นาทีต่อ transport ต่อรอบ และทำซ้ำอย่างน้อย 3 รอบ; รายงานค่าที่วัดจริง ไม่ใช้ค่าเฉลี่ยอย่างเดียว
+- [ ] ทดสอบ concurrent channels (rpc, term, screen, files) พร้อมกัน เพื่อดูผลเมื่อมี screen/file traffic
+- [ ] ระบุ topology และเครือข่ายทุกครั้ง เช่น Wi-Fi, mobile data, IPv4/IPv6, NAT/CGNAT และ Engine provider
+- [ ] แยกผล Direct P2P ออกจาก WSS fallback อย่างชัดเจน ห้ามนำ latency ของ fallback มาปะปนกับผล P2P
+
+### 8.2 Performance acceptance target
+
+ให้ใช้ baseline Tailscale Direct ที่วัดซ้ำได้ในรอบเดียวกันเป็นตัวเปรียบเทียบ ไม่ยึด 36 ms เป็นค่าคงที่ทุกเครือข่าย
+
+- [ ] P2P RTT median ต้องไม่สูงกว่า Tailscale Direct SSH median เกิน 10%
+- [ ] P2P RTT p95 ต้องไม่สูงกว่า Tailscale Direct SSH p95 เกิน 10%
+- [ ] P2P jitter และ packet loss ต้องไม่แย่กว่า Tailscale Direct อย่างมีนัยสำคัญ; เป้าหมาย packet loss ไม่เกิน 0.5% ในการทดสอบ steady-state
+- [ ] Throughput ของ P2P ต้องไม่น้อยกว่า 90% ของ Tailscale Direct ใน payload/ทิศทางเดียวกัน หรืออธิบายข้อจำกัดพร้อมผลวัด
+- [ ] เมื่อ P2P active แล้ว RPC/terminal ต้องตอบสนองต่อเนื่อง แม้ screen/files กำลังส่งข้อมูล; ต้องไม่มี channel ใดค้าง WSS โดยไม่มีเหตุผลที่แสดงได้
+- [ ] P2P ต้องคงอยู่ได้อย่างน้อย 30 นาทีในการทดสอบ soak โดยไม่มีการหลุดหรือสลับ transport ซ้ำ ๆ (flapping)
+- [ ] การเปลี่ยน WSS → P2P และ P2P → WSS → P2P ต้องไม่ทำให้ session reset, stream ค้าง, packet ซ้ำ หรือข้อมูลหายที่สังเกตได้
+- [ ] เวลา P2P establishment ต้องวัดและรายงาน p50/p95; ห้ามอ้างว่าเร็ว/เสถียรจาก HELLO_ACK หรือ ICE Connected เพียงอย่างเดียว
+
+หากสภาพเครือข่ายไม่อนุญาต Direct P2P ให้คง WSS fallback และรายงานว่า P2P ไม่สามารถผ่าน NAT/Firewall ใน topology นั้น ไม่ถือว่า fallback เป็นหลักฐานว่า P2P ผ่านแล้ว
+
+### 8.3 แนวทางแก้จากหลักฐานล่าสุดใน result.md
+
+สถานะล่าสุดจาก `result.md`: Engine เรียนรู้ endpoint และได้รับ HELLO_ACK หลัง probe sweep fix แต่ยังไม่มีหลักฐาน PING/DATA ต่อเนื่อง จึงยังไม่ถือว่า Direct UDP stable; inbound UDP ไปยัง Engine ที่ไม่มี outbound flow มาก่อนดูเหมือนถูก provider NAT/firewall กรอง และ public mapped port จาก STUN ไม่ตรงกับ local bind port ในบางรอบ ทั้งหมดนี้เป็นข้อสังเกต/สมมติฐานที่ต้องพิสูจน์เพิ่ม ไม่ใช่ root cause ที่ยืนยันเด็ดขาด
+
+- [ ] **หยุดการเพิ่มอัตรา port spray**; อัตราประมาณ 12,800 datagrams/s และ budget ที่ reset เมื่อ candidate base เปลี่ยนยังไม่ใช่ hard cap และยังไม่มีหลักฐานว่าแก้ปัญหาได้อย่างเสถียร
+- [ ] ออกแบบใหม่ให้ probe มี global per-session hard budget, global time limit, destination allowlist, rate limit, backoff และ cancellation ซึ่ง reset ตาม candidate ไม่ได้
+- [ ] ตรวจสอบว่า provider เปิด inbound UDP ได้จริงหรือไม่ และตรวจ mapping ด้วย packet capture/log ทั้งสองด้าน; แยก provider firewall, endpoint-dependent mapping, phone CGNAT และ app socket behavior ออกจากกัน
+- [ ] เปรียบเทียบทางเลือก Direct UDP กับ WebRTC DataChannel แบบ STUN-only บน topology เดียวกัน แล้วเลือก primary Direct transport จากผล benchmark จริง ไม่เลือกจากความรู้สึกหรือชื่อเทคโนโลยี
+- [ ] ห้ามคง UDP และ WebRTC เป็นเส้นทางหลักซ้อนกันโดยไม่มี transport policy เดียวและเหตุผลจาก benchmark; ลดความซับซ้อนหาก transport หนึ่งพิสูจน์ว่าเสถียร/เร็วกว่า
+- [ ] ตรวจว่า HELLO → HELLO_ACK → bidirectional PING → DATA → ACK ทำงานต่อเนื่องทั้งสองทิศทาง; HELLO_ACK หรือ ICE Connected อย่างเดียวไม่ใช่ proof
+- [ ] เพิ่ม health check ที่ตรวจ application data จริงและกำหนด failover threshold จาก RTT/loss/timeout; ป้องกันการสลับไปมาจาก transient packet loss
+- [ ] ทดสอบ head-of-line blocking, queue growth, backpressure, congestion control และ fairness ระหว่าง rpc/term/screen/files
+- [ ] ตรวจ MTU/fragmentation/reassembly และ packet loss; หลีกเลี่ยง custom fragmentation ที่ไม่มี retransmission หรือ congestion control หากทำให้ screen/files กระตุก
+- [ ] เพิ่ม IPv6 Direct candidate support เพื่อเป็นเส้นทางตรงเมื่อทั้งสองฝั่งมี global IPv6 แต่ต้องทดสอบ route/firewall จริง
+- [ ] เมื่อ Direct P2P ไม่สามารถทำได้ ให้ fallback WSS อย่างรวดเร็วและคง session; ห้ามแก้ด้วย TURN/DERP/Peer Relay หรือ relay provider อื่น
+
+### 8.4 Definition of Done ฉบับนี้
+
+งานจะยังไม่ถือว่าเสร็จเพียงเพราะ build ผ่าน, ICE connected, endpoint learned หรือ HELLO_ACK ปรากฏ ต้องมีหลักฐานต่อไปนี้ครบ:
+
+1. Direct P2P ส่ง application DATA และ ACK ได้สองทิศทางต่อเนื่อง พร้อมทุก channel ที่รองรับ
+2. ผ่าน soak test 30 นาทีและ concurrent-channel test โดยไม่มี transport flapping หรือ stream ค้าง
+3. ผ่าน benchmark เทียบ Tailscale Direct SSH ตามเกณฑ์ในข้อ 8.2 หรือมีผลวัดชัดเจนว่าข้อใดไม่ผ่านและเพราะอะไร
+4. ทดสอบ failover/recovery โดยไม่มี session reset และไม่มี packet loss/duplication ที่เกิดจากการสลับ transport
+5. มีหลักฐานจาก packet capture/config/runtime ว่าไม่มี TURN/TURNS/DERP/Peer Relay/data relay ถูกใช้
+6. รายงานผลแยกตาม network topology; ไม่เหมารวมว่า P2P ใช้ได้กับ NAT ทุกชนิด
+7. อัปเดต `result.md` ด้วย commit, build artifact, test logs, benchmark data และข้อจำกัดจริง
+
+**ลำดับความสำคัญใหม่:** (1) พิสูจน์ Direct path แบบ bidirectional และต่อเนื่อง (2) แก้ transport reliability/congestion/failover (3) benchmark เทียบ Tailscale Direct (4) ทดสอบหลาย topology (5) ค่อยตัด Named Tunnel เมื่อ public WSS access path พร้อมและทดสอบแล้ว
+
+
 ---
 สถานะเริ่มต้น: **ตรวจ source แล้ว / ยังไม่ได้เริ่มแก้ implementation**  
 ให้ทำตาม phase ตามลำดับ และอัปเดต checkbox พร้อมผลทดสอบจริงเท่านั้น
