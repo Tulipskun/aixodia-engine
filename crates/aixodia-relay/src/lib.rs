@@ -131,10 +131,13 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
             .direct_recv_started
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
+            // Process-lifetime tasks on the root shutdown token, NOT this
+            // session's child token: tying them to the first session made
+            // them die with it, leaving the bound socket unread forever.
             direct
                 .clone()
-                .spawn_recv(cfg.direct_routes.clone(), shutdown.clone());
-            direct.clone().spawn_probe(shutdown.clone());
+                .spawn_recv(cfg.direct_routes.clone(), cfg.shutdown.clone());
+            direct.clone().spawn_probe(cfg.shutdown.clone());
         }
     }
     let session_gen = cfg
