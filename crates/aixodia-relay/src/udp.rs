@@ -436,6 +436,37 @@ impl DirectUdp {
         });
     }
 
+    /// Keep this socket's NAT mapping alive: a short fire-and-forget
+    /// STUN binding request every 5s. Measured: after ~180s idle the
+    /// preserved public port mapping expires and the next flow is
+    /// allocated a different external port, so priming from the stale
+    /// published port never reaches the phone (its filtering is keyed
+    /// to that exact endpoint). The STUN response is ignored by the
+    /// recv loop (undecryptable debug line); only the outbound packet
+    /// matters -- it refreshes the endpoint-independent mapping.
+    pub(crate) fn spawn_keepalive(self, shutdown: tokio_util::sync::CancellationToken) {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let mut txn = [0u8; 12];
+                rand::thread_rng().fill_bytes(&mut txn);
+                let mut request = Vec::with_capacity(20);
+                request.extend_from_slice(&0x0001u16.to_be_bytes());
+                request.extend_from_slice(&0u16.to_be_bytes());
+                request.extend_from_slice(&0x2112A442u32.to_be_bytes());
+                request.extend_from_slice(&txn);
+                let _ = self
+                    .socket
+                    .send_to(&request, ("stun.l.google.com", 19302))
+                    .await;
+            }
+        });
+    }
+
     /// Prime the phone's exact endpoint with a few HELLOs so both NATs
     /// learn the flow; the phone's authenticated reply then teaches us
     /// its live address (learn()) and sets the proved window. Stops as
