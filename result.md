@@ -1,7 +1,7 @@
 # AIxodia Direct P2P — ผลลัพธ์และข้อจำกัด
 
-อัปเดตล่าสุด: 2026-12-12T15:55:52Z  
-สถานะในเอกสารอ้างอิง commit: `27285ed` (docs: fix result.md line breaks and numbering)  
+อัปเดตล่าสุด: 2026-12-12T16:23Z  
+สถานะในเอกสารอ้างอิง commit: `0725ac5` (Adjust P2P verification to staged short tests)  
 อ้างอิงแผน: `task.md` (commit `e36ccef`)  
 Engine HEAD ที่ release แล้ว: `e43cff3` (release digest `acbeb9b4cbb16d1404fb6077c7f9143f53c6e9457c00be267f21e3be39c49a74`)  
 App HEAD ที่ release แล้ว: `a44a78b` (`versionName 1.0.202612121539`)  
@@ -36,7 +36,7 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 - สาเหตุที่ sweep ไม่เคยไปถึงพอร์ตไกล: เดิมทุกครั้งที่ ICE candidate base เปลี่ยน (ทุก dial ~20 วิ และทุก candidate trickle) จะ reset `index = 0` กลับ offset 0 ทำให้ช่วงไกลไม่เคยถูก spray เลย
 - Fix: ไม่ reset `index` ข้าม base (budget/episode ยัง reset ตาม base เดิม), เพิ่มอัตราเป็น 64 datagram ทุก 5ms (~12800/s ภายใต้ budget)
 - CI ผ่าน, release digest `acbeb9b4...a74`, binary บน sg3 ถูกแทนที่และ `aixodia status` ตอบได้หลัง restart (15:53Z)
-- หลัง deploy รอบนี้ evidence แรกมาแล้ว: `peer endpoint learned src=1.0.211.91:44080` และ `datagram received kind=2` (HELLO_ACK ตอบ spray) ที่ 15:53:42Z — ยืนยันกลไก spray-hit แล้วตอบกลับได้จริง แต่ในรอบเฝ้า ~40 วิถัดมายังไม่เห็น PING (kind=4) หรือ DATA (kind=3) ต่อเนื่อง จึงยังไม่ถือว่า proved เสถียร
+- หลัง deploy รอบนี้ evidence มาแล้ว: `peer endpoint learned` 6 ครั้ง (15:53:42Z เป็นต้นไป คนละพอร์ตต้นทาง) และนับ datagram ตั้งแต่ 15:53Z ได้ kind=2 ×6, kind=1 ×2, kind=4 (PING) ×31, kind=3 (DATA) ×14 โดย burst หลักอยู่ช่วง 16:00:07–16:04:46Z — ยืนยันว่าสองทิศทางส่งได้จริงเป็นช่วง ๆ แต่ยัง flap และยังไม่ถือว่า proved เสถียร (ข้อความเดิมที่ว่า "ยังไม่เห็น PING/DATA" เป็นจริงเฉพาะตอน 15:54Z และ stale แล้ว)
 
 ## 2. หลักฐานที่ตรวจแล้ว
 
@@ -68,6 +68,16 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 - นี่อธิบายทั้งอาการ v1 (learn ได้เป็นครั้งคราวตอน spray โดนพอร์ต) และอาการหลัง 15:16:41 ที่ main phone หยุดส่งต่อ
 - อธิบายด้วยว่าทำไม test matrix ข้างบนไม่ผ่านแม้แต่จากเครื่อง build: ไม่ใช่บั๊กของ app อย่างเดียว
 
+### 3.1 Phase A diagnostics (2026-12-12T16:13Z–16:23Z, ไม่แก้โค้ด)
+
+- **IPv6:** sg3 มีแค่ ULA `fdba:17c8:6c94::17/64` ผ่าน NAT64 gateway ไม่มี global IPv6 (`curl -6` ไม่ผ่าน) และ wlan0 ของ test device ก็ไม่มี GUA (มีแค่ Tailscale `fd7a:...`) หมายความว่าเส้นทาง IPv6 ตรง ๆ ใช้ไม่ได้ใน topology ทดสอบนี้ ส่วน cellular ของ main phone ยังไม่ยืนยัน
+- **STUN mapping:** ยิง STUN จาก socket เดียวไป 3 servers ได้ mapped port ตรงกับ local port ทุกครั้ง (endpoint-independent, port-preserving เมื่อพอร์ตว่าง) แต่พอร์ตที่ engine publish ข้าม restart ไม่คงที่ (40241, 16167, 64342 ทั้งที่ bind 40241) สอดคล้องกับ shared pool ของ provider ที่แทนพอร์ตเมื่อชนกับผู้เช่ารายอื่น — เป็นข้อสันนิษฐานที่สอดคล้องข้อมูล ไม่ใช่ข้อสรุปเด็ดขาด
+- **แก้ข้อสันนิษฐานในรีวิว:** STUN ใช้ socket เดียวกับ data socket (`discover_public(&socket)` ใน `udp.rs`) ไม่ใช่คนละ socket ดังนั้นพอร์ตไม่ตรงมาจาก NAT ของ provider ไม่ใช่บั๊ก socket ฝั่ง engine
+- **Session churn ทุก ~30–60 วิ:** log `attach` สลับขนาดจอ `54x43` / `49x16` สลับกันและ `udp_endpoint` ถูกประกาศใหม่ทุกนาที ขณะที่ทั้ง test device และ main phone เปิดแอปค้างไว้ — ตรงกับพฤติกรรม kick/grace 30 วิของ engine (`lib.rs`): สองแอปเตะกันไปมา แต่ละ session ใหม่เรียก `clear_peer()` ทำให้ proved UDP หลุดทุกครั้ง
+- **หลัง force-stop แอปบน test device (16:18:38Z):** session นิ่งทันที (0 `room closed` ใน 4 นาที, offers ยังมาทุก ~20 วิ) แต่ main phone ไม่ส่ง UDP datagram เลยใน 4+ นาทีทั้งที่ spray ทำงาน (restart sweep ต่อเนื่อง) — สอดคล้องกับสมมติฐานว่า CGNAT ฝั่ง cellular เป็น endpoint-restricted (ยอมรับเฉพาะพอร์ตต้นทางที่ publish ไว้) ต่างจาก WiFi router ของ test device ที่เป็น address-restricted แล้วยังไม่ยืนยัน ต้องใช้ capture ยืนยัน
+- **tcpdump:** sg3 ไม่มี binary และยังไม่ได้ติดตั้ง (ต้องอนุมัติ package ก่อน); ฝั่ง test phone มี `/system/bin/tcpdump` พร้อมใช้; metadata endpoint ของ provider ไม่ตอบจากในเครื่อง (host คือ NAT 172.18.0.24) จึงเช็ค security group จากในเครื่องไม่ได้ ต้องดูจาก console ของ provider
+- **สรุป Phase A:** ปัญหาหลักแยกเป็น 3 ชั้นที่ต้องไม่ปนกัน — (ก) session churn จากสองแอปเปิดพร้อมกัน (แก้เชิงปฏิบัติการได้แล้ว), (ข) provider NAT/firewall ฝั่ง sg3 ที่ทิ้ง inbound ไม่ primed, (ค) CGNAT ฝั่ง phone ที่ต่างชนิดกันตามเครือข่าย Phase B (birthday spray หรือ simultaneous-open แบบ ICE) ต้องออกแบบหลังแยก (ข)/(ค) ด้วย capture ก่อน
+
 ## 4. อาการที่รายงานและสถานะปัจจุบัน
 
 - `rpc` ค้างเป็น WSS ทั้งที่ term/screen/files เป็น P2P: **ยังไม่ยืนยันว่าหาย** ต้องรอผล learn รอบหลัง deploy `e43cff3`
@@ -78,7 +88,7 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 
 ### 5.1 ยังไม่ยืนยัน / ค้างอยู่
 
-1. **fix `e43cff3` ทำให้ learn เกิดแล้ว 2 ครั้ง (15:53:42Z และ 15:55:49Z คนละพอร์ตต้นทาง) แต่ยังไม่ proved ต่อเนื่อง** — ยังไม่เห็น PING (kind=4) หรือ DATA (kind=3) ต่อหลัง HELLO_ACK ต้องเฝ้า log รอบยาวและเช็ค Transport ในแอปว่าหลุดกลับ WSS หรือไม่2. **public port ที่ STUN คืนมาไม่คงที่** — หลัง restart 15:53 engine publish `172.241.7.165:64342` ทั้งที่ bind โลคัล 40241 ขัดกับสมมติฐาน port-preserving เดิม ชี้ว่า mapping ของ provider เป็น endpoint-dependent/phone-initiated ไปยังพอร์ตที่ publish อาจถูกทิ้งได้แม้ spray reply จะผ่าน3. **hard bound ของเวลาไป P2P ยังไม่มี** ต่อ dial เป็นอิสระต่อกัน การโดนพอร์ตเป็นความน่าจะเป็นภายใต้ NAT ปัจจุบัน4. **sg6 ยังไม่ deploy v2 + probe fix** ตามวินัย verify sg3 ก่อน ค่อย deploy sg65. **main phone ตรวจระยะไกลไม่ได้** ไม่ทราบ `versionName` ที่แสดงจริงบนเครื่องนั้น อย่า overwrite งานนี้ด้วยการเดาว่าอัปเดต/ไม่อัปเดต6. **ยังไม่มี packet capture ยืนยันว่าไม่มี TURN/DERP traffic** (Phase 6 acceptance ของ task.md ยังไม่เสร็จ)7. **ยังไม่ได้ทดสอบจริงทุกเครือข่าย** (cellular หลายค่าย, WiFi หลาย router, NAT rebinding/handover, restart WiFi/app)
+1. **fix `e43cff3` ทำให้ learn เกิด 6 ครั้งและมี burst PING/DATA สองทิศทางช่วง 16:00–16:04Z แต่ยัง flap** — หลัง force-stop test app session นิ่งแต่ main phone (cellular) ไม่ส่ง UDP เลย 4+ นาที ต้องแยกชนิด CGNAT ด้วย capture และเช็ค Transport ในแอปจริงก่อนสรุปว่า channel ใดอยู่บนทางไหน2. **public port ที่ STUN คืนมาไม่คงที่** — หลัง restart 15:53 engine publish `172.241.7.165:64342` ทั้งที่ bind โลคัล 40241 ขัดกับสมมติฐาน port-preserving เดิม ชี้ว่า mapping ของ provider เป็น endpoint-dependent/phone-initiated ไปยังพอร์ตที่ publish อาจถูกทิ้งได้แม้ spray reply จะผ่าน3. **hard bound ของเวลาไป P2P ยังไม่มี** ต่อ dial เป็นอิสระต่อกัน การโดนพอร์ตเป็นความน่าจะเป็นภายใต้ NAT ปัจจุบัน4. **sg6 ยังไม่ deploy v2 + probe fix** ตามวินัย verify sg3 ก่อน ค่อย deploy sg65. **main phone ตรวจระยะไกลไม่ได้** ไม่ทราบ `versionName` ที่แสดงจริงบนเครื่องนั้น อย่า overwrite งานนี้ด้วยการเดาว่าอัปเดต/ไม่อัปเดต6. **ยังไม่มี packet capture ยืนยันว่าไม่มี TURN/DERP traffic** (Phase 6 acceptance ของ task.md ยังไม่เสร็จ)7. **ยังไม่ได้ทดสอบจริงทุกเครือข่าย** (cellular หลายค่าย, WiFi หลาย router, NAT rebinding/handover, restart WiFi/app)
 ### 5.2 ข้อจำกัดเชิงออกแบบที่ยอมรับ/ยังอยู่
 
 7. **Spray budget ยังถูก reset ทุกครั้งที่ base เปลี่ยน** (`episode_sent = 0`, `episode_start = now`) ดังนั้นในทางปฏิบัติ spray วิ่งต่อเนื่องตราบที่ยังไม่ proved และยังมี candidate เข้ามา budget จึงยังไม่เป็น hard cap จริงตามเจตนา task.md P0 ต้องออกแบบ episode ใหม่ถ้าต้องการเพดานแข็ง
