@@ -177,32 +177,30 @@ impl DirectUdp {
                 let Some((kind, payload)) = self.open(&buf[..n]) else {
                     continue;
                 };
+                // Any authenticated datagram teaches us the peer's real
+                // address (including HELLO_ACK replies to our spray).
+                self.learn(src);
                 match kind {
                     T_HELLO => {
-                        self.learn(src);
                         self.seal_send(src, T_HELLO_ACK, &payload).await;
                     }
                     T_PING => {
-                        self.learn(src);
                         self.seal_send(src, T_PONG, &payload).await;
                     }
-                    T_DATA => {
-                        self.learn(src);
-                        match Packet::decode(payload.into()) {
-                            Ok((channel, seq, packet)) => {
-                                let sender = routes.lock().ok().and_then(|slot| {
-                                    slot.as_ref()
-                                        .map(|(_, chans)| chans[channel as usize].clone())
-                                });
-                                if let Some(sender) = sender {
-                                    let _ = sender.send(Event::Packet(seq, packet)).await;
-                                }
-                            }
-                            Err(err) => {
-                                tracing::debug!(%err, "room udp: bad data packet");
+                    T_DATA => match Packet::decode(payload.into()) {
+                        Ok((channel, seq, packet)) => {
+                            let sender = routes.lock().ok().and_then(|slot| {
+                                slot.as_ref()
+                                    .map(|(_, chans)| chans[channel as usize].clone())
+                            });
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Event::Packet(seq, packet)).await;
                             }
                         }
-                    }
+                        Err(err) => {
+                            tracing::debug!(%err, "room udp: bad data packet");
+                        }
+                    },
                     _ => {}
                 }
             }
