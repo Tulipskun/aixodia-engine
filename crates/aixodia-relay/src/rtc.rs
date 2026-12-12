@@ -28,7 +28,7 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 /// birthday-style spray a mesh VPN does) lands on the live mapping
 /// often enough to matter. Bounded: one spray per received candidate,
 /// dropped the moment a pair nominates.
-const PREDICT_RANGE: i32 = 512;
+const PREDICT_RANGE: i32 = 4096;
 
 /// Guessed neighbours of a received srflx candidate: same address and
 /// related address, ports shifted by every offset in ±PREDICT_RANGE.
@@ -54,7 +54,7 @@ fn predicted_candidates(candidate: &RTCIceCandidateInit) -> Vec<RTCIceCandidateI
             let mut parts: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
             parts[0] = format!("{}p{}", tokens[0], guessed);
             parts[3] = priority
-                .saturating_sub(radius as u32 * 1000)
+                .saturating_sub(radius as u32 * 100_000)
                 .max(1)
                 .to_string();
             parts[5] = guessed.to_string();
@@ -291,7 +291,7 @@ mod tests {
             "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
         );
         let guesses = predicted_candidates(&srflx);
-        assert_eq!(guesses.len(), 1024);
+        assert_eq!(guesses.len(), 8192);
         assert!(guesses
             .iter()
             .any(|g| g.candidate.contains(" 1.20.154.87 53490 ")));
@@ -315,7 +315,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert_eq!(near_priority, 2122260223 - 1000);
+        assert_eq!(near_priority, 2122260223 - 100_000);
     }
 
     #[test]
@@ -340,6 +340,6 @@ mod tests {
                 .unwrap();
             (1..=65535).contains(&port)
         }));
-        assert_eq!(guesses.len(), 521);
+        assert_eq!(guesses.len(), 4105);
     }
 }
