@@ -188,6 +188,12 @@ pub struct DirectUdp {
     /// has a hard per-session cap (see spawn_probe).
     probe_sent: Arc<AtomicU32>,
     probe_window_start: Arc<Mutex<Instant>>,
+    /// True once the phone reported its exact endpoint this session:
+    /// priming owns the path then, and the spray stays silent (a
+    /// full-range spray from this socket gets the socket blackholed
+    /// by the provider -- measured: priming stopped arriving after
+    /// spray-like traffic from the same socket).
+    peer_exact: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DirectUdp {
@@ -246,6 +252,7 @@ impl DirectUdp {
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
             probe_sent: Arc::new(AtomicU32::new(0)),
             probe_window_start: Arc::new(Mutex::new(Instant::now())),
+            peer_exact: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         tracing::info!(%public, "room udp: direct endpoint published");
         Some((direct, public))
@@ -262,6 +269,7 @@ impl DirectUdp {
             *last = None;
         }
         self.probe_sent.store(0, Ordering::Relaxed);
+        self.peer_exact.store(false, Ordering::Relaxed);
         if let Ok(mut start) = self.probe_window_start.lock() {
             *start = Instant::now();
         }
@@ -487,6 +495,7 @@ impl DirectUdp {
     /// spray centre: with the exact mapped port known, priming below
     /// usually lands on the first try and the spray is only a fallback.
     pub(crate) fn note_peer_endpoint(&self, addr: SocketAddr) {
+        self.peer_exact.store(true, Ordering::Relaxed);
         if let Ok(mut base) = self.probe_base.lock() {
             *base = Some((addr, Instant::now()));
         }
@@ -500,14 +509,14 @@ impl DirectUdp {
     pub(crate) fn prime(&self, peer: SocketAddr) {
         let direct = self.clone();
         tokio::spawn(async move {
-            for _ in 0..30 {
+            for _ in 0..150 {
                 if direct.is_proved() {
                     break;
                 }
                 if !direct.seal_send(peer, T_HELLO, b"probe", 0, 0, 1).await {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         });
     }
@@ -544,7 +553,16 @@ impl DirectUdp {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
-                if self.is_proved() {
+                if self.is_proved() || self.peer_exact.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let session_start = self
+                    .probe_window_start
+                    .lock()
+                    .ok()
+                    .map(|start| *start)
+                    .unwrap_or_else(Instant::now);
+                if session_start.elapsed() < Duration::from_secs(10) {
                     continue;
                 }
                 let noted = self.probe_base.lock().ok().and_then(|base| *base);
@@ -686,6 +704,7 @@ mod tests {
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
             probe_sent: Arc::new(AtomicU32::new(0)),
             probe_window_start: Arc::new(Mutex::new(Instant::now())),
+            peer_exact: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         // Build a datagram the way seal_send does, then open it back.
         let payload = b"hello-room";
