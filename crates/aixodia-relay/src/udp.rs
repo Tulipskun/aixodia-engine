@@ -477,7 +477,7 @@ impl DirectUdp {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
                 if self.is_proved() {
                     continue;
@@ -493,12 +493,16 @@ impl DirectUdp {
                     episode_base = Some(base);
                     episode_start = Instant::now();
                     episode_sent = 0;
-                    index = 0;
+                    // index NOT reset: bases change every dial (~20s), and
+                    // restarting the sweep from offset 0 each time meant
+                    // far offsets were never reached. Continuing the index
+                    // across bases still walks the whole range, just
+                    // recentred on the newest base.
                 }
                 if episode_start.elapsed() > PROBE_EPISODE || episode_sent >= PROBE_BUDGET {
                     continue;
                 }
-                for _ in 0..20 {
+                for _ in 0..64 {
                     let delta = offsets[index % offsets.len()];
                     index += 1;
                     let Some(port) = base.port().checked_add_signed(delta as i16) else {
@@ -513,7 +517,7 @@ impl DirectUdp {
                         episode_sent += 1;
                     }
                 }
-                if index % offsets.len() < 20 {
+                if index % offsets.len() < 64 {
                     tracing::debug!(%base, sent = episode_sent, "room udp: probe sweep wrapped");
                 }
             }
