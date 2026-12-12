@@ -151,6 +151,9 @@ impl Link {
                 self.pending.retain(|pending, _| *pending > seq);
             }
             Control::Credit { stream, .. } => self.streams.credit(stream)?,
+            Control::Offer {
+                ch: Channel::Files, ..
+            } => {}
             Control::Offer { attempt, sdp, .. } if attempt > self.last_attempt => {
                 self.last_attempt = attempt;
                 self.attempts.push(rtc::start(
@@ -258,6 +261,11 @@ impl Link {
         self.sent += 1;
         let bytes = packet.encode(self.channel, self.sent);
         self.pending.insert(self.sent, bytes.clone());
+        // Files never need low latency: always WebSocket, so bulk
+        // transfers cannot head-of-line block interactive channels.
+        if self.channel == Channel::Files {
+            return self.ws.send(Message::Binary(bytes.to_vec())).await;
+        }
         // Direct UDP first: one socket for all channels, learned peer
         // address, no per-channel dial. A refused packet falls through
         // to the paths below and stays in the journal either way.
