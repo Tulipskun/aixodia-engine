@@ -232,16 +232,15 @@ impl DirectUdp {
 
     /// Spray HELLOs across the phone's predicted port range until a
     /// packet from the phone lands (which sets the learned peer and
-    /// stops the spray). The window is wide (±16384) because this
-    /// phone's CGNAT allocation counter moves thousands of ports per
-    /// second — observed candidate bases jump by that much between
-    /// dials — so a narrow sweep around the STUN port misses the live
-    /// mapping for the direct socket entirely. Sweeps stop when no
-    /// candidate has been noted for two minutes (phone gone) or once
-    /// learned.
+    /// stops the spray). The sweep covers the whole port range from
+    /// the latest candidate base outward (±32768 reaches every port):
+    /// observed bases jump by thousands of ports between dials on this
+    /// CGNAT, so any narrower window misses the direct socket's live
+    /// mapping entirely. Sweeps stop when no candidate has been noted
+    /// for two minutes (phone gone) or once learned.
     pub(crate) fn spawn_probe(self, shutdown: tokio_util::sync::CancellationToken) {
         tokio::spawn(async move {
-            const RANGE: i32 = 16384;
+            const RANGE: i32 = 32768;
             let mut offsets: Vec<i32> = vec![0];
             for radius in 1..=RANGE {
                 offsets.push(radius);
