@@ -32,11 +32,11 @@ use tokio::sync::mpsc;
 use crate::link::Event;
 use crate::wire::Packet;
 
-/// One socket per engine process, bound to an ephemeral port whose
-/// STUN mapping is verified port-preserving (see bind()). Sessions
-/// are kicked one-at-a-time (see lib.rs), so the single learned peer
-/// always belongs to the live session and return traffic agrees with
-/// the published endpoint exactly.
+// One socket per engine process, bound to an ephemeral port whose
+// STUN mapping is verified port-preserving (see bind()). Sessions
+// are kicked one-at-a-time (see lib.rs), so the single learned peer
+// always belongs to the live session and return traffic agrees with
+// the published endpoint exactly.
 
 const MAGIC: u8 = 0xA1;
 const T_HELLO: u8 = 1;
@@ -62,13 +62,6 @@ const MAX_DATAGRAM: usize = 2048;
 const HEADER_LEN: usize = 1 + 1 + 8 + 4 + 2 + 2;
 const CHUNK_MAX: usize = 1200;
 const FRAG_EXPIRY: Duration = Duration::from_secs(5);
-
-/// Spray budget per candidate episode: at most this many HELLOs and
-/// this long, then silence until a new candidate appears. The sweep
-/// covers the whole port range from the base outward, so the budget
-/// is what keeps a missing phone from being sprayed forever.
-const PROBE_BUDGET: u32 = 60_000;
-const PROBE_EPISODE: Duration = Duration::from_secs(30);
 
 /// Key for the UDP sealing, derived from the shared session token.
 pub(crate) fn derive_key(session_token: &str) -> [u8; 32] {
@@ -174,26 +167,10 @@ pub struct DirectUdp {
     cipher: ChaCha20Poly1305,
     peer: Arc<Mutex<Option<SocketAddr>>>,
     last_rx: Arc<Mutex<Option<Instant>>>,
-    /// Phone's srflx base address from ICE trickle, sprayed with HELLOs
-    /// until a packet from the phone lands: this NAT filters inbound by
-    /// exact endpoint, so the engine must send first to open the door.
-    /// Timestamped so the spray stops when the phone goes away.
-    probe_base: Arc<Mutex<Option<(SocketAddr, Instant)>>>,
     send_counter: Arc<AtomicU64>,
     frag_seq: Arc<AtomicU32>,
     recv_window: Arc<Mutex<Option<(SocketAddr, ReplayWindow)>>>,
     reassembler: Arc<Mutex<Reassembler>>,
-    /// Spray budget for the current session; reset by clear_peer() on
-    /// each new session and never by candidate changes, so the sweep
-    /// has a hard per-session cap (see spawn_probe).
-    probe_sent: Arc<AtomicU32>,
-    probe_window_start: Arc<Mutex<Instant>>,
-    /// True once the phone reported its exact endpoint this session:
-    /// priming owns the path then, and the spray stays silent (a
-    /// full-range spray from this socket gets the socket blackholed
-    /// by the provider -- measured: priming stopped arriving after
-    /// spray-like traffic from the same socket).
-    peer_exact: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DirectUdp {
@@ -245,14 +222,10 @@ impl DirectUdp {
             cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
             peer: Arc::new(Mutex::new(None)),
             last_rx: Arc::new(Mutex::new(None)),
-            probe_base: Arc::new(Mutex::new(None)),
             send_counter: Arc::new(AtomicU64::new(u64::from_be_bytes(seed))),
             frag_seq: Arc::new(AtomicU32::new(1)),
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
-            probe_sent: Arc::new(AtomicU32::new(0)),
-            probe_window_start: Arc::new(Mutex::new(Instant::now())),
-            peer_exact: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         tracing::info!(%public, "room udp: direct endpoint published");
         Some((direct, public))
@@ -267,11 +240,6 @@ impl DirectUdp {
         }
         if let Ok(mut last) = self.last_rx.lock() {
             *last = None;
-        }
-        self.probe_sent.store(0, Ordering::Relaxed);
-        self.peer_exact.store(false, Ordering::Relaxed);
-        if let Ok(mut start) = self.probe_window_start.lock() {
-            *start = Instant::now();
         }
     }
 
@@ -468,40 +436,6 @@ impl DirectUdp {
         });
     }
 
-    /// Remember the phone's srflx base address from an ICE-trickled
-    /// candidate, so the probe spray below can sweep its port range.
-    pub(crate) fn note_peer_candidate(&self, candidate: &str) {
-        let tokens: Vec<&str> = candidate.split_whitespace().collect();
-        if tokens.len() < 8 || tokens[6] != "typ" || tokens[7] != "srflx" {
-            return;
-        }
-        let (Ok(ip), Ok(port)) = (
-            tokens[4].parse::<std::net::Ipv4Addr>(),
-            tokens[5].parse::<u16>(),
-        ) else {
-            return;
-        };
-        let addr = SocketAddr::from((ip, port));
-        if let Ok(mut base) = self.probe_base.lock() {
-            if base.map(|(seen, _)| seen) != Some(addr) {
-                tracing::debug!(%addr, "room udp: probing toward phone candidate");
-            }
-            *base = Some((addr, Instant::now()));
-        }
-    }
-
-    /// Remember the phone's exact direct-socket endpoint (reported by
-    /// the phone from its own STUN query on its data socket) as the
-    /// spray centre: with the exact mapped port known, priming below
-    /// usually lands on the first try and the spray is only a fallback.
-    pub(crate) fn note_peer_endpoint(&self, addr: SocketAddr) {
-        self.peer_exact.store(true, Ordering::Relaxed);
-        if let Ok(mut base) = self.probe_base.lock() {
-            *base = Some((addr, Instant::now()));
-        }
-        tracing::debug!(%addr, "room udp: phone peer endpoint noted");
-    }
-
     /// Prime the phone's exact endpoint with a few HELLOs so both NATs
     /// learn the flow; the phone's authenticated reply then teaches us
     /// its live address (learn()) and sets the proved window. Stops as
@@ -517,94 +451,6 @@ impl DirectUdp {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        });
-    }
-
-    /// Spray HELLOs across the phone's predicted port range until a
-    /// packet from the phone lands (which sets the learned peer and
-    /// stops the spray). The sweep covers the whole port range from
-    /// the latest candidate base outward (±32768 reaches every port):
-    /// observed bases jump by thousands of ports between dials on this
-    /// CGNAT, so any narrower window misses the direct socket's live
-    /// mapping entirely. Sweeps stop when no candidate has been noted
-    /// for two minutes (phone gone), once learned/proved, or when the
-    /// per-session budget (PROBE_BUDGET within PROBE_EPISODE of session
-    /// start, reset only by clear_peer()) is exhausted -- candidate
-    /// changes never extend the budget.
-    pub(crate) fn spawn_probe(self, shutdown: tokio_util::sync::CancellationToken) {
-        tokio::spawn(async move {
-            const RANGE: i32 = 32768;
-            let mut offsets: Vec<i32> = vec![0];
-            for radius in 1..=RANGE {
-                offsets.push(radius);
-                offsets.push(-radius);
-            }
-            // index is deliberately never reset: bases change every
-            // dial (~20s), and restarting the sweep from offset 0 each
-            // time meant far offsets were never reached. Continuing
-            // the index across bases still walks the whole range, just
-            // recentred on the newest base. The budget, by contrast,
-            // is NOT reset by base changes (hard per-session cap,
-            // reset only by clear_peer() at a new session).
-            let mut index = 0usize;
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-                }
-                if self.is_proved() || self.peer_exact.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let session_start = self
-                    .probe_window_start
-                    .lock()
-                    .ok()
-                    .map(|start| *start)
-                    .unwrap_or_else(Instant::now);
-                if session_start.elapsed() < Duration::from_secs(10) {
-                    continue;
-                }
-                let noted = self.probe_base.lock().ok().and_then(|base| *base);
-                let Some((base, noted_at)) = noted else {
-                    continue;
-                };
-                if noted_at.elapsed() > Duration::from_secs(120) {
-                    continue;
-                }
-                let window_start = self
-                    .probe_window_start
-                    .lock()
-                    .ok()
-                    .map(|start| *start)
-                    .unwrap_or_else(Instant::now);
-                if window_start.elapsed() > PROBE_EPISODE
-                    || self.probe_sent.load(Ordering::Relaxed) >= PROBE_BUDGET
-                {
-                    continue;
-                }
-                for _ in 0..64 {
-                    let delta = offsets[index % offsets.len()];
-                    index += 1;
-                    let Some(port) = base.port().checked_add_signed(delta as i16) else {
-                        continue;
-                    };
-                    if port == 0 {
-                        continue;
-                    }
-                    let mut target = base;
-                    target.set_port(port);
-                    if self.seal_send(target, T_HELLO, b"probe", 0, 0, 1).await {
-                        self.probe_sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                if index % offsets.len() < 64 {
-                    tracing::debug!(
-                        %base,
-                        sent = self.probe_sent.load(Ordering::Relaxed),
-                        "room udp: probe sweep wrapped"
-                    );
-                }
             }
         });
     }
@@ -697,14 +543,10 @@ mod tests {
             cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
             peer: Arc::new(Mutex::new(None)),
             last_rx: Arc::new(Mutex::new(None)),
-            probe_base: Arc::new(Mutex::new(None)),
             send_counter: Arc::new(AtomicU64::new(0)),
             frag_seq: Arc::new(AtomicU32::new(1)),
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
-            probe_sent: Arc::new(AtomicU32::new(0)),
-            probe_window_start: Arc::new(Mutex::new(Instant::now())),
-            peer_exact: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         // Build a datagram the way seal_send does, then open it back.
         let payload = b"hello-room";

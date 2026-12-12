@@ -164,7 +164,6 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
             direct
                 .clone()
                 .spawn_recv(cfg.direct_routes.clone(), cfg.shutdown.clone());
-            direct.clone().spawn_probe(cfg.shutdown.clone());
         }
     }
     let session_gen = cfg
