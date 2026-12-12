@@ -200,7 +200,10 @@ impl DirectUdp {
                 return None;
             }
         };
-        let public = match discover_public(&socket).await.or_else(egress_public_fallback) {
+        let public = match discover_public(&socket)
+            .await
+            .or_else(egress_public_fallback)
+        {
             Some(public) => public,
             None => {
                 tracing::warn!("room udp: no public endpoint discoverable, direct disabled");
@@ -404,7 +407,9 @@ impl DirectUdp {
                         self.seal_send(src, T_PONG, &payload, 0, 0, 1).await;
                     }
                     T_DATA => {
-                        if let Some(whole) = self.reassemble(frag_id, frag_index, frag_count, payload) {
+                        if let Some(whole) =
+                            self.reassemble(frag_id, frag_index, frag_count, payload)
+                        {
                             match Packet::decode(whole.into()) {
                                 Ok((channel, seq, packet)) => {
                                     let sender = routes.lock().ok().and_then(|slot| {
@@ -478,7 +483,9 @@ impl DirectUdp {
                     continue;
                 }
                 let noted = self.probe_base.lock().ok().and_then(|base| *base);
-                let Some((base, noted_at)) = noted else { continue };
+                let Some((base, noted_at)) = noted else {
+                    continue;
+                };
                 if noted_at.elapsed() > Duration::from_secs(120) {
                     continue;
                 }
@@ -645,7 +652,10 @@ mod tests {
         assert!(!window.accept(30), "far behind the window");
         assert!(window.accept(200));
         assert!(!window.accept(136), "64 behind the newest max falls off");
-        assert!(window.accept(150), "unseen counter inside the window still accepts");
+        assert!(
+            window.accept(150),
+            "unseen counter inside the window still accepts"
+        );
         assert!(!window.accept(150), "second delivery inside the window");
     }
 
@@ -653,30 +663,18 @@ mod tests {
     fn reassembler_completes_out_of_order_and_dedupes() {
         let mut reassembler = Reassembler::default();
         let now = Instant::now();
+        assert!(reassembler.push(9, 1, 3, b"BB".to_vec(), now).is_none());
         assert!(
-            reassembler
-                .push(9, 1, 3, b"BB".to_vec(), now)
-                .is_none()
-        );
-        assert!(
-            reassembler
-                .push(9, 1, 3, b"BB".to_vec(), now)
-                .is_none(),
+            reassembler.push(9, 1, 3, b"BB".to_vec(), now).is_none(),
             "duplicate chunk does not advance completion"
         );
-        assert!(
-            reassembler
-                .push(9, 0, 3, b"AA".to_vec(), now)
-                .is_none()
-        );
+        assert!(reassembler.push(9, 0, 3, b"AA".to_vec(), now).is_none());
         let whole = reassembler
             .push(9, 2, 3, b"CC".to_vec(), now)
             .expect("completes");
         assert_eq!(whole, b"AABBCC");
         assert!(
-            reassembler
-                .push(10, 0, 0, b"X".to_vec(), now)
-                .is_none(),
+            reassembler.push(10, 0, 0, b"X".to_vec(), now).is_none(),
             "zero count is invalid"
         );
     }
