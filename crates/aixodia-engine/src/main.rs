@@ -59,10 +59,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DynFilter {
     }
 
     fn max_level_hint(&self) -> Option<tracing_subscriber::filter::LevelFilter> {
-        self.0
-            .read()
-            .ok()
-            .and_then(|filter| filter.max_level_hint())
+        // Deliberately None: reporting the current filter's max level
+        // makes the registry cache callsite interest against it, and
+        // callsites above the startup level (info) then stay disabled
+        // forever even after the filter is reloaded to debug. None
+        // forces a per-event enabled() check, which is the point of a
+        // reloadable filter.
+        None
     }
 }
 
