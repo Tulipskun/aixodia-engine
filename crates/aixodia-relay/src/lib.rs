@@ -41,10 +41,12 @@ pub struct Config {
     pub direct_routes: Arc<std::sync::Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
     pub direct_recv_started: std::sync::atomic::AtomicBool,
     pub direct_session_gen: std::sync::atomic::AtomicU64,
-    /// Live session's shutdown token: a new session cancels it, so only
-    /// one phone uses the engine (and its single learned UDP peer) at a
-    /// time instead of two phones cross-delivering each other's packets.
-    pub direct_kick: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    /// Live session's shutdown token + start time: a new session cancels
+    /// it so only one phone uses the engine (and its single learned UDP
+    /// peer) at a time — unless it is younger than the grace window, in
+    /// which case the newcomer is refused instead. Two apps left open
+    /// would otherwise kick each other forever and neither could dial.
+    pub direct_kick: Arc<std::sync::Mutex<Option<(CancellationToken, std::time::Instant)>>>,
 }
 
 /// Mount behind the engine's authentication guard, which strips any external
@@ -92,9 +94,20 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
     let _close_children = shutdown.clone().drop_guard();
     // One live session at a time: kick the previous phone's session off
     // so the shared direct socket's single learned peer can only ever
-    // belong to the session currently being served.
-    if let Ok(mut kick) = cfg.direct_kick.lock() {
-        if let Some(previous) = kick.replace(shutdown.clone()) {
+    // belong to the session currently being served — unless that
+    // session is still fresh, in which case refuse this newcomer
+    // instead of ping-ponging two open apps forever.
+    {
+        let mut kick = cfg
+            .direct_kick
+            .lock()
+            .map_err(|_| anyhow::anyhow!("kick lock poisoned"))?;
+        if let Some((_, started_at)) = &*kick {
+            if started_at.elapsed() < Duration::from_secs(30) {
+                return Ok(());
+            }
+        }
+        if let Some((previous, _)) = kick.replace((shutdown.clone(), std::time::Instant::now())) {
             previous.cancel();
         }
     }
