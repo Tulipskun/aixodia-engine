@@ -480,7 +480,7 @@ impl DirectUdp {
         let direct = self.clone();
         let gen = self.prime_gen.load(Ordering::Relaxed);
         tokio::spawn(async move {
-            let mut delay = Duration::from_millis(200);
+            let mut sent = 0u32;
             loop {
                 if direct.is_proved() || direct.prime_gen.load(Ordering::Relaxed) != gen {
                     break;
@@ -488,8 +488,13 @@ impl DirectUdp {
                 if !direct.seal_send(peer, T_HELLO, b"probe", 0, 0, 1).await {
                     break;
                 }
+                sent += 1;
+                let delay = if sent < 150 {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_secs(2)
+                };
                 tokio::time::sleep(delay).await;
-                delay = Duration::from_secs(2);
             }
         });
     }
