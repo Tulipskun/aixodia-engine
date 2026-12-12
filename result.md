@@ -1,7 +1,7 @@
 # AIxodia Direct P2P — ผลลัพธ์และข้อจำกัด
 
-อัปเดตล่าสุด: 2026-12-12T17:00Z  
-สถานะในเอกสารอ้างอิง commit: engine `9e5a0ca`, app `8d1ffb5` (`versionName 1.0.202612121653`)  
+อัปเดตล่าสุด: 2026-12-12T18:19Z  
+สถานะในเอกสารอ้างอิง commit: engine `a926be6`, app `ebb3960` (`versionName 1.0.202612121709`)  
 ขอบเขตที่ตัดออก: **IPv6 ไม่ทำ** ตามคำสั่งผู้ใช้ 2026-12-12 — ไม่เช็คและไม่ implement IPv6 direct ในงานนี้ (รายการ IPv6 ใน task.md ให้ข้าม)  
 อ้างอิงแผน: `task.md` (commit `e36ccef`)  
 Engine HEAD ที่ release แล้ว: `e43cff3` (release digest `acbeb9b4cbb16d1404fb6077c7f9143f53c6e9457c00be267f21e3be39c49a74`)  
@@ -85,6 +85,15 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 - **ต้นเหตุ session churn ยืนยันแล้ว (ไม่ใช่ timer ลึกลับ):** เพิ่ม log เหตุผลใน `stop()` ของแอป (app `8d1ffb5`) แล้ว logcat โชว์ `Room socket failed EOFException` ทุก ~5 วินาทีจากฝั่งที่ถูกปฏิเสธช่วง grace และสำเร็จสลับกันทุก ~31 วินาที — คือ test device และ main phone แย่ง session กันตามกติกา kick/grace 30 วิของ engine เป๊ะ ๆ (`lib.rs`) แต่ละครั้งที่สลับคือ Connection ใหม่ + UDP socket ใหม่ + `clear_peer()` ฝั่ง engine การ force-stop แอปทดสอบทุกครั้งหลังทดสอบจึงจำเป็น และ wireless capture ที่เห็น socket ใหม่ทุก ~60 วิคือผลของวงจรนี้ ไม่ใช่พฤติกรรมปกติของเครื่องเดียว
 - **capture รอบยาว 4 นาที:** app HOME ออกไป 64342 จาก 4 local ports ที่เปลี่ยนตาม session (37912, 46575, 39767, 47564) และไม่มี inbound UDP ไปยัง socket เหล่านั้นเลยในหน้าต่างนั้น ส่วน ICE ของ WebRTC มาถึง phone ปกติ (engine ยิงหา srflx endpoint ของ ICE sockets ที่แลกผ่าน signaling ทั้งสองทิศพร้อมกัน)
 
+### 3.2 Phase B: priming ไปยัง endpoint ตรง ๆ (2026-12-12T17:05Z–18:19Z)
+
+- **tcpdump บน sg3:** ติดตั้งตามที่ผู้ใช้อนุมัติแล้ว (`apt-get install tcpdump`) แต่ capture ไม่ได้อยู่ดีเพราะ container ไม่มี CAP_NET_RAW (`Operation not permitted`) — เหลือ capture ฝั่ง phone เป็นหลักฐานฝั่งขาเข้า
+- **ทดสอบแยกชั้นด้วย socket ทดลองบน sg3:** socket ที่ STUN ได้ mapped port = local port (preserved) ยิงไปยัง phone ที่ส่ง outbound ค้างไว้ถึง phone ได้ src port ตรงเป๊ะ; แต่ถ้า socket นั้น spray ไปหลายพัน destination ports ก่อน หรือ idle 180 วิ แพ็กเก็ตชุดเดียวกันไปไม่ถึงเลย — สรุปว่า (ก) spray ทำให้ socket ถูก provider ตัดทิ้งชั่วคราว (พฤติกรรมเหมือน port-scan blackhole) และ (ข) mapping หมดอายุเมื่อ idle หลายนาที
+- **แก้ engine:** bind ephemeral จน STUN mapping ตรง local port (`b6d6ce6`), รับ `udp_peer` ที่ phone รายงาน mapped endpoint ของ socket ตัวเองแล้วยิง priming ตรง ๆ ทุก 200ms + retry ทุก 2 วิจน proved/หมด session (`cbb365f`/`a926be6`), **ลบ spray ทั้งระบบ** (`3803841`, −168 บรรทัด) และส่ง STUN keepalive ทุก 5 วิจาก direct socket เพื่อรักษา mapping (`1ff2426`)
+- **แก้ app:** STUN จาก data socket ตัวเองตอนเริ่ม loop แล้วรายงาน `udp_peer` ผ่าน `/room` (`ebb3960`) พร้อม endpoint-learning จาก packet source ที่ทำไว้ก่อนหน้า (`88849da`)
+- **ผลที่วัดได้:** หน้าต่างที่ allocation ตรงกัน proved ทันที (<1 วิหลังรายงาน) เช่น 17:50:52Z และ 17:55:04Z มี PING ต่อเนื่องทุก 2 วิเต็มหน้าต่าง 31 วิ; วันที่ 18:18:17–18:18:28Z มี DATA (kind=3) จาก phone ผ่าน direct UDP 10 แพ็กเก็ตระหว่างพิมพ์คำสั่งทดสอบใน terminal; หลายหน้าต่างยังไม่ land เพราะ allocation ของ provider สำหรับ destination tuple นั้น variances ตามเวลา แต่ priming retry ต่อเนื่องทำให้หน้าต่างถัดไปมีโอกาสใหม่โดยไม่ต้องแตะ phone
+- **sg6:** deploy จาก environment นี้ไม่ได้ (Altare team นี้เห็นเฉพาะ sg3/`beta` = `140def96`) ต้องรัน `aixodia update` ที่เครื่อง sg6 เองเพื่อดึง release ล่าสุด (`a926be6` เป็นต้นไป)
+
 ## 4. อาการที่รายงานและสถานะปัจจุบัน
 
 - `rpc` ค้างเป็น WSS ทั้งที่ term/screen/files เป็น P2P: **ยังไม่ยืนยันว่าหาย** ต้องรอผล learn รอบหลัง deploy `e43cff3`
@@ -98,7 +107,7 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 1. **fix `e43cff3` ทำให้ learn เกิด 6 ครั้งและมี burst PING/DATA สองทิศทางช่วง 16:00–16:04Z แต่ยัง flap** — flap ส่วนใหญ่ที่เห็นหลัง 16:40Z ยืนยันแล้วว่ามาจากสองแอปเตะ session กันตาม grace 30 วิ (ดู 3.1) ไม่ใช่ตัว transport เอง หลัง force-stop test app session นิ่งแต่ main phone (cellular) ไม่ส่ง UDP เลย 4+ นาที ต้องแยกชนิด CGNAT ด้วย capture และเช็ค Transport ในแอปจริงก่อนสรุปว่า channel ใดอยู่บนทางไหน และยังไม่ได้ A/B ยืนยันผลของ endpoint-learning ฝั่ง phone (`88849da`) เพราะต้องใช้ช่วงที่ไม่มีอีกเครื่องแย่ง session2. **public port ที่ STUN คืนมาไม่คงที่** — หลัง restart 15:53 engine publish `172.241.7.165:64342` ทั้งที่ bind โลคัล 40241 ขัดกับสมมติฐาน port-preserving เดิม ชี้ว่า mapping ของ provider เป็น endpoint-dependent/phone-initiated ไปยังพอร์ตที่ publish อาจถูกทิ้งได้แม้ spray reply จะผ่าน3. **hard bound ของเวลาไป P2P ยังไม่มี** ต่อ dial เป็นอิสระต่อกัน การโดนพอร์ตเป็นความน่าจะเป็นภายใต้ NAT ปัจจุบัน4. **sg6 ยังไม่ deploy v2 + probe fix** ตามวินัย verify sg3 ก่อน ค่อย deploy sg65. **main phone ตรวจระยะไกลไม่ได้** ไม่ทราบ `versionName` ที่แสดงจริงบนเครื่องนั้น อย่า overwrite งานนี้ด้วยการเดาว่าอัปเดต/ไม่อัปเดต6. **ยังไม่มี packet capture ยืนยันว่าไม่มี TURN/DERP traffic** (Phase 6 acceptance ของ task.md ยังไม่เสร็จ)7. **ยังไม่ได้ทดสอบจริงทุกเครือข่าย** (cellular หลายค่าย, WiFi หลาย router, NAT rebinding/handover, restart WiFi/app)
 ### 5.2 ข้อจำกัดเชิงออกแบบที่ยอมรับ/ยังอยู่
 
-7. **Spray budget ยังถูก reset ทุกครั้งที่ base เปลี่ยน** (`episode_sent = 0`, `episode_start = now`) ดังนั้นในทางปฏิบัติ spray วิ่งต่อเนื่องตราบที่ยังไม่ proved และยังมี candidate เข้ามา budget จึงยังไม่เป็น hard cap จริงตามเจตนา task.md P0 ต้องออกแบบ episode ใหม่ถ้าต้องการเพดานแข็ง
+7. **Spray ถูกลบทั้งระบบแล้ว** (`3803841`) เพราะวัดได้ว่า spray ทำให้ provider ตัด socket ทิ้งและ prime ไม่ผ่านอีกเลย การเจาะใน topology ที่ priming ไป endpoint ตรง ๆ ไม่ได้ (เช่น symmetric ทั้งสองฝั่ง) จะอยู่ที่ WSS fallback ตามข้อกำหนด หากจะกลับมาทำ spray ต้องเป็นแบบ birthday-paradox มีเพดานแข็งและทดสอบใหม่ ไม่ใช่ sweep เดิม
 8. **อัตราสูง ~12800 datagram/s ระหว่าง spray** อาจสร้างภาระ CPU/แบนด์วิดท์และดูผิดปกติต่อ provider ควรมี rate ต่อ destination ที่ทดสอบได้
 9. **Replay window reset เมื่อ source address เปลี่ยน** ตามการออกแบบ roaming/reconnect ดังนั้น replay ข้าม address change ยังกันไม่ได้เต็มที่
 10. Windows ของ replay แคบ (64 counters) flow ที่ reorder ไกลกว่านั้นจะถูกทิ้ง
@@ -107,7 +116,7 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 13. **STUN fallback แบบ egress IP อาจไม่ใช่ public endpoint จริง** (ใช้ร่วมกับ UDP_PORT คงที่) direct อาจใช้ไม่ได้ในเคสนี้และ WSS ต้องรับช่วงต่อ
 14. **หลายเครื่องพร้อมกันไม่ได้**: ตั้งใจเครื่องเดียว มี kick session เก่าพร้อม grace 30 วิ (newcomer ถูกปฏิเสธถ้า session เดิมอายุไม่ถึง 30 วิ)
 15. **NAT ของ phone เป็นตัวแปรหลัก**: CGNAT (เช่น `1.0.211.91`) กระโดดพอร์ตหลักพันภายในไม่กี่วิ, inbound filtering แบบ endpoint-restricted ต้องให้ engine ส่งก่อนเสมอ
-16. **Provider NAT ฝั่ง engine อยู่เหนือการควบคุม**: ถ้า mapping ไม่ตรงตามที่คาด direct จะไม่เกิดและระบบต้องพึ่ง spray + WSS fallback เท่านั้น
+16. **Provider NAT ฝั่ง engine อยู่เหนือการควบคุม**: allocation ของ provider สำหรับ flow ไปยังปลายทางใด ๆ แปรผันตามเวลา priming จึงสำเร็จเป็นบางหน้าต่าง (เมื่อ allocation ตรงกับพอร์ตที่ publish) และเมื่อสำเร็จ flow จะอยู่ต่อเนื่องเพราะ PING ทุก 2 วิรักษา mapping ทั้งสองฝั่งไว้ ถ้า allocation ไม่ตรง ระบบอยู่ที่ WSS fallback และ priming retry จะลองใหม่เรื่อย ๆ จน session จบ
 17. **เห็น debug ผ่าน log-filter เท่านั้น**: ต้องมี `aixodia_relay=debug` ในไฟล์ log-filter (sg3 ใช้ `info,aixodia_relay=debug`) ไม่งั้นไม่มีหลักฐาน `datagram received`/`undecryptable`
 18. **ไม่มี telemetry ที่เก็บ heartbeat ลง D1/KV** ตามที่ task.md ระบุ (P1)
 19. **Transport state machine ไม่ตรงเป๊ะทั้งสองฝั่ง** มี state กระจายตาม transport (UDP proved วัดจาก `last_rx`, RTC วัดจาก ICE/probe) ยังไม่ได้รวมเป็น state machine เดียว
