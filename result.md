@@ -1,6 +1,6 @@
 # AIxodia Direct P2P — ผลลัพธ์และข้อจำกัด
 
-อัปเดตล่าสุด: 2026-12-12T18:19Z  
+อัปเดตล่าสุด: 2026-12-12T18:22Z  
 สถานะในเอกสารอ้างอิง commit: engine `a926be6`, app `ebb3960` (`versionName 1.0.202612121709`)  
 ขอบเขตที่ตัดออก: **IPv6 ไม่ทำ** ตามคำสั่งผู้ใช้ 2026-12-12 — ไม่เช็คและไม่ implement IPv6 direct ในงานนี้ (รายการ IPv6 ใน task.md ให้ข้าม)  
 อ้างอิงแผน: `task.md` (commit `e36ccef`)  
@@ -87,7 +87,7 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 
 ### 3.2 Phase B: priming ไปยัง endpoint ตรง ๆ (2026-12-12T17:05Z–18:19Z)
 
-- **tcpdump บน sg3:** ติดตั้งตามที่ผู้ใช้อนุมัติแล้ว (`apt-get install tcpdump`) แต่ capture ไม่ได้อยู่ดีเพราะ container ไม่มี CAP_NET_RAW (`Operation not permitted`) — เหลือ capture ฝั่ง phone เป็นหลักฐานฝั่งขาเข้า
+- **tcpdump บน sg3:** ติดตั้งตามที่ผู้ใช้อนุมัติแล้ว (`apt-get install tcpdump`) แต่ capture ไม่ได้อยู่ดีเพราะ container ไม่มี CAP_NET_RAW (`Operation not permitted`) — เหลือ capture ฝั่ง phone เป็นหลักฐานฝั่งขาเข้า **ภายหลังลบออกแล้วตามคำสั่งผู้ใช้ (2026-12-12, `apt-get remove tcpdump` + autoremove libpcap) เพราะใช้งานไม่ได้**
 - **ทดสอบแยกชั้นด้วย socket ทดลองบน sg3:** socket ที่ STUN ได้ mapped port = local port (preserved) ยิงไปยัง phone ที่ส่ง outbound ค้างไว้ถึง phone ได้ src port ตรงเป๊ะ; แต่ถ้า socket นั้น spray ไปหลายพัน destination ports ก่อน หรือ idle 180 วิ แพ็กเก็ตชุดเดียวกันไปไม่ถึงเลย — สรุปว่า (ก) spray ทำให้ socket ถูก provider ตัดทิ้งชั่วคราว (พฤติกรรมเหมือน port-scan blackhole) และ (ข) mapping หมดอายุเมื่อ idle หลายนาที
 - **แก้ engine:** bind ephemeral จน STUN mapping ตรง local port (`b6d6ce6`), รับ `udp_peer` ที่ phone รายงาน mapped endpoint ของ socket ตัวเองแล้วยิง priming ตรง ๆ ทุก 200ms + retry ทุก 2 วิจน proved/หมด session (`cbb365f`/`a926be6`), **ลบ spray ทั้งระบบ** (`3803841`, −168 บรรทัด) และส่ง STUN keepalive ทุก 5 วิจาก direct socket เพื่อรักษา mapping (`1ff2426`)
 - **แก้ app:** STUN จาก data socket ตัวเองตอนเริ่ม loop แล้วรายงาน `udp_peer` ผ่าน `/room` (`ebb3960`) พร้อม endpoint-learning จาก packet source ที่ทำไว้ก่อนหน้า (`88849da`)
