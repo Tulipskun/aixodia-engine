@@ -171,6 +171,9 @@ pub struct DirectUdp {
     frag_seq: Arc<AtomicU32>,
     recv_window: Arc<Mutex<Option<(SocketAddr, ReplayWindow)>>>,
     reassembler: Arc<Mutex<Reassembler>>,
+    /// Bumped by clear_peer() on each new session; prime tasks capture
+    /// it and exit when the session that reported their endpoint ends.
+    prime_gen: Arc<AtomicU64>,
 }
 
 impl DirectUdp {
@@ -226,6 +229,7 @@ impl DirectUdp {
             frag_seq: Arc::new(AtomicU32::new(1)),
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
+            prime_gen: Arc::new(AtomicU64::new(0)),
         };
         tracing::info!(%public, "room udp: direct endpoint published");
         Some((direct, public))
@@ -241,6 +245,7 @@ impl DirectUdp {
         if let Ok(mut last) = self.last_rx.lock() {
             *last = None;
         }
+        self.prime_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn is_proved(&self) -> bool {
@@ -473,15 +478,18 @@ impl DirectUdp {
     /// soon as the path proves or a send fails.
     pub(crate) fn prime(&self, peer: SocketAddr) {
         let direct = self.clone();
+        let gen = self.prime_gen.load(Ordering::Relaxed);
         tokio::spawn(async move {
-            for _ in 0..150 {
-                if direct.is_proved() {
+            let mut delay = Duration::from_millis(200);
+            loop {
+                if direct.is_proved() || direct.prime_gen.load(Ordering::Relaxed) != gen {
                     break;
                 }
                 if !direct.seal_send(peer, T_HELLO, b"probe", 0, 0, 1).await {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(delay).await;
+                delay = Duration::from_secs(2);
             }
         });
     }
@@ -578,6 +586,7 @@ mod tests {
             frag_seq: Arc::new(AtomicU32::new(1)),
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
+            prime_gen: Arc::new(AtomicU64::new(0)),
         };
         // Build a datagram the way seal_send does, then open it back.
         let payload = b"hello-room";
