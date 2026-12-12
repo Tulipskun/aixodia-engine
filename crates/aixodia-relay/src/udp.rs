@@ -30,7 +30,10 @@ use tokio::sync::mpsc;
 use crate::link::Event;
 use crate::wire::Packet;
 
-pub(crate) const UDP_PORT: u16 = 40241;
+/// Port 0 (ephemeral) on purpose: each room session gets its own
+/// socket and its own learned peer. A process-wide socket with one
+/// learned address cross-delivers packets when two phones share an
+/// engine at once — the other phone's replies simply never arrive.
 
 const MAGIC: u8 = 0xA1;
 const T_HELLO: u8 = 1;
@@ -69,23 +72,23 @@ pub struct DirectUdp {
 }
 
 impl DirectUdp {
-    /// Bind the fixed port and discover our public endpoint via STUN
-    /// (from this very socket, so the published address is the mapping
-    /// a peer actually reaches). Falls back to the local address when
-    /// STUN is unreachable — direct then only works locally, and the
-    /// WebSocket fallback covers the rest.
+    /// Bind an ephemeral port and discover our public endpoint via
+    /// STUN (from this very socket, so the published address is the
+    /// mapping a peer actually reaches). Falls back to the local
+    /// address when STUN is unreachable — direct then only works
+    /// locally, and the WebSocket fallback covers the rest.
     pub(crate) async fn bind(key: [u8; 32]) -> Option<(Self, SocketAddr)> {
-        let socket = match UdpSocket::bind(("0.0.0.0", UDP_PORT)).await {
+        let socket = match UdpSocket::bind(("0.0.0.0", 0)).await {
             Ok(socket) => socket,
             Err(err) => {
-                tracing::warn!(%err, "room udp: cannot bind port {UDP_PORT}, direct disabled");
+                tracing::warn!(%err, "room udp: cannot bind socket, direct disabled");
                 return None;
             }
         };
         let public = discover_public(&socket).await.unwrap_or_else(|| {
             socket
                 .local_addr()
-                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], UDP_PORT)))
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)))
         });
         let direct = Self {
             socket: Arc::new(socket),
@@ -156,12 +159,10 @@ impl DirectUdp {
     /// Receive loop: authenticates every datagram before trusting its
     /// source address, learns/refreshes the peer endpoint from valid
     /// HELLO/PING/DATA, answers probes, and routes DATA room packets
-    /// into their channel links. Routes come from the live-session
-    /// slot (set/cleared by serve()); with no live session, DATA is
-    /// dropped but HELLO/PING still get answers.
+    /// into their channel links of the owning session.
     pub(crate) fn spawn_recv(
         self,
-        routes: Arc<Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
+        channels: [mpsc::Sender<Event>; 4],
         shutdown: tokio_util::sync::CancellationToken,
     ) {
         tokio::spawn(async move {
@@ -190,13 +191,9 @@ impl DirectUdp {
                     }
                     T_DATA => match Packet::decode(payload.into()) {
                         Ok((channel, seq, packet)) => {
-                            let sender = routes.lock().ok().and_then(|slot| {
-                                slot.as_ref()
-                                    .map(|(_, chans)| chans[channel as usize].clone())
-                            });
-                            if let Some(sender) = sender {
-                                let _ = sender.send(Event::Packet(seq, packet)).await;
-                            }
+                            let _ = channels[channel as usize]
+                                .send(Event::Packet(seq, packet))
+                                .await;
                         }
                         Err(err) => {
                             tracing::debug!(%err, "room udp: bad data packet");
