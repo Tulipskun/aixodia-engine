@@ -32,12 +32,11 @@ use tokio::sync::mpsc;
 use crate::link::Event;
 use crate::wire::Packet;
 
-/// Fixed port on purpose: one socket per engine process, with the
-/// STUN-mapped address published to the phone. Sessions are kicked
-/// one-at-a-time (see lib.rs), so the single learned peer always
-/// belongs to the live session and return traffic agrees with the
-/// published endpoint exactly.
-pub(crate) const UDP_PORT: u16 = 40241;
+/// One socket per engine process, bound to an ephemeral port whose
+/// STUN mapping is verified port-preserving (see bind()). Sessions
+/// are kicked one-at-a-time (see lib.rs), so the single learned peer
+/// always belongs to the live session and return traffic agrees with
+/// the published endpoint exactly.
 
 const MAGIC: u8 = 0xA1;
 const T_HELLO: u8 = 1;
@@ -184,27 +183,50 @@ pub struct DirectUdp {
     frag_seq: Arc<AtomicU32>,
     recv_window: Arc<Mutex<Option<(SocketAddr, ReplayWindow)>>>,
     reassembler: Arc<Mutex<Reassembler>>,
+    /// Spray budget for the current session; reset by clear_peer() on
+    /// each new session and never by candidate changes, so the sweep
+    /// has a hard per-session cap (see spawn_probe).
+    probe_sent: Arc<AtomicU32>,
+    probe_window_start: Arc<Mutex<Instant>>,
 }
 
 impl DirectUdp {
-    /// Bind the fixed port and discover our public endpoint via STUN
+    /// Bind an ephemeral port and discover our public endpoint via STUN
     /// (from this very socket, so the published address is the mapping
-    /// a peer actually reaches). Falls back to the local address when
-    /// STUN is unreachable — direct then only works locally, and the
-    /// WebSocket fallback covers the rest.
+    /// a peer actually reaches). Retries until the STUN-observed port
+    /// equals the local port: on this shared provider pool a fixed
+    /// port often collides with another tenant and the NAT substitutes
+    /// a different public port per destination flow, and endpoint
+    /// priming keyed to the published port then misses. Falls back to
+    /// the egress address when STUN is unreachable (or to the first
+    /// non-preserved mapping after several tries) -- direct then only
+    /// works locally, and the WebSocket fallback covers the rest.
     pub(crate) async fn bind(key: [u8; 32]) -> Option<(Self, SocketAddr)> {
-        let socket = match UdpSocket::bind(("0.0.0.0", UDP_PORT)).await {
-            Ok(socket) => socket,
-            Err(err) => {
-                tracing::warn!(%err, "room udp: cannot bind port {UDP_PORT}, direct disabled");
-                return None;
+        let mut chosen: Option<(UdpSocket, SocketAddr)> = None;
+        let mut fallback: Option<(UdpSocket, SocketAddr)> = None;
+        for _ in 0..8 {
+            let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)).await else {
+                continue;
+            };
+            let Ok(local_port) = socket.local_addr().map(|addr| addr.port()) else {
+                continue;
+            };
+            let Some(public) = discover_public(&socket)
+                .await
+                .or_else(|| egress_public_fallback(local_port))
+            else {
+                continue;
+            };
+            if public.port() == local_port {
+                chosen = Some((socket, public));
+                break;
             }
-        };
-        let public = match discover_public(&socket)
-            .await
-            .or_else(egress_public_fallback)
-        {
-            Some(public) => public,
+            if fallback.is_none() {
+                fallback = Some((socket, public));
+            }
+        }
+        let (socket, public) = match chosen.or(fallback) {
+            Some(pair) => pair,
             None => {
                 tracing::warn!("room udp: no public endpoint discoverable, direct disabled");
                 return None;
@@ -222,6 +244,8 @@ impl DirectUdp {
             frag_seq: Arc::new(AtomicU32::new(1)),
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
+            probe_sent: Arc::new(AtomicU32::new(0)),
+            probe_window_start: Arc::new(Mutex::new(Instant::now())),
         };
         tracing::info!(%public, "room udp: direct endpoint published");
         Some((direct, public))
@@ -236,6 +260,10 @@ impl DirectUdp {
         }
         if let Ok(mut last) = self.last_rx.lock() {
             *last = None;
+        }
+        self.probe_sent.store(0, Ordering::Relaxed);
+        if let Ok(mut start) = self.probe_window_start.lock() {
+            *start = Instant::now();
         }
     }
 
@@ -454,6 +482,36 @@ impl DirectUdp {
         }
     }
 
+    /// Remember the phone's exact direct-socket endpoint (reported by
+    /// the phone from its own STUN query on its data socket) as the
+    /// spray centre: with the exact mapped port known, priming below
+    /// usually lands on the first try and the spray is only a fallback.
+    pub(crate) fn note_peer_endpoint(&self, addr: SocketAddr) {
+        if let Ok(mut base) = self.probe_base.lock() {
+            *base = Some((addr, Instant::now()));
+        }
+        tracing::debug!(%addr, "room udp: phone peer endpoint noted");
+    }
+
+    /// Prime the phone's exact endpoint with a few HELLOs so both NATs
+    /// learn the flow; the phone's authenticated reply then teaches us
+    /// its live address (learn()) and sets the proved window. Stops as
+    /// soon as the path proves or a send fails.
+    pub(crate) fn prime(&self, peer: SocketAddr) {
+        let direct = self.clone();
+        tokio::spawn(async move {
+            for _ in 0..30 {
+                if direct.is_proved() {
+                    break;
+                }
+                if !direct.seal_send(peer, T_HELLO, b"probe", 0, 0, 1).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+
     /// Spray HELLOs across the phone's predicted port range until a
     /// packet from the phone lands (which sets the learned peer and
     /// stops the spray). The sweep covers the whole port range from
@@ -461,7 +519,10 @@ impl DirectUdp {
     /// observed bases jump by thousands of ports between dials on this
     /// CGNAT, so any narrower window misses the direct socket's live
     /// mapping entirely. Sweeps stop when no candidate has been noted
-    /// for two minutes (phone gone) or once learned.
+    /// for two minutes (phone gone), once learned/proved, or when the
+    /// per-session budget (PROBE_BUDGET within PROBE_EPISODE of session
+    /// start, reset only by clear_peer()) is exhausted -- candidate
+    /// changes never extend the budget.
     pub(crate) fn spawn_probe(self, shutdown: tokio_util::sync::CancellationToken) {
         tokio::spawn(async move {
             const RANGE: i32 = 32768;
@@ -470,10 +531,14 @@ impl DirectUdp {
                 offsets.push(radius);
                 offsets.push(-radius);
             }
+            // index is deliberately never reset: bases change every
+            // dial (~20s), and restarting the sweep from offset 0 each
+            // time meant far offsets were never reached. Continuing
+            // the index across bases still walks the whole range, just
+            // recentred on the newest base. The budget, by contrast,
+            // is NOT reset by base changes (hard per-session cap,
+            // reset only by clear_peer() at a new session).
             let mut index = 0usize;
-            let mut episode_base: Option<SocketAddr> = None;
-            let mut episode_start = Instant::now();
-            let mut episode_sent: u32 = 0;
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -489,17 +554,15 @@ impl DirectUdp {
                 if noted_at.elapsed() > Duration::from_secs(120) {
                     continue;
                 }
-                if episode_base != Some(base) {
-                    episode_base = Some(base);
-                    episode_start = Instant::now();
-                    episode_sent = 0;
-                    // index NOT reset: bases change every dial (~20s), and
-                    // restarting the sweep from offset 0 each time meant
-                    // far offsets were never reached. Continuing the index
-                    // across bases still walks the whole range, just
-                    // recentred on the newest base.
-                }
-                if episode_start.elapsed() > PROBE_EPISODE || episode_sent >= PROBE_BUDGET {
+                let window_start = self
+                    .probe_window_start
+                    .lock()
+                    .ok()
+                    .map(|start| *start)
+                    .unwrap_or_else(Instant::now);
+                if window_start.elapsed() > PROBE_EPISODE
+                    || self.probe_sent.load(Ordering::Relaxed) >= PROBE_BUDGET
+                {
                     continue;
                 }
                 for _ in 0..64 {
@@ -514,11 +577,15 @@ impl DirectUdp {
                     let mut target = base;
                     target.set_port(port);
                     if self.seal_send(target, T_HELLO, b"probe", 0, 0, 1).await {
-                        episode_sent += 1;
+                        self.probe_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if index % offsets.len() < 64 {
-                    tracing::debug!(%base, sent = episode_sent, "room udp: probe sweep wrapped");
+                    tracing::debug!(
+                        %base,
+                        sent = self.probe_sent.load(Ordering::Relaxed),
+                        "room udp: probe sweep wrapped"
+                    );
                 }
             }
         });
@@ -540,14 +607,14 @@ impl DirectUdp {
 /// LAN fallback when STUN is unreachable: the egress address toward
 /// the internet on a throwaway socket. Never an unspecified address —
 /// publishing 0.0.0.0 would send the phone nowhere.
-fn egress_public_fallback() -> Option<SocketAddr> {
+fn egress_public_fallback(local_port: u16) -> Option<SocketAddr> {
     let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     probe.connect("8.8.8.8:80").ok()?;
     let local = probe.local_addr().ok()?;
     if local.ip().is_unspecified() {
         return None;
     }
-    Some(SocketAddr::new(local.ip(), UDP_PORT))
+    Some(SocketAddr::new(local.ip(), local_port))
 }
 
 async fn discover_public(socket: &UdpSocket) -> Option<SocketAddr> {
@@ -617,6 +684,8 @@ mod tests {
             frag_seq: Arc::new(AtomicU32::new(1)),
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
+            probe_sent: Arc::new(AtomicU32::new(0)),
+            probe_window_start: Arc::new(Mutex::new(Instant::now())),
         };
         // Build a datagram the way seal_send does, then open it back.
         let payload = b"hello-room";

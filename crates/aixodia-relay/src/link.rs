@@ -182,6 +182,17 @@ impl Link {
             Control::Down { attempt, .. } if self.is_current(attempt) => {
                 self.remove_attempt(attempt, false).await?
             }
+            Control::UdpPeer { addr, .. } => match addr.parse::<std::net::SocketAddr>() {
+                Ok(peer) => {
+                    if let Some(direct) = &self.direct {
+                        direct.note_peer_endpoint(peer);
+                        direct.prime(peer);
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(%addr, "room udp: unparsable peer endpoint");
+                }
+            },
             _ => {}
         }
         Ok(())

@@ -70,6 +70,13 @@ pub(crate) enum Control {
     UdpEndpoint {
         addr: String,
     },
+    /// Phone-to-engine only: the phone's own STUN-mapped direct-UDP
+    /// endpoint, learned by the phone from its data socket. The engine
+    /// primes this exact endpoint instead of guessing ports.
+    UdpPeer {
+        ch: Channel,
+        addr: String,
+    },
 }
 
 impl Control {
@@ -79,7 +86,8 @@ impl Control {
             | Self::Credit { ch, .. }
             | Self::Offer { ch, .. }
             | Self::Ice { ch, .. }
-            | Self::Down { ch, .. } => Some(ch),
+            | Self::Down { ch, .. }
+            | Self::UdpPeer { ch, .. } => Some(ch),
             Self::Hello { .. } | Self::Answer { .. } | Self::UdpEndpoint { .. } => None,
         }
     }
