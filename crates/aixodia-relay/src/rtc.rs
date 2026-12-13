@@ -294,7 +294,11 @@ async fn run(
     let (mut local, mut channels) = peer.take_event_streams();
     let exchange = async {
         let sdp = peer.accept_offer(&sdp).await?;
-        tracing::debug!(channel = ch.label(), attempt, "room attempt: offer accepted");
+        tracing::debug!(
+            channel = ch.label(),
+            attempt,
+            "room attempt: offer accepted"
+        );
         ws.control(Control::Answer { ch, attempt, sdp }).await?;
         let mut pump = tokio::task::JoinSet::new();
         // Spray guesses queue here and register in small batches between
