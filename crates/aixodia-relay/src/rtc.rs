@@ -311,6 +311,12 @@ async fn run(
         loop {
             tokio::select! {
                 Some(candidate) = remote.recv() => {
+                    tracing::debug!(
+                        channel = ch.label(),
+                        attempt,
+                        candidate = %candidate.candidate,
+                        "room attempt: remote candidate"
+                    );
                     // Wire ids encode group*8+sub (see the app's RoomClient);
                     // the sub selects this attempt's spray band.
                     let predicted = predicted_candidates(&candidate, attempt % 8);
@@ -320,6 +326,12 @@ async fn run(
                     spray.extend(predicted);
                 }
                 Some(candidate) = local.recv() => {
+                    tracing::debug!(
+                        channel = ch.label(),
+                        attempt,
+                        candidate = %candidate.candidate,
+                        "room attempt: local candidate"
+                    );
                     ws.control(Control::Ice { ch, attempt, candidate }).await?;
                 }
                 Some(dc) = channels.recv() => {
