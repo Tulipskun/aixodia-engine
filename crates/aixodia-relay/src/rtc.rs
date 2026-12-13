@@ -47,6 +47,32 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 /// always fit.
 const PREDICT_RANGE: i32 = 120;
 
+/// Most guesses one attempt may hold queued at a time. Guesses are
+/// best-effort: keeping the queue bounded stops a burst of sprayed
+/// candidates from growing it without limit while the ICE agent drains.
+const SPRAY_LIMIT: usize = 768;
+
+/// Whether a candidate is itself a sprayed guess (`candidate:<base>p<port>`,
+/// the foundation both sides stamp on synthesised candidates). Guesses are
+/// still added to the agent — one of them may be the live mapping — but they
+/// are never expanded again: spraying a guess multiplies the guess set
+/// instead of searching it, and the peer's own guesses arriving as candidates
+/// turned 240 guesses into 240 more apiece.
+fn is_guess(candidate: &RTCIceCandidateInit) -> bool {
+    let tokens: Vec<&str> = candidate.candidate.split_whitespace().collect();
+    if tokens.len() < 6 {
+        return false;
+    }
+    let Ok(port) = tokens[5].parse::<i32>() else {
+        return false;
+    };
+    let foundation = tokens[0].trim_start_matches("candidate:");
+    let Some((_, guessed)) = foundation.rsplit_once('p') else {
+        return false;
+    };
+    guessed.parse::<i32>().ok() == Some(port)
+}
+
 /// Guessed neighbours of a received srflx candidate: same address and
 /// related address, ports shifted by the offsets for this sub-attempt.
 ///
@@ -55,6 +81,21 @@ const PREDICT_RANGE: i32 = 120;
 /// sub 1 covers the next band above (+121..=+360), sub 2 the band below
 /// (-121..=-360). Each sub stays within the agent's 256-candidate table,
 /// but the group covers ±360 ports of delta per dial round.
+/// Which band of port deltas a sprayed sub-attempt checks. Wire ids encode
+/// group*8+sub (see the app's RoomClient): sub 0 is the group's exact-pair
+/// dial and never sprays, sub 1 is the group's sprayed retry and must take
+/// the likeliest band (the measured pair, ±PREDICT_RANGE), and later subs
+/// widen outwards. Measured on sg-sgp03: an exact dial needs ~7.4s of ICE
+/// retransmissions when it lands at all, while a sprayed dial proves in
+/// ~1.4s — so the sprayed sub is what actually punches.
+fn spray_band(sub: u32) -> u32 {
+    match sub {
+        2 => 1, // +121..=+360
+        3 => 2, // -121..=-360
+        _ => 0, // the near band around the measured pair
+    }
+}
+
 fn predicted_candidates(candidate: &RTCIceCandidateInit, sub: u32) -> Vec<RTCIceCandidateInit> {
     let tokens: Vec<&str> = candidate.candidate.split_whitespace().collect();
     if tokens.len() < 8 || tokens[6] != "typ" || tokens[7] != "srflx" {
@@ -233,7 +274,10 @@ pub(crate) fn start(
     ws: WebSocketOut,
     events: mpsc::Sender<Event>,
 ) -> Attempt {
-    let (candidates, remote) = mpsc::channel(64);
+    // Deep enough to hold the phone's whole near-band spray (240 guesses)
+    // plus its originals without the link having to drop candidates while
+    // the ICE agent works through them.
+    let (candidates, remote) = mpsc::channel(512);
     let cancel = CancellationToken::new();
     let close = cancel.clone().drop_guard();
     let ice_connected_at = Arc::new(std::sync::Mutex::new(None));
@@ -321,12 +365,13 @@ async fn run(
                         candidate = %candidate.candidate,
                         "room attempt: remote candidate"
                     );
-                    // Wire ids encode group*8+sub (see the app's RoomClient);
-                    // the sub selects this attempt's spray band. The first
-                    // group (id ≤ 8) is the exact-pair dial: it must not
-                    // spend the ICE agent on guesses while DTLS builds.
-                    let predicted = if attempt > 8 {
-                        predicted_candidates(&candidate, attempt % 8)
+                    // The first group's exact sub (id 8) is the plain
+                    // measured pair: spraying there only keeps the ICE agent
+                    // busy while DTLS builds. Everything else — the group's
+                    // sprayed sub and every later group — carries guesses,
+                    // and a guess is never expanded again.
+                    let predicted = if attempt > 8 && !is_guess(&candidate) {
+                        predicted_candidates(&candidate, spray_band(attempt % 8))
                     } else {
                         Vec::new()
                     };
@@ -334,6 +379,9 @@ async fn run(
                         tracing::debug!(%err, "room ICE candidate unavailable");
                     }
                     spray.extend(predicted);
+                    if spray.len() > SPRAY_LIMIT {
+                        spray.truncate(SPRAY_LIMIT);
+                    }
                 }
                 Some(candidate) = local.recv() => {
                     tracing::debug!(
@@ -537,6 +585,54 @@ mod tests {
         assert!(predicted_candidates(&host, 0).is_empty());
         assert!(predicted_candidates(&candidate("not a candidate"), 0).is_empty());
         assert!(predicted_candidates(&candidate(""), 0).is_empty());
+    }
+
+    #[test]
+    fn the_sprayed_sub_takes_the_likeliest_band() {
+        // The app's group sub-1 dial (wire id 9) must not skip the near band
+        // for +121..+360: it is the retry that actually punches.
+        assert_eq!(spray_band(1), 0);
+        // A later group's exact sub still sprays its near band.
+        assert_eq!(spray_band(0), 0);
+        assert_eq!(spray_band(2), 1);
+        assert_eq!(spray_band(3), 2);
+        let srflx = candidate(
+            "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
+        );
+        let near = predicted_candidates(&srflx, spray_band(1));
+        let shifts: Vec<i32> = near
+            .iter()
+            .map(|g| {
+                g.candidate
+                    .split_whitespace()
+                    .nth(5)
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap()
+                    - 53489
+            })
+            .collect();
+        assert_eq!(shifts[0], 1);
+        assert_eq!(shifts[1], -1);
+        assert!(shifts.iter().all(|d| d.abs() <= PREDICT_RANGE));
+    }
+
+    #[test]
+    fn a_guess_is_never_sprayed_again() {
+        let srflx = candidate(
+            "candidate:1 1 udp 2122260223 1.20.154.87 53489 typ srflx raddr 192.168.0.100 rport 53489",
+        );
+        assert!(!is_guess(&srflx));
+        let guess = predicted_candidates(&srflx, 0).remove(0);
+        assert!(is_guess(&guess));
+        let host = candidate("candidate:2 1 udp 2122260223 192.168.0.100 53489 typ host");
+        assert!(!is_guess(&host));
+        assert!(!is_guess(&candidate("garbage")));
+        // A foundation that merely contains a 'p' without the port tail is
+        // an ordinary candidate, not one of ours.
+        assert!(!is_guess(&candidate(
+            "candidate:portable 1 udp 1 10.0.0.1 53489 typ srflx raddr 10.0.0.1 rport 1"
+        )));
     }
 
     #[test]

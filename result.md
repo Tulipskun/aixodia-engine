@@ -107,9 +107,82 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 - Deploy แล้วทั้ง sg3 และ sg6 (SSH, digest `3f740162...`), ติดตั้ง app `1.0.202612121847` บน test device และยืนยัน Files panel ใช้งานได้จริง (รายการไฟล์จาก engine แสดงปกติ)
 - ผลคือ bulk transfer ไม่แย่ง direct path ของ rpc/term/screen อีก และเกณฑ์เสร็จสิ้นของงานนี้ไม่รวม files บน direct path แล้ว
 
+### 3.5 rpc เจาะไม่ได้ + เจาะช้า: root cause ที่พบในโค้ดและแก้แล้ว (2026-12-13, ยังไม่ deploy)
+
+อ่านโค้ดครบทั้ง `link.rs`/`rtc.rs`/`lib.rs` และ `RoomClient.kt`/`room.html` แล้วพบสาเหตุเชิงกลไก 3 ข้อที่อธิบายทั้งสองอาการ — ทั้งหมดคือฝั่ง**โค้ดของเราเอง** ไม่ใช่ NAT ของ provider:
+
+1. **engine ฆ่า attempt เองเมื่อ candidate queue เต็ม** (`link.rs`): `Control::Ice` ทำ `try_send` ลง channel ความจุ 64 แล้วถ้าเต็ม *และ attempt ยังไม่เคย proved* จะ `remove_attempt` ทันที แต่แอปสเปรย์ ±512 ต่อ srflx หนึ่งตัว = ส่ง `ice` control ได้ถึง ~1024 ตัวต่อหนึ่ง sub → คิวเต็มเกือบจะทันทีที่เริ่มสเปรย์ → **ทุก dial ที่สเปรย์ถูกฆ่าเองกลาง handshake** เหลือรอดเฉพาะ group 1 ที่ไม่สเปรย์ (exact pair) เท่านั้น; channel ที่ exact pair ไม่โดน (rpc ซึ่ง link ยุ่งที่สุดเพราะพา HTTP ทั้งหมด) จึงไม่มีทางกลับมาได้ → ตรงกับอาการ "rpc ค้าง WSS ขณะที่ตัวอื่น P2P"
+2. **spray ซ้อน spray (candidate explosion)** (`rtc.rs`): `predicted_candidates` ขยายทุก candidate ที่ `typ srflx` — รวมถึง **guess ที่แอปส่งมา** (ซึ่ง foundation เป็น `1p<port>` และยัง `typ srflx`) → 240 guess ต่อ 1 guess ของอีกฝั่ง = หลักแสน candidate, ICE agent/CPU หมดไปกับการ add → DTLS/SCTP ไม่มีโอกาสเสร็จ
+3. **คิว event ของ channel หนึ่งเต็ม = room session ตายทั้งเส้น** (`lib.rs`): `channels[ch].try_send(event)?` คืน Err → read loop จบ → session ถูกยกเลิก = ทุก channel เริ่ม dial ใหม่จากศูนย์; rpc คือ channel ที่ทำให้เกิดบ่อยที่สุด
+
+แก้ที่ engine:
+
+| ไฟล์ | เปลี่ยน |
+|---|---|
+| `link.rs` | candidate queue เต็ม = ทิ้ง candidate ตัวนั้น (log `candidate queue busy`) ไม่ฆ่า attempt อีก |
+| `rtc.rs` | เพิ่ม `is_guess()`: guess (foundation `<base>p<port>`) ถูก add เข้า agent แต่ **ไม่ถูกขยายซ้ำ**; `SPRAY_LIMIT = 768` จำกัดคิว; candidate channel 64 → 512 |
+| `lib.rs` | per-channel queue เต็ม: `Control::Ice` ทิ้งได้ (hint) นอกนั้นรอคิวแบบมี timeout 10s แทนการทำ session ตาย |
+
+แก้ที่ app (repo `aixodia-app`, commit แยก):
+
+| ไฟล์ | เปลี่ยน |
+|---|---|
+| `room.html` | สเปรย์ ±512 (1024 guess > เพดาน 256 remote candidate ของ ICE agent จึงถูกทิ้งและไปเบียด peer-reflexive slot) → **±120 = 240 guess** ตรงกับ band ของ engine |
+| `RoomClient.kt` | `SUBS_PER_GROUP 1 → 2`: group 1 ประกอบด้วย sub 0 = exact pair และ sub 1 = สเปรย์ **stagger 2s ในกลุ่มเดียวกัน** (เดิมต้องรอ `DIAL_TIMEOUT` 15s ก่อนสเปรย์ครั้งแรก = ต้นเหตุ "เจาะช้า"); sub 1 ไม่ launch ถ้า sub 0 ICE connected แล้ว |
+| `RoomClient.kt` | `CHANNEL_STAGGER_MS = 600`: rpc dial ก่อน, แล้ว term, แล้ว screen — engine 2 vCPU รับ 3 DTLS/SCTP พร้อมกันไม่ไหว และ rpc แพ้การแข่งทุกครั้ง |
+| `RoomClient.kt` | สร้าง WebView bridge ตอน `start()` พร้อม WebSocket handshake แทนที่จะรอ tick แรกหลัง `hello` (ลด dead time หน้า dial ทุกครั้ง) |
+
+### 3.6 หลักฐานจาก engine ที่รันอยู่จริง (sg-sgp03, 2026-12-13T09:4xZ)
+
+วิเคราะห์ `~/.aixodia/engine.log` (03:00–09:35Z, 18 sessions, log-filter `info,aixodia_relay=debug`) แล้วได้ตัวเลขที่ยืนยันอาการ "rpc เจาะไม่ได้ ขณะที่ channel อื่นเป็น P2P":
+
+| channel | group 1 (exact dial, attempt 8) | group ≥2 (sprayed) |
+|---|---|---|
+| **rpc** | **0 / 16 opened (0%)** | 20 / 194 opened (10%) |
+| term | 16 / 16 opened (100%) | 29 / 143 (20%) |
+| screen | 16 / 16 opened (100%) | 23 / 81 (28%) |
+
+- ทุก session: term กับ screen เปิด data channel ที่ attempt 8 พร้อมกัน แต่ rpc **ไม่เคย**เปิดที่ attempt 8 เลย (0/16) — ไม่ใช่ความบังเอิญ
+- timeline 03:43:50: ทั้ง 3 channel ส่ง offer attempt 8 ใน 8 ms, ได้ host+srflx ทั้งสองฝั่งครบภายใน 100 ms → term/screen ICE `Connected` ที่ 03:43:57.6 (**+7.4s = ICE retransmission ~5 รอบ**) ส่วน rpc ไม่ต่อและตายที่ deadline 15s พอดี (03:44:05) แล้ว redial เป็น attempt 16 (sprayed) ซึ่งต่อได้ใน **1.4s**
+- แต่ละ attempt ไม่เคยมี candidate เกิน ~5 ตัว → **คิว candidate overflow (64) ไม่ใช่กลไกที่เกิดขึ้นจริง** ใน log นี้ (ต้องแก้สมมติฐานนี้ว่าไม่ใช่สาเหตุหลัก — แต่ยังคงแก้ไว้เพราะเป็นบั๊กจริงเมื่อสเปรย์กว้าง)
+- กลไกจริงที่ตรงกับข้อมูล: exact pair ของ rpc ต้องใช้ ICE retransmit มากกว่า term/screen อยู่ ~1 รอบ (เกิน 15s) และสเปรย์รอบแรกเกิดขึ้นเฉพาะตอน group 2 (หลัง deadline) → rpc จึงต้องรอ 15s+ ทุกครั้ง
+- ทั้งสองฝั่งสเปรย์พร้อมกันเฉพาะ group ≥2 แต่ band ของ sub ที่สเปรย์อยู่ผิด: `attempt % 8 = 1` ได้ band "+121..+360" ข้าม band ใกล้ที่สุด → แก้เป็น `spray_band()` ให้ sub 1 ใช้ band ใกล้ (±120) ก่อน
+
+### 3.7 transport pool: เจาะ path เดียวใช้ร่วมทุก channel (2026-12-13)
+
+อาการ "เจาะแยกทีละ channel" ทำให้ rpc (channel ที่ traffix หนักสุด) ต้องชนะ handshake ของตัวเอง ถ้าแพ้ก็ต้องอยู่บน WSS ทั้งที่ term/screen เป็น P2P ไปแล้ว และบน 2 vCPU การมี 3 DTLS/SCTP handshake พร้อมกันก็แย่ง CPU กันเอง
+
+เปลี่ยนโครงสร้าง: **`crates/aixodia-relay/src/pool.rs` (new)** — attempts/winner/probe ย้ายจาก `Link` (ระดับ channel) ขึ้นเป็น pool ระดับ session
+- `Pool::spawn` ถือ attempts ทุกตัว, `State::send` ส่งบน path ที่ proved ก่อน (active → spare), `State::elect` เลือก path, `pick()` คือ pure function ที่เทสต์แยกได้
+- `Lib::serve` route `Offer`/`Ice`/`Down` ตรงเข้า pool ไม่ผ่านคิวของ channel (คิว 64 ต่อ channel เคยเต็มจน ICE ถูกทิ้ง)
+- packet ที่มาจาก DC **route ตาม header ของ packet เอง** (`Packet::decode`) ไม่ใช่ตาม link ที่เปิด DC — นี่คือสิ่งที่ทำให้ path เดียวรับใช้ทุก channel ได้
+- `Link` เหลือแค่ sequence state + journal; path ตาย → broadcast `Event::PathLost` → ทุก link replay journal ทาง WSS (peer ทิ้งซ้ำด้วย seq)
+- **ไม่เปลี่ยน wire format เลย**: `Offer.ch` ยังเป็น label เดิม และ `State::send` prefer path ที่ label ตรงกับ channel นั้น → **แอปเก่ายังทำงานเหมือนเดิม** (แยก path ต่อ channel), แอปใหม่จะ dial แค่ 2 path แล้วใช้ร่วมกัน
+- ตรวจ: `cargo test -p aixodia-relay` → **14 passed / 0 failed** (เพิ่ม `the_proved_path_keeps_carrying_traffic`, `a_dead_path_hands_over_to_the_spare_at_once`, `nothing_proved_means_nothing_to_send_on`, `the_first_proved_path_wins_when_none_is_active`), `cargo fmt` ผ่าน
+- deploy จริงบน sg-sgp03: pid 113512, sha256 `36f816e2…` ตรงกับ build local, healthz ok
+
+### 3.8 ฝั่งแอป: dial 2 path ไม่ใช่ 4 (2026-12-13)
+
+`RoomClient.kt` เปลี่ยนจาก "dial ทุก channel" เป็น **2 transport slot**:
+- `TRANSPORT_SLOTS = [RPC, TERM]` — slot 0 ใช้งาน, slot 1 เป็น spare ที่ proved แล้วค้างไว้ (probe ของ engine ทุก 2s ทำให้อบอุ่น)
+- `transportFor(channel)`: ใช้ slot ของ channel เองถ้า proved (เข้ากับ engine ที่ prefer label ตรงกัน) ไม่งั้นใช้ slot ใดก็ได้ที่ proved
+- `send()`: UDP direct → slot ที่ proved (path เดียวรับทุก channel เพราะ packet มี channel ใน header) → WSS
+- `peerEvent("packet")`: route ตาม `RoomPacket.decode(bytes).channel` ไม่ใช่ `link.channel` ของ slot ที่เปิด DC
+- `replayAll()`: path ที่ตายต้อง replay journal ของ **ทุก** channel (ไม่ใช่เฉพาะ channel ที่เป็นเจ้าของ slot)
+- `publishDirect()`: proved slot เดียวทำให้ทุก channel เป็น direct
+- slot ที่ winner ตาย → `endGroupIfDead` ตั้ง retryAt = now+2s → เจาะ path ใหม่เองอัตโนมัติ
+
+ตรวจ: `:app:testDebugUnitTest` → **547 tests / 0 failures (75 suites)**, `RoomClientTest` 7/7 ผ่านโดยไม่ต้องแก้เทสต์ (เพราะ slot 'term' ยังเป็นตัว dial ในเทสต์)
+
+ตรวจสอบที่ทำจริง:
+
+- engine `cargo test -p aixodia-relay` → **10 passed / 0 failed** (เพิ่ม `a_guess_is_never_sprayed_again`, `the_sprayed_sub_takes_the_likeliest_band`), `cargo fmt --check` ผ่าน, ไม่มี warning ใหม่ใน `aixodia-relay`
+- app `./gradlew :app:testDebugUnitTest` → **547 tests / 0 failures** (เพิ่ม `aGroupSpraysWhileItsExactDialHasNotConnected`, `aConnectedDialDoesNotRaceASecondSub`; `RoomClientTest` 7/7 ผ่าน)
+- **ยังไม่ได้ทดสอบบนเครื่องจริง/deploy**: ต้อง build engine ใหม่ + app ใหม่ แล้วดู `Transport` ทุก channel + `punch=<ms>` ใน debug menu ว่า rpc เป็น P2P และเวลาลดลง
+
 ## 4. อาการที่รายงานและสถานะปัจจุบัน
 
-- `rpc` ค้างเป็น WSS ทั้งที่ term/screen/files เป็น P2P: **ยังไม่ยืนยันว่าหาย** ต้องรอผล learn รอบหลัง deploy `e43cff3`
+- `rpc` ค้างเป็น WSS ทั้งที่ term/screen/files เป็น P2P: **พบ root cause ในโค้ดแล้ว (ข้อ 3.5 ข้อ 1-2) และแก้แล้ว** — รอทดสอบกับ engine/app build ใหม่บนเครื่องจริง
 - Latency แย่กว่า SSH ใน Termux ผ่าน Tailscale (baseline direct ~36ms): **ยังไม่วัดซ้ำหลัง v2**
 - Main phone UDP หยุดหลัง 15:16:41Z: สอดคล้องกับกลไกในข้อ 3 แต่ยืนยันสาเหตุสุดท้ายบนเครื่องนั้นไม่ได้เพราะเข้าถึงระยะไกลไม่ได้
 

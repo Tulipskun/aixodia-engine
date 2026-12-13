@@ -493,6 +493,13 @@ reload_gateway() {
   fi
 }
 
+# What a phone needs: nothing but its GitHub sign-in. Discovery does the rest,
+# so the launcher stops asking the user to pair a device that never pairs.
+print_discovery_note() {
+  echo "aixodia: the app finds this engine through GitHub discovery; no pairing link is needed"
+  echo "aixodia: a browser without a credential can still use 'aixodia pair' for a one-time link"
+}
+
 # The one-time link for the code `mint_pair_code` just wrote.
 print_pair_link() {
   local ip base mode
@@ -511,7 +518,7 @@ print_pair_link() {
     fi
     base="http://$ip:8787"
   fi
-  echo "aixodia: pair this phone: $base/auth/connect?code=$PAIR_CODE"
+  echo "aixodia: open this link in a browser: $base/auth/connect?code=$PAIR_CODE"
   echo "aixodia: it works once and expires in 5 minutes"
 }
 
@@ -530,9 +537,12 @@ cmd_start() {
     echo "aixodia: log $(log_path)"
     # Give the browser a new link and check the discovery address on demand.
     mint_pair_code
-    print_pair_link
-    AIXODIA_STATE_DIR="$(state_dir)" "$ENGINE_RESOLVED" publish ||
+    if AIXODIA_STATE_DIR="$(state_dir)" "$ENGINE_RESOLVED" publish; then
+      print_discovery_note
+    else
       echo "aixodia: could not publish the engine address" >&2
+      print_pair_link
+    fi
     return 0
   fi
 
@@ -597,7 +607,24 @@ cmd_start() {
     if [ -n "$(live_pid)" ]; then
       pid="$(pidfile_pid)"
       echo "aixodia: engine running (pid ${pid:-$(raw_pid)}), log $(log_path)"
-      print_pair_link
+      # The app finds this engine through GitHub discovery, so the pairing link
+      # is only what a browser without a credential needs. Publish now — the
+      # engine does it at boot too, but its tunnel may not have registered yet
+      # when this loop sees the pid — and print the link only if there will be
+      # nothing for an app to find.
+      published=0
+      # A tunnel mode writes its address a few seconds after the pid appears,
+      # so wait for it before deciding whether there is anything to publish.
+      if [ "$(gateway_mode)" = "lan" ] || wait_gateway_url >/dev/null; then
+        if AIXODIA_STATE_DIR="$(state_dir)" "$ENGINE_RESOLVED" publish >/dev/null 2>&1; then
+          published=1
+        fi
+      fi
+      if [ "$published" = "1" ]; then
+        print_discovery_note
+      else
+        print_pair_link
+      fi
       return 0
     fi
     raw="$(raw_pid)"
@@ -710,6 +737,13 @@ cmd_update() {
 
 # Checks the current discovery address on demand, for example after a LAN
 # address changes while the engine is running.
+# A browser has no GitHub token for this engine, so the one-time link stays for
+# it. The app does not use it: discovery already told it where to go.
+cmd_pair() {
+  mint_pair_code
+  print_pair_link
+}
+
 cmd_publish() {
   local engine
   engine="$(engine_path)"
@@ -954,6 +988,7 @@ usage: aixodia <command>
   stop           send SIGTERM to the running engine and clear the pid file
   update         update the running engine in place, or install when stopped
   publish        update the GitHub discovery pointer if it has changed
+  pair           print a one-time link for a browser (the app needs none)
   gateway        choose how phones reach the engine: lan, quick, or named
                  (no argument opens a picker; 'gateway status' reports the
                  current mode and public address)
@@ -965,7 +1000,9 @@ usage: aixodia <command>
 The owner is the GitHub account `gh` is signed in as; `aixodia start` records it.
 The engine publishes its address and name into `<owner>/aixodia-pair` so an app
 signed in with the same account finds it.
-Nothing here needs a Cloudflare account or a separate pairing command.
+Nothing here needs a Cloudflare account, and the app pairs nothing: it signs in
+with GitHub and reads the published address and shared token from there.
+'aixodia pair' prints a one-time link only for a browser without one.
 'aixodia gateway quick' gives the engine a public trycloudflare.com address
 without an account; 'aixodia gateway named --hostname HOST --token-file FILE'
 uses a tunnel the operator created in Cloudflare.
@@ -982,6 +1019,7 @@ case "${1:-}" in
   logs) cmd_logs "${2:-40}" ;;
   stop) cmd_stop ;;
   publish) cmd_publish ;;
+  pair) cmd_pair ;;
   gateway) shift || true; cmd_gateway "$@" ;;
   update) cmd_update ;;
   autostart) cmd_autostart "${2:-}" ;;

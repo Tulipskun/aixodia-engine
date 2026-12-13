@@ -2,6 +2,7 @@
 //! and signaling; each application channel can independently use a DataChannel.
 
 mod link;
+mod pool;
 mod rtc;
 mod streams;
 mod udp;
@@ -176,13 +177,24 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
     }
     let direct_handle = direct.as_ref().map(|(direct, _)| direct.clone());
     let udp_endpoint = direct.as_ref().map(|(_, addr)| addr.to_string());
-    let channels = Channel::ALL.map(|channel| {
-        let (events, inbox) = mpsc::channel(4 * WINDOW);
+    let queues: Vec<(mpsc::Sender<Event>, mpsc::Receiver<Event>)> = (0..Channel::ALL.len())
+        .map(|_| mpsc::channel(4 * WINDOW))
+        .collect();
+    let channels: [mpsc::Sender<Event>; 4] = queues
+        .iter()
+        .map(|(events, _)| events.clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one queue per channel");
+    // Punched transports are shared: dialing one path per channel made rpc
+    // wait on its own handshake while term and screen were already direct.
+    let pool = pool::Pool::spawn(out.clone(), channels.clone(), shutdown.clone());
+    for (channel, (_, inbox)) in Channel::ALL.into_iter().zip(queues) {
         let link = Link::new(
             channel,
             cfg.clone(),
             out.clone(),
-            events.clone(),
+            pool.clone(),
             direct_handle.clone(),
         );
         let shutdown = shutdown.clone();
@@ -197,8 +209,7 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
                 }
             }
         });
-        events
-    });
+    }
     if let Some((direct, _)) = direct.as_ref() {
         if !cfg
             .direct_recv_started
@@ -232,6 +243,16 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
                 }
                 Message::Text(text) => {
                     let msg: Control = serde_json::from_str(&text)?;
+                    // Dialing belongs to the transport pool, not to a
+                    // channel: an offer, a candidate or a hang-up is about a
+                    // path that carries every channel at once.
+                    if matches!(
+                        msg,
+                        Control::Offer { .. } | Control::Ice { .. } | Control::Down { .. }
+                    ) {
+                        pool.control(msg).await?;
+                        continue;
+                    }
                     let Some(channel) = msg.client_channel() else {
                         bail!("unexpected room control");
                     };
@@ -239,7 +260,30 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
                 }
                 Message::Ping(_) | Message::Pong(_) => continue,
             };
-            channels[channel as usize].try_send(event)?;
+            if let Err(err) = channels[channel as usize].try_send(event) {
+                // A per-channel queue only fills when one channel's traffic
+                // outruns its link: rpc carries every HTTP call and takes the
+                // phone's candidate spray, so it is the one that hits this.
+                // Failing the read loop there tore down the whole room
+                // mid-handshake (and with it every channel's dial). A
+                // candidate is a best-effort hint and can be dropped;
+                // everything else waits for room so no packet is lost.
+                match err.into_inner() {
+                    Event::Control(Control::Ice { .. }) => {
+                        tracing::debug!(?channel, "room ICE candidate dropped, channel busy");
+                    }
+                    event => match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        channels[channel as usize].send(event),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => bail!("room channel closed"),
+                        Err(_) => bail!("room channel stalled"),
+                    },
+                }
+            }
         }
         Ok(())
     };
