@@ -24,6 +24,10 @@ pub(crate) type DataChannel = Arc<dyn peer::DataChannelHandle>;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// How long a 'Disconnected' state is tolerated before the attempt is
+/// torn down; the pair often recovers on its own within this window.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Ports either side of a received srflx candidate to also try. A
@@ -353,8 +357,18 @@ async fn run(
                     pump.spawn(read(dc, attempt, events.clone()));
                 }
                 Some(result) = pump.join_next() => return result?,
-                _ = async { drop(disconnected.wait_for(|down| *down).await) } => {
-                    bail!("peer disconnected");
+                // 'Disconnected' is transient by spec: the pair usually
+                // recovers within seconds (NAT rebinding, radio handover).
+                // Cutting the attempt on the first one killed handshakes
+                // that were about to prove. Give it a grace window; a
+                // genuinely dead path is caught by the probe echo timeout.
+                _ = async {
+                    disconnected.wait_for(|down| *down).await;
+                    tokio::time::sleep(DISCONNECT_GRACE).await;
+                } => {
+                    if *disconnected.borrow() {
+                        bail!("peer disconnected");
+                    }
                 }
                 _ = conn_state.changed() => {
                     let state = *conn_state.borrow();
