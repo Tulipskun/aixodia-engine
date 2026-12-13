@@ -294,6 +294,7 @@ async fn run(
     let (mut local, mut channels) = peer.take_event_streams();
     let exchange = async {
         let sdp = peer.accept_offer(&sdp).await?;
+        tracing::debug!(channel = ch.label(), attempt, "room attempt: offer accepted");
         ws.control(Control::Answer { ch, attempt, sdp }).await?;
         let mut pump = tokio::task::JoinSet::new();
         // Spray guesses queue here and register in small batches between
@@ -322,6 +323,17 @@ async fn run(
                         || dc.max_retransmits().await?.is_some() || dc.max_packet_life_time().await?.is_some() {
                         bail!("unexpected room data channel");
                     }
+                    tracing::debug!(
+                        channel = ch.label(),
+                        attempt,
+                        since_ice_ms = ice_connected_at
+                            .lock()
+                            .ok()
+                            .and_then(|slot| *slot)
+                            .map(|at| at.elapsed().as_millis())
+                            .unwrap_or(0),
+                        "room attempt: data channel open"
+                    );
                     pump.spawn(read(dc, attempt, events.clone()));
                 }
                 Some(result) = pump.join_next() => return result?,
@@ -329,7 +341,20 @@ async fn run(
                     bail!("peer disconnected");
                 }
                 _ = conn_state.changed() => {
-                    if *conn_state.borrow() == peer::RTCPeerConnectionState::Connected {
+                    let state = *conn_state.borrow();
+                    tracing::debug!(
+                        channel = ch.label(),
+                        attempt,
+                        since_ice_ms = ice_connected_at
+                            .lock()
+                            .ok()
+                            .and_then(|slot| *slot)
+                            .map(|at| at.elapsed().as_millis())
+                            .unwrap_or(0),
+                        ?state,
+                        "room attempt: connection state"
+                    );
+                    if state == peer::RTCPeerConnectionState::Connected {
                         if let Ok(mut slot) = ice_connected_at.lock() {
                             if slot.is_none() {
                                 *slot = Some(Instant::now());
@@ -356,6 +381,20 @@ async fn run(
     // start replay immediately, even if the RTC driver is stuck.
     if !cancel.is_cancelled() {
         let _ = events.send(Event::Closed(attempt)).await;
+    }
+    if let Err(err) = &result {
+        tracing::debug!(
+            channel = ch.label(),
+            attempt,
+            since_ice_ms = ice_connected_at
+                .lock()
+                .ok()
+                .and_then(|slot| *slot)
+                .map(|at| at.elapsed().as_millis())
+                .unwrap_or(0),
+            %err,
+            "room attempt: ended before probe proof"
+        );
     }
     let _ = timeout(Duration::from_secs(2), peer.close()).await;
     result
