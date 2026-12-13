@@ -55,6 +55,12 @@ const PROVED_WINDOW: Duration = Duration::from_secs(15);
 
 const MAX_DATAGRAM: usize = 2048;
 
+/// Endpoint guesses around a reported srflx: the phone's NAT can map
+/// each destination flow to a nearby public port, so the exact reported
+/// port may miss. ±32 covers the measured allocation jitter without
+/// tripping the provider's scan heuristics (thousands did).
+const PRIME_RADIUS: u16 = 32;
+
 /// Plaintext header (before sealing): magic, type, sender counter,
 /// fragment id/index/count. Every datagram carries a fresh counter so
 /// the receiver's replay window can reject duplicates and replays
@@ -472,10 +478,15 @@ impl DirectUdp {
         });
     }
 
-    /// Prime the phone's exact endpoint with a few HELLOs so both NATs
-    /// learn the flow; the phone's authenticated reply then teaches us
-    /// its live address (learn()) and sets the proved window. Stops as
-    /// soon as the path proves or a send fails.
+    /// Probe the phone's advertised endpoint and a small neighbourhood
+    /// of it with HELLOs, the way a mesh VPN punches through a NAT that
+    /// hands out a different public port per destination: the srflx the
+    /// phone reports is only correct for the flow it measured, so the
+    /// flow to this engine can sit a few ports away. Bounded to
+    /// PRIME_RADIUS ports (nearest first) — spraying thousands is
+    /// measured to make the provider blackhole the socket. The first
+    /// authenticated reply teaches us the real address (learn()) and
+    /// every later UdpPeer report restarts this with a fresh endpoint.
     pub(crate) fn prime(&self, peer: SocketAddr) {
         let direct = self.clone();
         let gen = self.prime_gen.load(Ordering::Relaxed);
@@ -485,12 +496,14 @@ impl DirectUdp {
                 if direct.is_proved() || direct.prime_gen.load(Ordering::Relaxed) != gen {
                     break;
                 }
-                if !direct.seal_send(peer, T_HELLO, b"probe", 0, 0, 1).await {
-                    break;
+                for target in neighbourhood(peer, PRIME_RADIUS) {
+                    if !direct.seal_send(target, T_HELLO, b"probe", 0, 0, 1).await {
+                        return;
+                    }
                 }
                 sent += 1;
-                let delay = if sent < 150 {
-                    Duration::from_millis(200)
+                let delay = if sent < 30 {
+                    Duration::from_millis(250)
                 } else {
                     Duration::from_secs(2)
                 };
@@ -510,6 +523,15 @@ impl DirectUdp {
             *last = Some(Instant::now());
         }
     }
+}
+
+/// The reported endpoint and its nearest port neighbours, nearest first.
+fn neighbourhood(peer: SocketAddr, radius: u16) -> impl Iterator<Item = SocketAddr> {
+    let base = peer.port() as i32;
+    std::iter::once(0).chain((1..=radius as i32).flat_map(|d| [d, -d])).filter_map(move |d| {
+        let port = base + d;
+        u16::try_from(port).ok().filter(|&p| p != 0).map(|p| SocketAddr::new(peer.ip(), p))
+    })
 }
 
 /// LAN fallback when STUN is unreachable: the egress address toward
