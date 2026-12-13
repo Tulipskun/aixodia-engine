@@ -35,10 +35,12 @@ pub(crate) enum Msg {
         sdp: String,
     },
     Candidate {
+        slot: Channel,
         attempt: u32,
         candidate: aixodia_p2p::peer::RTCIceCandidateInit,
     },
     Down {
+        slot: Channel,
         attempt: u32,
     },
     Event(Event),
@@ -47,8 +49,16 @@ pub(crate) enum Msg {
 /// One dialed path and the label it was offered under. The label is what the
 /// phone keys its own peer by, and what a `Down` must carry so the phone
 /// drops exactly that attempt.
+///
+/// `number` is the phone's own attempt number, which it counts per label:
+/// the rpc slot and the term slot both open at attempt 8. The room therefore
+/// keyed candidates by a number two slots shared, and every candidate the
+/// phone sent for the second path was handed to the first — which then asked
+/// ICE to check a set with no pairs in it and closed. `attempt.id` is the
+/// pool's key and is unique; `number` is only ever spoken back to the phone.
 struct Slot {
     label: Channel,
+    number: u32,
     attempt: Attempt,
 }
 
@@ -58,6 +68,9 @@ struct State {
     /// Highest attempt id seen per label, so a late duplicate offer cannot
     /// resurrect an attempt the phone already gave up on.
     last: BTreeMap<u8, u32>,
+    /// The key for the next accepted offer. Unique across labels, because
+    /// the phone's attempt numbers are not.
+    next_key: u32,
     /// The attempt carrying traffic. Every other proved attempt is a spare,
     /// kept warm by its own probes.
     active: Option<u32>,
@@ -211,9 +224,18 @@ impl Pool {
                 sdp,
             }),
             Control::Ice {
-                attempt, candidate, ..
-            } => Some(Msg::Candidate { attempt, candidate }),
-            Control::Down { attempt, .. } => Some(Msg::Down { attempt }),
+                ch,
+                attempt,
+                candidate,
+            } => Some(Msg::Candidate {
+                slot: ch,
+                attempt,
+                candidate,
+            }),
+            Control::Down { ch, attempt } => Some(Msg::Down {
+                slot: ch,
+                attempt,
+            }),
             _ => None,
         };
         if let Some(msg) = msg {
@@ -251,10 +273,14 @@ async fn drive(
                         let last = state.last.get(&(slot as u8)).copied().unwrap_or(0);
                         if attempt > last {
                             state.last.insert(slot as u8, attempt);
+                            let key = state.next_key;
+                            state.next_key += 1;
                             state.slots.push(Slot {
                                 label: slot,
+                                number: attempt,
                                 attempt: rtc::start(
                                     slot,
+                                    key,
                                     attempt,
                                     sdp,
                                     ws.clone(),
@@ -269,19 +295,37 @@ async fn drive(
                         }
                         state.elect()
                     }
-                    Msg::Candidate { attempt, candidate } => {
+                    Msg::Candidate {
+                        slot: label,
+                        attempt,
+                        candidate,
+                    } => {
                         let queued = state
                             .slots
                             .iter()
-                            .find(|slot| slot.attempt.id == attempt)
+                            .find(|slot| slot.label == label && slot.number == attempt)
                             .is_some_and(|slot| slot.attempt.candidates.try_send(candidate).is_ok());
                         if !queued {
-                            tracing::debug!(attempt, "room ICE candidate dropped, queue busy");
+                            tracing::debug!(
+                                slot = label.label(),
+                                attempt,
+                                "room ICE candidate dropped, no path or queue busy"
+                            );
                         }
                         false
                     }
-                    Msg::Down { attempt } => {
-                        state.remove(attempt, &ws, false).await;
+                    Msg::Down {
+                        slot: label,
+                        attempt,
+                    } => {
+                        let key = state
+                            .slots
+                            .iter()
+                            .find(|slot| slot.label == label && slot.number == attempt)
+                            .map(|slot| slot.attempt.id);
+                        if let Some(key) = key {
+                            state.remove(key, &ws, false).await;
+                        }
                         state.elect()
                     }
                     Msg::Event(event) => dispatch(&mut state, event, &ws, &links).await,

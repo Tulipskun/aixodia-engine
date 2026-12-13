@@ -267,8 +267,14 @@ async fn send_text(channel: &DataChannel, text: &str) -> bool {
     )
 }
 
+/// `key` identifies this attempt inside the pool and is unique even though
+/// `attempt` — the number the phone counts for its own label — is not: the
+/// phone numbers its attempts per channel, so two slots can both be attempt
+/// 8. Everything spoken to the phone uses `attempt`; everything the pool
+/// routes uses `key`.
 pub(crate) fn start(
     ch: Channel,
+    key: u32,
     attempt: u32,
     sdp: String,
     ws: WebSocketOut,
@@ -301,7 +307,7 @@ pub(crate) fn start(
         }
     });
     Attempt {
-        id: attempt,
+        id: key,
         candidates,
         channel: None,
         ice_connected_at,
