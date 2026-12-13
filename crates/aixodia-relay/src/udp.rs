@@ -528,10 +528,15 @@ impl DirectUdp {
 /// The reported endpoint and its nearest port neighbours, nearest first.
 fn neighbourhood(peer: SocketAddr, radius: u16) -> impl Iterator<Item = SocketAddr> {
     let base = peer.port() as i32;
-    std::iter::once(0).chain((1..=radius as i32).flat_map(|d| [d, -d])).filter_map(move |d| {
-        let port = base + d;
-        u16::try_from(port).ok().filter(|&p| p != 0).map(|p| SocketAddr::new(peer.ip(), p))
-    })
+    std::iter::once(0)
+        .chain((1..=radius as i32).flat_map(|d| [d, -d]))
+        .filter_map(move |d| {
+            let port = base + d;
+            u16::try_from(port)
+                .ok()
+                .filter(|&p| p != 0)
+                .map(|p| SocketAddr::new(peer.ip(), p))
+        })
 }
 
 /// LAN fallback when STUN is unreachable: the egress address toward
