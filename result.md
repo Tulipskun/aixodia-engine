@@ -94,6 +94,13 @@ Engine สำหรับทดสอบ: sg3 (instance `140def96-7e2d-404e-a8fc
 - **ผลที่วัดได้:** หน้าต่างที่ allocation ตรงกัน proved ทันที (<1 วิหลังรายงาน) เช่น 17:50:52Z และ 17:55:04Z มี PING ต่อเนื่องทุก 2 วิเต็มหน้าต่าง 31 วิ; วันที่ 18:18:17–18:18:28Z มี DATA (kind=3) จาก phone ผ่าน direct UDP 10 แพ็กเก็ตระหว่างพิมพ์คำสั่งทดสอบใน terminal; หลายหน้าต่างยังไม่ land เพราะ allocation ของ provider สำหรับ destination tuple นั้น variances ตามเวลา แต่ priming retry ต่อเนื่องทำให้หน้าต่างถัดไปมีโอกาสใหม่โดยไม่ต้องแตะ phone
 - **sg6:** deploy ผ่าน SSH `root@nl-ams01.altare.global -p 25065` เสร็จและยืนยันแล้ว (2026-12-12T18:31Z): self-update สลับ binary เป็น release ล่าสุดแล้ว (digest `8b22349c...`) แต่ process ไม่ได้รันต่อหลังสลับ จึง start engine ใหม่ทาง SSH — gateway ใหม่ `https://sail-dynamic-objects-pets.trycloudflare.com`, publish ลง rendezvous แล้ว และ `POST /api/update` ตอบ `update:false` (published `2026-12-12T18:24:48Z`) ยืนยันว่าอยู่ build ล่าสุดจริง
 
+### 3.4 เจาะ UDP ให้เร็วแบบ Tailscale โดยไม่ใช้ VPN (2026-12-13)
+
+- วัดจริง: `ss -lunp` ชี้ engine ที่พอร์ตที่ publish (`.`54596`) แต่ log ไม่มี `datagram received` เลยในหน้าต่างสด การทดลองแยกฝั่งยืนยันว่า socket ที่ publish รับ STUN response ได้ปกติ แต่ prime ออกไปไม่ถึง phone เพราะ NAT ของ provider ให้พอร์ต public ต่างกันต่อ destination flow — srflx ที่ phone รายงานจึงไม่ตรงกับ flow ที่ไปengine
+- แก้แบบ Tailscale-lite (ไม่ใช้ VPN): engine prime ไปยัง endpoint ที่รายงานและพอร์ตข้างเคียง ±32 (ใกล้ก่อน, จำกัดจำนวน เพราะสเปรย์หลายพันพอร์ตเคยทำให้ provider blackhole) (`670a46c`, rustfmt `9dc6ec4`); phone รีเฟรช STUN srflx แล้วส่ง `udp_peer` ซ้ำทุก 5 วิจนกว่า path จะ proved (`9619a11`, app `1.0.202612130046`)
+- Deploy engine digest `9613a690...` ขึ้น sg3 และ sg6 แล้ว (sg3 publish `public=172.241.7.165:42623`)
+- การยืนยันบนเครื่องทดสอบจริง (channels กลายเป็น P2P ในไม่กี่วินาที) **ยังไม่ได้ทำ**: test device ออฟไลน์จาก Tailscale (`last seen 28m ago`) ระหว่างติดตั้ง build ใหม่
+
 ### 3.3 Files ใช้ WSS ตลอด (ข้อกำหนดใหม่ 2026-12-12T18:xxZ)
 
 - ผู้ใช้กำหนดว่าไฟล์ไม่ต้องใช้ความหน่วงต่ำ ใช้ WSS ตลอดได้: engine ไม่รับ offer ของ files และส่ง packets ของ files ผ่าน WebSocket เสมอ (`25a0818`); app ไม่ launch direct attempt ให้ files, ไม่นับ files ใน publishDirect และส่ง files ผ่าน WebSocket เสมอ (`2b92cf3`, มี regression test `filesAlwaysUseTheWebSocketEvenWhenDirectIsProved`)
