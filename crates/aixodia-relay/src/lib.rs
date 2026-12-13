@@ -135,11 +135,12 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
         if occupied && !takeover {
             None
         } else {
-            Some(
-                holder
-                    .replace((replaced_children, shutdown.clone(), std::time::Instant::now()))
-                    .map(|(replaced, _, _)| replaced),
-            )
+            Some(holder.replace((
+                replaced_children,
+                shutdown.clone(),
+                std::time::Instant::now(),
+            )))
+            .map(|previous| previous.map(|(replaced, _, _)| replaced))
         }
     };
     let Some(previous) = previous else {
