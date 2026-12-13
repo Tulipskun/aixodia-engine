@@ -255,6 +255,24 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
             let message = tokio::select! {
                 Some(message) = rx.recv() => message,
                 _ = ping.tick() => Message::Ping(Vec::new()),
+                _ = shutdown.cancelled() => {
+                    // A takeover names the evicted phone's fate; a plain drop
+                    // does not. Sending it from the writer is the only place
+                    // the sink is still owned when the session ends.
+                    if replaced.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            sink.send(Message::Close(Some(
+                                axum::extract::ws::CloseFrame {
+                                    code: CLOSE_REPLACED,
+                                    reason: "another device took the session".into(),
+                                },
+                            ))),
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                }
             };
             tokio::time::timeout(Duration::from_secs(15), sink.send(message)).await??;
         }
@@ -262,18 +280,7 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
     let result = tokio::select! {
         result = read => result,
         result = write => result,
-        _ = shutdown.cancelled() => {
-            // A takeover names the evicted phone's fate; a plain drop does not.
-            if replaced.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = sink
-                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                        code: CLOSE_REPLACED,
-                        reason: "another device took the session".into(),
-                    })))
-                    .await;
-            }
-            Ok(())
-        }
+        _ = shutdown.cancelled() => Ok(()),
     };
     if let Ok(mut routes) = cfg.direct_routes.lock() {
         if routes.as_ref().is_some_and(|(gen, _)| *gen == session_gen) {
