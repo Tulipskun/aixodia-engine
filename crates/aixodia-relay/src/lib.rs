@@ -41,12 +41,21 @@ pub struct Config {
     pub direct_routes: Arc<std::sync::Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
     pub direct_recv_started: std::sync::atomic::AtomicBool,
     pub direct_session_gen: std::sync::atomic::AtomicU64,
-    /// Live session's shutdown token + start time: a new session cancels
-    /// it so only one phone uses the engine (and its single learned UDP
-    /// peer) at a time — unless it is younger than the grace window, in
-    /// which case the newcomer is refused instead. Two apps left open
-    /// would otherwise kick each other forever and neither could dial.
-    pub direct_kick: Arc<std::sync::Mutex<Option<(CancellationToken, std::time::Instant)>>>,
+    /// Live session's replacement flag, shutdown token and start time: a new
+    /// session marks the old one replaced, cancels it, and takes its place —
+    /// unless another device is still live, in which case the newcomer is
+    /// refused instead so its user can decide. The flag tells the evicted
+    /// phone it was replaced, not merely dropped, so it stops rather than
+    /// asking to take the session back.
+    pub direct_kick: Arc<
+        std::sync::Mutex<
+            Option<(
+                Arc<std::sync::atomic::AtomicBool>,
+                CancellationToken,
+                std::time::Instant,
+            )>,
+        >,
+    >,
 }
 
 /// Mount behind the engine's authentication guard, which strips any external
@@ -67,6 +76,11 @@ const TAKEOVER_HEADER: &str = "x-aixodia-takeover";
 /// another device is still fresh, and only a confirmed takeover evicts it.
 /// Closing with this code tells the newcomer "ask your user", not "retry".
 const CLOSE_OCCUPIED: u16 = 4000;
+
+/// Sent to the device whose session a takeover replaced. It must not ask
+/// its own user to take the session back — that is a kick loop with extra
+/// steps. It just says the session moved.
+const CLOSE_REPLACED: u16 = 4001;
 
 async fn upgrade(
     State(cfg): State<Arc<Config>>,
@@ -104,6 +118,8 @@ impl WebSocketOut {
 async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()> {
     let shutdown = cfg.shutdown.child_token();
     let _close_children = shutdown.clone().drop_guard();
+    let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let replaced_children = replaced.clone();
     // The room belongs to one phone at a time (the direct socket learns a
     // single peer). A newcomer is refused while another device holds the
     // session, so its user can decide instead of the two apps kicking each
@@ -115,14 +131,14 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
             .map_err(|_| anyhow::anyhow!("holder lock poisoned"))?;
         let occupied = holder
             .as_ref()
-            .is_some_and(|(token, _)| !token.is_cancelled());
+            .is_some_and(|(_, token, _)| !token.is_cancelled());
         if occupied && !takeover {
             None
         } else {
             Some(
                 holder
-                    .replace((shutdown.clone(), std::time::Instant::now()))
-                    .map(|(previous, _)| previous),
+                    .replace((replaced_children, shutdown.clone(), std::time::Instant::now()))
+                    .map(|(replaced, _, _)| replaced),
             )
         }
     };
@@ -137,7 +153,7 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
         return Ok(());
     };
     if let Some(previous) = previous {
-        previous.cancel();
+        previous.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel(4 * WINDOW);
@@ -245,7 +261,18 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
     let result = tokio::select! {
         result = read => result,
         result = write => result,
-        _ = shutdown.cancelled() => Ok(()),
+        _ = shutdown.cancelled() => {
+            // A takeover names the evicted phone's fate; a plain drop does not.
+            if replaced.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = sink
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: CLOSE_REPLACED,
+                        reason: "another device took the session".into(),
+                    })))
+                    .await;
+            }
+            Ok(())
+        }
     };
     if let Ok(mut routes) = cfg.direct_routes.lock() {
         if routes.as_ref().is_some_and(|(gen, _)| *gen == session_gen) {
