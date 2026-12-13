@@ -232,10 +232,7 @@ impl Pool {
                 attempt,
                 candidate,
             }),
-            Control::Down { ch, attempt } => Some(Msg::Down {
-                slot: ch,
-                attempt,
-            }),
+            Control::Down { ch, attempt } => Some(Msg::Down { slot: ch, attempt }),
             _ => None,
         };
         if let Some(msg) = msg {
