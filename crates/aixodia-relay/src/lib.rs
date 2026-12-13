@@ -41,16 +41,15 @@ pub struct Config {
     pub direct_routes: Arc<std::sync::Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
     pub direct_recv_started: std::sync::atomic::AtomicBool,
     pub direct_session_gen: std::sync::atomic::AtomicU64,
-    /// Live session's replacement flag, shutdown token and start time: a new
-    /// session marks the old one replaced, cancels it, and takes its place —
+    /// The live session: its own writer is woken to tell the phone it was
+    /// replaced (close 4001) before the session is cancelled, plus that
+    /// cancel handle and the start time. A new session takes the slot —
     /// unless another device is still live, in which case the newcomer is
-    /// refused instead so its user can decide. The flag tells the evicted
-    /// phone it was replaced, not merely dropped, so it stops rather than
-    /// asking to take the session back.
+    /// refused so its user can decide.
     pub direct_kick: Arc<
         std::sync::Mutex<
             Option<(
-                Arc<std::sync::atomic::AtomicBool>,
+                Arc<tokio::sync::Notify>,
                 CancellationToken,
                 std::time::Instant,
             )>,
@@ -118,7 +117,7 @@ impl WebSocketOut {
 async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()> {
     let shutdown = cfg.shutdown.child_token();
     let _close_children = shutdown.clone().drop_guard();
-    let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let replaced = Arc::new(tokio::sync::Notify::new());
     let replaced_children = replaced.clone();
     // The room belongs to one phone at a time (the direct socket learns a
     // single peer). A newcomer is refused while another device holds the
@@ -152,9 +151,11 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
             .await;
         return Ok(());
     };
-    if let Some((replaced, token, _)) = previous {
-        replaced.store(true, std::sync::atomic::Ordering::SeqCst);
-        token.cancel();
+    if let Some((previous, _, _)) = previous {
+        // Wake the old session's own writer so it announces the takeover,
+        // then give it a moment to flush before the token cancels it.
+        previous.notify_one();
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel(4 * WINDOW);
@@ -255,24 +256,21 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
             let message = tokio::select! {
                 Some(message) = rx.recv() => message,
                 _ = ping.tick() => Message::Ping(Vec::new()),
-                _ = shutdown.cancelled() => {
+                _ = replaced.notified() => {
                     // A takeover names the evicted phone's fate; a plain drop
                     // does not. Sending it from the writer is the only place
                     // the sink is still owned when the session ends.
-                    if replaced.load(std::sync::atomic::Ordering::SeqCst) {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            sink.send(Message::Close(Some(
-                                axum::extract::ws::CloseFrame {
-                                    code: CLOSE_REPLACED,
-                                    reason: "another device took the session".into(),
-                                },
-                            ))),
-                        )
-                        .await;
-                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: CLOSE_REPLACED,
+                            reason: "another device took the session".into(),
+                        }))),
+                    )
+                    .await;
                     return Ok(());
                 }
+                _ = shutdown.cancelled() => return Ok(()),
             };
             tokio::time::timeout(Duration::from_secs(15), sink.send(message)).await??;
         }
