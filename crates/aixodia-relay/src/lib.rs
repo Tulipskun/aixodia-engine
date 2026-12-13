@@ -140,7 +140,6 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
                 shutdown.clone(),
                 std::time::Instant::now(),
             )))
-            .map(|previous| previous.map(|(replaced, _, _)| replaced))
         }
     };
     let Some(previous) = previous else {
@@ -153,8 +152,9 @@ async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()
             .await;
         return Ok(());
     };
-    if let Some(previous) = previous {
-        previous.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some((replaced, token, _)) = previous {
+        replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+        token.cancel();
     }
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel(4 * WINDOW);
