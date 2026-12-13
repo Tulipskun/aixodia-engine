@@ -57,6 +57,17 @@ pub fn router(cfg: Config) -> Router {
         .with_state(Arc::new(cfg))
 }
 
+/// Set by the phone only after its user confirmed taking the session over
+/// from another device. Without it a newcomer is never allowed to evict
+/// the live session — it is told the engine is occupied and the user
+/// decides, instead of two apps kicking each other on a timer.
+const TAKEOVER_HEADER: &str = "x-aixodia-takeover";
+
+/// The room is pinned to one live phone: a newcomer is refused while
+/// another device is still fresh, and only a confirmed takeover evicts it.
+/// Closing with this code tells the newcomer "ask your user", not "retry".
+const CLOSE_OCCUPIED: u16 = 4000;
+
 async fn upgrade(
     State(cfg): State<Arc<Config>>,
     headers: HeaderMap,
@@ -65,10 +76,11 @@ async fn upgrade(
     if !headers.contains_key(aixodia_wsock::VERIFIED_HEADER) {
         return (StatusCode::UNAUTHORIZED, "session required").into_response();
     }
+    let takeover = headers.contains_key(TAKEOVER_HEADER);
     ws.max_frame_size(64 * 1024)
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
-            if let Err(err) = serve(socket, cfg).await {
+            if let Err(err) = serve(socket, cfg, takeover).await {
                 tracing::debug!(%err, "room closed");
             }
         })
@@ -89,27 +101,43 @@ impl WebSocketOut {
     }
 }
 
-async fn serve(socket: WebSocket, cfg: Arc<Config>) -> Result<()> {
+async fn serve(socket: WebSocket, cfg: Arc<Config>, takeover: bool) -> Result<()> {
     let shutdown = cfg.shutdown.child_token();
     let _close_children = shutdown.clone().drop_guard();
-    // One live session at a time: kick the previous phone's session off
-    // so the shared direct socket's single learned peer can only ever
-    // belong to the session currently being served — unless that
-    // session is still fresh, in which case refuse this newcomer
-    // instead of ping-ponging two open apps forever.
-    {
-        let mut kick = cfg
+    // The room belongs to one phone at a time (the direct socket learns a
+    // single peer). A newcomer is refused while another device holds the
+    // session, so its user can decide instead of the two apps kicking each
+    // other on a timer. Only a confirmed takeover evicts the holder.
+    let previous = {
+        let mut holder = cfg
             .direct_kick
             .lock()
-            .map_err(|_| anyhow::anyhow!("kick lock poisoned"))?;
-        if let Some((_, started_at)) = &*kick {
-            if started_at.elapsed() < Duration::from_secs(30) {
-                return Ok(());
-            }
+            .map_err(|_| anyhow::anyhow!("holder lock poisoned"))?;
+        let occupied = holder
+            .as_ref()
+            .is_some_and(|(token, _)| !token.is_cancelled());
+        if occupied && !takeover {
+            None
+        } else {
+            Some(
+                holder
+                    .replace((shutdown.clone(), std::time::Instant::now()))
+                    .map(|(previous, _)| previous),
+            )
         }
-        if let Some((previous, _)) = kick.replace((shutdown.clone(), std::time::Instant::now())) {
-            previous.cancel();
-        }
+    };
+    let Some(previous) = previous else {
+        let (mut sink, _) = socket.split();
+        let _ = sink
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: CLOSE_OCCUPIED,
+                reason: "another device holds the session".into(),
+            })))
+            .await;
+        return Ok(());
+    };
+    if let Some(previous) = previous {
+        previous.cancel();
     }
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel(4 * WINDOW);
