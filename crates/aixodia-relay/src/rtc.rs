@@ -322,8 +322,14 @@ async fn run(
                         "room attempt: remote candidate"
                     );
                     // Wire ids encode group*8+sub (see the app's RoomClient);
-                    // the sub selects this attempt's spray band.
-                    let predicted = predicted_candidates(&candidate, attempt % 8);
+                    // the sub selects this attempt's spray band. The first
+                    // group (id ≤ 8) is the exact-pair dial: it must not
+                    // spend the ICE agent on guesses while DTLS builds.
+                    let predicted = if attempt > 8 {
+                        predicted_candidates(&candidate, attempt % 8)
+                    } else {
+                        Vec::new()
+                    };
                     if let Err(err) = peer.add_candidate(candidate).await {
                         tracing::debug!(%err, "room ICE candidate unavailable");
                     }
