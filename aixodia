@@ -551,6 +551,7 @@ cmd_start() {
     rm -f "$file"
   fi
 
+  rm -f "$(state_dir)/engine.stop"
   rotate_log
   echo "aixodia: starting in the background; state $AIXODIA_HOME"
   AIXODIA_PID_FILE="$file" AIXODIA_LAUNCH_ENGINE="$ENGINE_RESOLVED" \
@@ -582,11 +583,25 @@ cmd_start() {
       # the difference between a machine that ran out of something and a machine
       # that was shot. The pid file still names the engine, not this shell, which
       # is what `status` and `stop` are about.
-      setsid "$engine" &
-      child=$!
-      printf "%s\n" "$child" > "$pid_file"
-      wait "$child"
-      echo "aixodia: engine exited with status $?"
+      # An update on a host that cannot swap in place (a ptrace sandbox, where
+      # execve would kill the engine mid-swap) exits with 75 and expects this
+      # loop to start the installed build. Any other status is the end of the
+      # engine, and a stop was asked for by a file the stop command writes first.
+      stop_marker="$state_dir/engine.stop"
+      while :; do
+        setsid "$engine" &
+        child=$!
+        printf "%s\n" "$child" > "$pid_file"
+        wait "$child"
+        status=$?
+        echo "aixodia: engine exited with status $status"
+        if [ -f "$stop_marker" ]; then
+          rm -f "$stop_marker"
+          break
+        fi
+        [ "$status" -eq 75 ] || break
+        echo "aixodia: starting the installed build"
+      done
     ' >> "$(log_path)" 2>&1 < /dev/null &
 
   # The child writes the pid file as soon as the engine exists, so a missing or
@@ -656,6 +671,9 @@ cmd_stop() {
     source="pidfile"
   fi
   [ -n "$pid" ] || die "engine is not running"
+  # Written before the signal: the launcher restarts an engine that exits, and
+  # this file is how it is told that the exit was asked for.
+  : > "$(state_dir)/engine.stop"
   kill -TERM "$pid" || die "cannot send SIGTERM to pid $pid"
   for _ in $(seq 1 100); do
     kill -0 "$pid" 2>/dev/null || break
@@ -699,7 +717,7 @@ cmd_update() {
     fi
     kill -USR1 "$pid" || die "cannot request update from pid $pid"
     echo "aixodia: update requested from engine (pid $pid)"
-    echo "aixodia: the update replaces the executable image, so the pid and $(pid_path) stay valid"
+    echo "aixodia: the install swaps the executable image in place, or restarts into the installed build where the host cannot swap it"
     return 0
   fi
 

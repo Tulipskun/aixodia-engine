@@ -503,12 +503,54 @@ pub fn keep_listener_across_update(fd: std::os::unix::io::RawFd) {
 #[cfg(not(unix))]
 pub fn keep_listener_across_update(_fd: i32) {}
 
+/// The status an update exits with when this host cannot swap in place.
+///
+/// 75 is `EX_TEMPFAIL`: "try me again", which is exactly what a launcher that
+/// restarts the engine has to do. It is not a failure of the build.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// Whether this process is being traced by a supervisor that emulates syscalls.
+///
+/// `execve` is the whole of an in-place update, and a ptrace-based sandbox
+/// (proot and friends) emulates a process's syscalls from the outside: replacing
+/// the image underneath it leaves the tracer following a program it no longer
+/// has state for, and the traced process dies with SIGSEGV before the new image
+/// has said a word. The kernel is not at fault and neither is the build — the
+/// swap is simply not a thing this host can do. An engine there asks to be
+/// started again instead, and the launcher supplies the missing supervisor.
+#[cfg(target_os = "linux")]
+fn traced_by_syscall_emulator() -> bool {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    let traced = status
+        .lines()
+        .find_map(|line| line.strip_prefix("TracerPid:"))
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .map(|pid| pid != 0)
+        .unwrap_or(false);
+    traced
+}
+
+#[cfg(not(target_os = "linux"))]
+fn traced_by_syscall_emulator() -> bool {
+    false
+}
+
 /// Replaces this process with the binary at `target`. The pid and arguments
 /// remain stable; CF_TOKEN and standard OS environment are preserved, while
 /// application configuration variables are reloaded from KV/D1 by the new image.
 #[cfg(unix)]
 pub fn exec_in_place(target: &str) -> Result<()> {
     use std::os::unix::ffi::OsStringExt;
+
+    if traced_by_syscall_emulator() {
+        // The bytes are already installed; only the handover is impossible.
+        tracing::info!(
+            "selfupdate: this host traces execve, so the new build starts as a new process"
+        );
+        std::process::exit(RESTART_EXIT_CODE);
+    }
 
     let handover = HANDOVER_FD.load(std::sync::atomic::Ordering::SeqCst);
     if handover >= 0 {
