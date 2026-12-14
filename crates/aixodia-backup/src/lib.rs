@@ -1,5 +1,12 @@
 //! aixodia-backup — the engine's own backup of a filesystem tree onto a
-//! Hugging Face storage bucket.
+//! storage bucket.
+//!
+//! Two stores answer the same questions: a Hugging Face bucket ([`Hub`], whose
+//! uploads go through Xet so unchanged content costs nothing) and any
+//! S3-compatible bucket ([`S3`], signed here so no SDK is needed). [`open`]
+//! reads the [`Config`] and returns whichever the operator chose; everything
+//! above it — the layout, the shards, the manifests, the restore — is the same
+//! code for both.
 //!
 //! The layout is content addressed and holds exactly one backup at a time:
 //!
