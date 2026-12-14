@@ -37,7 +37,7 @@ pub fn failure(reason: &str) -> Value {
     json!({"ok": false, "error": reason})
 }
 
-/// Asks the release page, then either says so or queues the install.
+/// Asks the release page, then either says so or starts the install.
 ///
 /// `Release` carries no tag of its own — GitHub's asset is named by the
 /// architecture, not the build — so the timestamp of the published asset is
