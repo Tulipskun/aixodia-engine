@@ -36,11 +36,13 @@
 mod hub;
 pub mod ops;
 mod pack;
+pub mod s3;
 pub mod scan;
 mod xet;
 
 pub use hub::{FileItem, Hub, Resolver};
 pub use ops::{backup, fetch_manifest, latest_manifest, restore, BackupReport, RestoreReport};
+pub use s3::S3;
 pub use scan::{plan, DEFAULT_EXCLUDES};
 
 use std::path::{Path, PathBuf};
@@ -155,13 +157,86 @@ impl Error {
     }
 }
 
+/// Which storage the backup is written to.
+///
+/// The two are the same six operations and the same key layout; what differs is
+/// who holds the bytes and what a credential looks like. `Hub` is the original
+/// Hugging Face bucket, kept as a choice for an operator whose token already
+/// exists. `S3` is any S3-compatible object store — R2, B2, MinIO, Wasabi, or
+/// the real thing — addressed path-style so one URL shape covers them all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Store {
+    #[default]
+    Hub,
+    S3,
+}
+
+/// The four things [`ops`] asks of a store: what is already there, what to
+/// upload, what to read, and what to drop.
+///
+/// A trait rather than two structs the caller switches on, because every one of
+/// those calls is inside a loop over tens of thousands of files: the choice is
+/// made once, by [`open`], and the loops never ask again.
+pub trait Bucket: Send + Sync {
+    fn bucket(&self) -> &str;
+    fn manifests_prefix(&self) -> String;
+    fn manifest_key(&self, name: &str) -> String;
+    fn latest_key(&self) -> String;
+    fn list_files(&self, prefix: &str) -> Result<Vec<FileItem>>;
+    fn existing_keys(&self, keys: &[String]) -> Result<Vec<String>>;
+    fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>>;
+    fn delete_keys(&self, keys: &[String]) -> Result<()>;
+    fn downloader(&self) -> Result<Box<dyn Downloader>>;
+    /// Puts every job in the store and reports how many bytes moved.
+    ///
+    /// On the hub this is two steps — Xet ingests the bytes, then the file is
+    /// registered under its key — and on S3 it is one `PUT` per object. The
+    /// difference stops here.
+    fn upload(&self, cfg: &Config, jobs: Vec<xet::Job>, reporter: &Reporter) -> Result<u64>;
+    /// Puts one small object inline: the manifest and the pointer at it.
+    fn put_bytes(&self, cfg: &Config, key: &str, bytes: &[u8], content_type: &str) -> Result<()>;
+}
+
+/// One restore worker's view: ranged reads into a file it owns.
+pub trait Downloader: Send + Sync {
+    fn download_piece(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        want_bytes: u64,
+        path: &Path,
+    ) -> Result<u64>;
+}
+
+/// The store `cfg` names, as the trait the rest of the crate codes against.
+pub fn open(cfg: &Config) -> Result<Box<dyn Bucket>> {
+    match cfg.store {
+        Store::Hub => Ok(Box::new(Hub::new(cfg)?)),
+        Store::S3 => Ok(Box::new(S3::new(cfg)?)),
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Config {
+    /// Where the objects go.
+    #[serde(default)]
+    pub store: Store,
     /// The hub token used for both the bucket API and the Xet write token.
+    #[serde(default)]
     pub token: String,
-    /// `namespace/name`, as the bucket API spells it.
+    /// `namespace/name` for the hub; the bucket's own name for S3.
     pub bucket: String,
     pub endpoint: String,
+    /// The S3 region, or `auto` for a store that only has one.
+    #[serde(default)]
+    pub region: String,
+    /// The S3 access key id.
+    #[serde(default)]
+    pub access_key: String,
+    /// The S3 secret access key.
+    #[serde(default)]
+    pub secret_key: String,
     /// The directory that is backed up. Stored paths are relative to it.
     pub root: PathBuf,
     /// Key prefix the backup owns inside the bucket.
@@ -178,9 +253,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            store: Store::Hub,
             token: String::new(),
             bucket: String::new(),
             endpoint: DEFAULT_ENDPOINT.to_string(),
+            region: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
             root: PathBuf::from("/root"),
             prefix: DEFAULT_PREFIX.to_string(),
             excludes: Vec::new(),
@@ -195,17 +274,35 @@ impl Config {
     /// whether [`Config::root`] exists: a backup needs the tree to be there and
     /// says so itself, while a restore is how a missing tree comes back.
     pub fn validate(&self) -> Result<()> {
-        if self.token.trim().is_empty() {
-            return Err(Error::Config("no hub token is set".into()));
+        match self.store {
+            Store::Hub => {
+                if self.token.trim().is_empty() {
+                    return Err(Error::Config("no hub token is set".into()));
+                }
+                if !self.bucket.contains('/') {
+                    return Err(Error::Config(format!(
+                        "bucket {:?} must be namespace/name",
+                        self.bucket
+                    )));
+                }
+            }
+            Store::S3 => {
+                if self.access_key.trim().is_empty() || self.secret_key.trim().is_empty() {
+                    return Err(Error::Config("no access key is set".into()));
+                }
+                if self.endpoint.trim().is_empty() {
+                    return Err(Error::Config("no endpoint is set".into()));
+                }
+                if self.bucket.contains('/') {
+                    return Err(Error::Config(format!(
+                        "bucket {:?} is a name, not namespace/name",
+                        self.bucket
+                    )));
+                }
+            }
         }
         if self.bucket.trim().is_empty() {
             return Err(Error::Config("no bucket is set".into()));
-        }
-        if !self.bucket.contains('/') {
-            return Err(Error::Config(format!(
-                "bucket {:?} must be namespace/name",
-                self.bucket
-            )));
         }
         if self.prefix.starts_with('/') || self.prefix.contains("//") {
             return Err(Error::Config(format!("bad key prefix {:?}", self.prefix)));

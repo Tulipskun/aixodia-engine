@@ -23,9 +23,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::pack;
 use crate::scan::{self, Scanned};
-use crate::xet::{self, Job, Source};
+use crate::xet::{Job, Source};
 use crate::{
-    Config, Counts, Entry, Error, Hub, Kind, Manifest, Phase, Reporter, Resolver, Result,
+    Bucket, Config, Counts, Downloader, Entry, Error, Kind, Manifest, Phase, Reporter, Result,
     RESTORE_ATTEMPTS, RESTORE_CONCURRENCY,
 };
 /// A file at or above this size is fetched as several range requests.
@@ -184,10 +184,10 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
         ),
     );
 
-    let hub = Hub::new(cfg)?;
+    let hub = crate::open(cfg)?;
 
     reporter.set(Phase::Scanning, "reading the previous manifest");
-    let previous = latest_manifest(&hub)?;
+    let previous = latest_manifest(hub.as_ref())?;
     // Paths in a manifest are relative to its root. Reusing hashes or carrying
     // entries forward across a root change would silently map old files elsewhere.
     let compatible_previous = previous
@@ -368,14 +368,7 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
             sha256: p.sha256,
             size: p.size,
         }));
-        let done = xet::ingest(cfg, jobs, reporter.clone())?;
-        let now = epoch_ms();
-        let items: Vec<(String, String, i64, Option<&str>)> = done
-            .iter()
-            .map(|d| (d.key.clone(), d.xet_hash.clone(), now, None))
-            .collect();
-        hub.add_files(&items)?;
-        uploaded_bytes = done.iter().map(|d| d.size).sum();
+        uploaded_bytes = hub.upload(cfg, jobs, reporter)?;
     }
 
     let counts = count(&plan.entries);
@@ -430,7 +423,7 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
             .cloned()
             .collect();
         uploaded_bytes += rebuild_shards(
-            &hub,
+            hub.as_ref(),
             cfg,
             reporter,
             &shards,
@@ -438,7 +431,7 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
             scratch.path(),
             &manifest.entries,
         )?;
-        uploaded_bytes += upload_objects(&hub, cfg, reporter, &missing_objects, &owners)?;
+        uploaded_bytes += upload_objects(hub.as_ref(), cfg, reporter, &missing_objects, &owners)?;
         let now: HashSet<String> = hub.existing_keys(&absent)?.into_iter().collect();
         absent.retain(|key| !now.contains(key));
         if !absent.is_empty() {
@@ -475,7 +468,7 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
     // One batch, manifest first: until `latest.json` names it, readers still
     // see the manifest that was good before this run.
     write_json(
-        &hub,
+        hub.as_ref(),
         cfg,
         &[
             (
@@ -803,7 +796,7 @@ fn pack_shards(
 /// that only packing has, and a manifest naming a container that is not there is
 /// exactly the hole that cost the operator a tree.
 fn rebuild_shards(
-    hub: &Hub,
+    hub: &dyn Bucket,
     cfg: &Config,
     reporter: &Reporter,
     shards: &[ShardBuild],
@@ -872,18 +865,11 @@ fn rebuild_shards(
     if jobs.is_empty() {
         return Ok(0);
     }
-    let done = xet::ingest(cfg, jobs, reporter.clone())?;
-    let now = epoch_ms();
-    let items: Vec<(String, String, i64, Option<&str>)> = done
-        .iter()
-        .map(|d| (d.key.clone(), d.xet_hash.clone(), now, None))
-        .collect();
-    hub.add_files(&items)?;
-    Ok(done.iter().map(|d| d.size).sum())
+    hub.upload(cfg, jobs, reporter)
 }
 
 /// The manifest `latest.json` points at, or `None` when there is no backup yet.
-pub fn latest_manifest(hub: &Hub) -> Result<Option<Manifest>> {
+pub fn latest_manifest(hub: &dyn Bucket) -> Result<Option<Manifest>> {
     let Some(bytes) = hub.get_bytes(&hub.latest_key())? else {
         return Ok(None);
     };
@@ -896,7 +882,7 @@ pub fn latest_manifest(hub: &Hub) -> Result<Option<Manifest>> {
 }
 
 /// One manifest by name (`20261101T053000Z`).
-pub fn fetch_manifest(hub: &Hub, name: &str) -> Result<Manifest> {
+pub fn fetch_manifest(hub: &dyn Bucket, name: &str) -> Result<Manifest> {
     let key = hub.manifest_key(name);
     let bytes = hub.get_bytes(&key)?.ok_or_else(|| {
         Error::Manifest(
@@ -928,9 +914,9 @@ fn restore_target_root(
 pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<RestoreReport> {
     let started = std::time::Instant::now();
     cfg.validate()?;
-    let hub = Hub::new(cfg)?;
+    let hub = crate::open(cfg)?;
     let reading = std::time::Instant::now();
-    let manifest = latest_manifest(&hub)?
+    let manifest = latest_manifest(hub.as_ref())?
         .ok_or_else(|| Error::Config("the bucket holds no backup yet".into()))?;
     // A legacy manifest stores paths relative to its original root. When the
     // API asks for the configured root, restore to that recorded root so an
@@ -1257,7 +1243,7 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                 let Some(piece) = next else { break };
                 let slot = &slots[piece.slot];
-                if let Some(again) = run_piece(downloader, slot, piece) {
+                if let Some(again) = run_piece(downloader.as_ref(), slot, piece) {
                     queue
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1471,7 +1457,7 @@ fn report_speed(slowest: &Mutex<(u64, String)>, label: &str, took_ms: u64) {
 /// nothing. A CDN can hand a stale or truncated body for a good key, which is
 /// why an answer that will not change (a missing or refused object) is never
 /// asked for again, and why four attempts on one file cost under two seconds.
-fn run_piece(downloader: &Resolver, slot: &Slot, piece: Piece) -> Option<Piece> {
+fn run_piece(downloader: &dyn Downloader, slot: &Slot, piece: Piece) -> Option<Piece> {
     let whole = piece.first == 0 && piece.last + 1 == slot.size;
     let range = (!whole).then_some((piece.first, piece.last));
     let expected = piece.last - piece.first + 1;
@@ -1773,7 +1759,7 @@ fn read_link_text(path: &Path) -> Option<String> {
 /// each file out of the tree again — a file that has to be re-sent is a file this
 /// run never hashed, since reuse is what made believing possible.
 fn upload_objects(
-    hub: &Hub,
+    hub: &dyn Bucket,
     cfg: &Config,
     reporter: &Reporter,
     keys: &[String],
@@ -1791,41 +1777,19 @@ fn upload_objects(
             size: want.size,
         });
     }
-    let done = xet::ingest(cfg, jobs, reporter.clone())?;
-    let now = epoch_ms();
-    let items: Vec<(String, String, i64, Option<&str>)> = done
-        .iter()
-        .map(|d| (d.key.clone(), d.xet_hash.clone(), now, None))
-        .collect();
-    hub.add_files(&items)?;
-    Ok(done.iter().map(|d| d.size).sum())
+    hub.upload(cfg, jobs, reporter)
 }
 
 /// Ingest then register small JSON objects, in the order given.
-fn write_json(hub: &Hub, cfg: &Config, items: &[(&str, Vec<u8>, Option<&str>)]) -> Result<()> {
-    let mut jobs = Vec::new();
-    let mut order: Vec<(&str, Option<&str>)> = Vec::new();
+fn write_json(
+    hub: &dyn Bucket,
+    cfg: &Config,
+    items: &[(&str, Vec<u8>, Option<&str>)],
+) -> Result<()> {
     for (key, bytes, content_type) in items {
-        let size = bytes.len() as u64;
-        jobs.push(Job {
-            key: key.to_string(),
-            source: Source::Bytes(bytes.clone()),
-            sha256: None,
-            size,
-        });
-        order.push((*key, *content_type));
+        hub.put_bytes(cfg, key, bytes, content_type.unwrap_or("application/json"))?;
     }
-    let done = xet::ingest(cfg, jobs, Reporter::default())?;
-    let hashes: HashMap<String, String> = done.into_iter().map(|d| (d.key, d.xet_hash)).collect();
-    let now = epoch_ms();
-    let mut registered = Vec::new();
-    for (key, content_type) in &order {
-        let hash = hashes
-            .get(*key)
-            .ok_or_else(|| Error::Xet(format!("{key}: the bucket did not acknowledge it")))?;
-        registered.push((key.to_string(), hash.clone(), now, *content_type));
-    }
-    hub.add_files(&registered)
+    Ok(())
 }
 
 fn count(entries: &[Entry]) -> Counts {
@@ -1855,13 +1819,6 @@ fn set_mtime(path: &Path, mtime: i64) {
     if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_times(fs::FileTimes::new().set_modified(when));
     }
-}
-
-fn epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 fn elapsed_ms(started: std::time::Instant) -> u64 {
@@ -1920,7 +1877,11 @@ mod tests {
         std::fs::write(dir.join("kept/one.txt"), b"hello").unwrap();
 
         let cfg = Config {
+            store: crate::Store::Hub,
             token: "hf_test".into(),
+            region: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
             bucket: "nobody/nowhere".into(),
             endpoint: "http://127.0.0.1:1".into(),
             root: dir.clone(),

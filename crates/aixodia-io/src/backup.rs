@@ -53,7 +53,15 @@ fn slots() -> &'static Mutex<Slots> {
 #[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
 pub(crate) struct Stored {
     #[serde(default)]
+    store: Option<String>,
+    #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    access_key: Option<String>,
+    #[serde(default)]
+    secret_key: Option<String>,
     #[serde(default)]
     bucket: Option<String>,
     #[serde(default)]
@@ -85,6 +93,10 @@ pub(crate) fn resolve(stored: Option<&str>) -> aixodia_backup::Config {
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
     let defaults = aixodia_backup::Config::default();
+    let store = match parsed.store.as_deref().map(str::trim) {
+        Some("s3") => aixodia_backup::Store::S3,
+        _ => aixodia_backup::Store::Hub,
+    };
     let token = parsed
         .token
         .filter(|value| !value.trim().is_empty())
@@ -102,9 +114,13 @@ pub(crate) fn resolve(stored: Option<&str>) -> aixodia_backup::Config {
         .map(std::path::PathBuf::from)
         .unwrap_or(defaults.root);
     aixodia_backup::Config {
+        store,
         token,
         bucket,
         endpoint,
+        region: parsed.region.unwrap_or(defaults.region),
+        access_key: parsed.access_key.unwrap_or(defaults.access_key),
+        secret_key: parsed.secret_key.unwrap_or(defaults.secret_key),
         prefix: parsed.prefix.unwrap_or(defaults.prefix),
         root,
         excludes: Vec::new(),
@@ -158,9 +174,9 @@ pub async fn api_backup_status(State(g): State<Arc<Gateway>>) -> Response {
     if persisted_raw.is_none() && ready(&config, RESTORE_RUN) {
         let lookup_config = config.clone();
         let legacy = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-            let hub = aixodia_backup::Hub::new(&lookup_config).map_err(|err| err.to_string())?;
+            let hub = aixodia_backup::open(&lookup_config).map_err(|err| err.to_string())?;
             let Some(manifest) =
-                aixodia_backup::latest_manifest(&hub).map_err(|err| err.to_string())?
+                aixodia_backup::latest_manifest(hub.as_ref()).map_err(|err| err.to_string())?
             else {
                 return Ok(None);
             };
@@ -230,6 +246,13 @@ pub async fn api_backup_status(State(g): State<Arc<Gateway>>) -> Response {
             "needs": needs(&config, BACKUP_RUN),
             "restorable": ready(&config, RESTORE_RUN),
             "needs_restore": needs(&config, RESTORE_RUN),
+            "store": match config.store {
+                aixodia_backup::Store::Hub => "hub",
+                aixodia_backup::Store::S3 => "s3",
+            },
+            "endpoint": config.endpoint,
+            "region": config.region,
+            "access_key": mask(&config.access_key),
             "bucket": config.bucket,
             "prefix": config.prefix,
             "root": config.root.display().to_string(),
@@ -274,6 +297,9 @@ pub async fn api_backup_config_put(State(g): State<Arc<Gateway>>, body: Bytes) -
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default();
     let previous_restore_identity = (
+        previous.store.clone(),
+        previous.region.clone(),
+        previous.access_key.clone(),
         previous.token.clone(),
         previous.bucket.clone(),
         previous.endpoint.clone(),
@@ -282,24 +308,12 @@ pub async fn api_backup_config_put(State(g): State<Arc<Gateway>>, body: Bytes) -
         previous.excludes.clone(),
         previous.includes.clone(),
     );
-    let merged = Stored {
-        token: incoming
-            .token
-            .filter(|value| !value.trim().is_empty())
-            .or(previous.token),
-        bucket: incoming.bucket.or(previous.bucket),
-        endpoint: incoming.endpoint.or(previous.endpoint),
-        prefix: incoming.prefix.or(previous.prefix),
-        root: incoming.root.or(previous.root),
-        excludes: incoming.excludes.or(previous.excludes),
-        includes: incoming.includes.or(previous.includes),
-        auto_enabled: incoming.auto_enabled.or(previous.auto_enabled),
-        auto_idle_secs: incoming.auto_idle_secs.or(previous.auto_idle_secs),
-        auto_cpu_threshold: incoming.auto_cpu_threshold.or(previous.auto_cpu_threshold),
-        auto_cooldown_secs: incoming.auto_cooldown_secs.or(previous.auto_cooldown_secs),
-    };
+    let merged = merge(previous, incoming);
     let restore_identity_changed = previous_restore_identity
         != (
+            merged.store.clone(),
+            merged.region.clone(),
+            merged.access_key.clone(),
             merged.token.clone(),
             merged.bucket.clone(),
             merged.endpoint.clone(),
@@ -343,6 +357,13 @@ pub async fn api_backup_config_put(State(g): State<Arc<Gateway>>, body: Bytes) -
             "needs": needs(&config, BACKUP_RUN),
             "restorable": ready(&config, RESTORE_RUN),
             "needs_restore": needs(&config, RESTORE_RUN),
+            "store": match config.store {
+                aixodia_backup::Store::Hub => "hub",
+                aixodia_backup::Store::S3 => "s3",
+            },
+            "endpoint": config.endpoint,
+            "region": config.region,
+            "access_key": mask(&config.access_key),
             "bucket": config.bucket,
             "prefix": config.prefix,
             "root": config.root.display().to_string(),
@@ -456,10 +477,61 @@ pub(crate) const RESTORE_RUN: bool = false;
 /// tree, so a missing root is a mistake in the configuration; a restore is the
 /// answer to a missing tree — refusing it because the directory is not there
 /// would be refusing to do the one job it has. The restore creates the root.
+/// A write keeps every field it omits.
+///
+/// A blank credential is the same as an omitted one: the phone shows only the
+/// tail of what it stored, so it cannot resend the value, and it must not be
+/// able to wipe it by saving the rest of the page.
+fn merge(previous: Stored, incoming: Stored) -> Stored {
+    Stored {
+        // A store is a choice, not a value to remember: an omitted field keeps
+        // the one that is stored, and switching it rewrites the identity below.
+        store: incoming.store.or(previous.store),
+        token: incoming
+            .token
+            .filter(|value| !value.trim().is_empty())
+            .or(previous.token),
+        region: incoming.region.or(previous.region),
+        access_key: incoming
+            .access_key
+            .filter(|value| !value.trim().is_empty())
+            .or(previous.access_key),
+        secret_key: incoming
+            .secret_key
+            .filter(|value| !value.trim().is_empty())
+            .or(previous.secret_key),
+        bucket: incoming.bucket.or(previous.bucket),
+        endpoint: incoming.endpoint.or(previous.endpoint),
+        prefix: incoming.prefix.or(previous.prefix),
+        root: incoming.root.or(previous.root),
+        excludes: incoming.excludes.or(previous.excludes),
+        includes: incoming.includes.or(previous.includes),
+        auto_enabled: incoming.auto_enabled.or(previous.auto_enabled),
+        auto_idle_secs: incoming.auto_idle_secs.or(previous.auto_idle_secs),
+        auto_cpu_threshold: incoming.auto_cpu_threshold.or(previous.auto_cpu_threshold),
+        auto_cooldown_secs: incoming.auto_cooldown_secs.or(previous.auto_cooldown_secs),
+    }
+}
+
 fn needs(config: &aixodia_backup::Config, for_backup: bool) -> Vec<&'static str> {
     let mut missing = Vec::new();
-    if config.token.trim().is_empty() {
-        missing.push("token");
+    match config.store {
+        aixodia_backup::Store::Hub => {
+            if config.token.trim().is_empty() {
+                missing.push("token");
+            }
+        }
+        aixodia_backup::Store::S3 => {
+            if config.access_key.trim().is_empty() || config.secret_key.trim().is_empty() {
+                missing.push("access_key");
+            }
+            if config.endpoint.trim().is_empty() {
+                missing.push("endpoint");
+            }
+            if config.region.trim().is_empty() {
+                missing.push("region");
+            }
+        }
     }
     if config.bucket.trim().is_empty() {
         missing.push("bucket");
@@ -934,19 +1006,7 @@ mod tests {
             serde_json::from_str(r#"{"token":"hf_stored","bucket":"me/bucket"}"#).unwrap();
         let incoming: Stored =
             serde_json::from_str(r#"{"bucket":"me/other","prefix":"p"}"#).unwrap();
-        let merged = Stored {
-            token: incoming.token.or(previous.token),
-            bucket: incoming.bucket.or(previous.bucket),
-            endpoint: incoming.endpoint.or(previous.endpoint),
-            prefix: incoming.prefix.or(previous.prefix),
-            root: incoming.root.or(previous.root),
-            excludes: incoming.excludes.or(previous.excludes),
-            includes: incoming.includes.or(previous.includes),
-            auto_enabled: incoming.auto_enabled.or(previous.auto_enabled),
-            auto_idle_secs: incoming.auto_idle_secs.or(previous.auto_idle_secs),
-            auto_cpu_threshold: incoming.auto_cpu_threshold.or(previous.auto_cpu_threshold),
-            auto_cooldown_secs: incoming.auto_cooldown_secs.or(previous.auto_cooldown_secs),
-        };
+        let merged = merge(previous, incoming);
         let cfg = resolve(Some(&serde_json::to_string(&merged).unwrap()));
         assert_eq!(cfg.bucket, "me/other");
         assert_eq!(cfg.prefix, "p");

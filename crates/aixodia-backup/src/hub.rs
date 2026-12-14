@@ -82,7 +82,7 @@ pub struct Hub {
 /// window the run allows. This is what stops a forty-eight-byte file from being
 /// waited on for a minute and a half — and a tree of small files is what a
 /// restore is mostly made of.
-fn object_timeout_secs(size: u64, window: u64) -> u64 {
+pub(crate) fn object_timeout_secs(size: u64, window: u64) -> u64 {
     let needed = 5 + size / 25_000;
     needed
         .max(DOWNLOAD_TIMEOUT_SECS)
@@ -527,6 +527,106 @@ pub(crate) fn temp_path(path: &Path) -> std::path::PathBuf {
         .join(format!(".{name}.aixodia-part"))
 }
 
+impl crate::Bucket for Hub {
+    fn bucket(&self) -> &str {
+        Hub::bucket(self)
+    }
+
+    fn manifests_prefix(&self) -> String {
+        Hub::manifests_prefix(self)
+    }
+
+    fn manifest_key(&self, name: &str) -> String {
+        Hub::manifest_key(self, name)
+    }
+
+    fn latest_key(&self) -> String {
+        Hub::latest_key(self)
+    }
+
+    fn list_files(&self, prefix: &str) -> Result<Vec<FileItem>> {
+        Hub::list_files(self, prefix)
+    }
+
+    fn existing_keys(&self, keys: &[String]) -> Result<Vec<String>> {
+        Hub::existing_keys(self, keys)
+    }
+
+    fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Hub::get_bytes(self, key)
+    }
+
+    fn delete_keys(&self, keys: &[String]) -> Result<()> {
+        Hub::delete_keys(self, keys)
+    }
+
+    fn downloader(&self) -> Result<Box<dyn crate::Downloader>> {
+        Ok(Box::new(Hub::downloader(self)?))
+    }
+
+    /// Xet carries the bytes and the bucket is told what they are: the two steps
+    /// the hub's own protocol needs, kept behind the one call the caller makes.
+    fn upload(
+        &self,
+        cfg: &Config,
+        jobs: Vec<crate::xet::Job>,
+        reporter: &crate::Reporter,
+    ) -> Result<u64> {
+        let done = crate::xet::ingest(cfg, jobs, reporter.clone())?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let items: Vec<(String, String, i64, Option<&str>)> = done
+            .iter()
+            .map(|done| (done.key.clone(), done.xet_hash.clone(), now, None))
+            .collect();
+        self.add_files(&items)?;
+        Ok(done.iter().map(|done| done.size).sum())
+    }
+
+    fn put_bytes(&self, cfg: &Config, key: &str, bytes: &[u8], content_type: &str) -> Result<()> {
+        let size = bytes.len() as u64;
+        let done = crate::xet::ingest(
+            cfg,
+            vec![crate::xet::Job {
+                key: key.to_string(),
+                source: crate::xet::Source::Bytes(bytes.to_vec()),
+                sha256: None,
+                size,
+            }],
+            crate::Reporter::default(),
+        )?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let items: Vec<(String, String, i64, Option<&str>)> = done
+            .iter()
+            .map(|done| {
+                (
+                    done.key.clone(),
+                    done.xet_hash.clone(),
+                    now,
+                    Some(content_type),
+                )
+            })
+            .collect();
+        if items.is_empty() {
+            return Err(Error::Xet(format!(
+                "{key}: the bucket did not acknowledge it"
+            )));
+        }
+        self.add_files(&items)
+    }
+}
+
+impl crate::Downloader for Resolver {
+    fn download_piece(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        want_bytes: u64,
+        path: &Path,
+    ) -> Result<u64> {
+        Resolver::download_piece(self, key, range, want_bytes, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,7 +674,11 @@ mod tests {
         });
 
         let cfg = Config {
+            store: crate::Store::Hub,
             token: "hf_test".into(),
+            region: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
             bucket: "nobody/nowhere".into(),
             endpoint: format!("http://{addr}"),
             root: std::path::PathBuf::from("/tmp"),
