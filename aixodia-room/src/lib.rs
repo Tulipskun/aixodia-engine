@@ -41,7 +41,6 @@ use axum::Router;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub use link::Event;
 pub use udp::DirectUdp;
 
 use hub::Hub;

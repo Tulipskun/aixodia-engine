@@ -453,28 +453,19 @@ impl Dialog {
             tracing::warn!("desktop: the install prompt could not open: {err}");
             return false;
         }
-        let mut phase = Phase::Ask;
         let started = Instant::now();
-        let mut install_child: Option<std::process::Child> = None;
+        let mut phase = Phase::Ask;
+        let mut child: Option<std::process::Child> = None;
         let mut outcome = false;
-        'wait: loop {
+        loop {
             // The installer's result is taken before any socket wait, so
             // a socket failure at the very moment it exits cannot lose a
             // successful install (and the browser launch that follows).
             if phase == Phase::Installing {
-                let done = match install_child.as_mut() {
-                    Some(child) => match child.try_wait() {
-                        Ok(Some(status)) => Some(status.success()),
-                        Ok(None) => None,
-                        Err(_) => Some(false),
-                    },
-                    None => Some(false),
-                };
-                if let Some(ok) = done {
+                if let Some(ok) = installer_finished(&mut child) {
                     outcome = ok;
-                    install_child = None;
                     if ok {
-                        break 'wait;
+                        break;
                     }
                     phase = Phase::Failed;
                     self.dirty = true;
@@ -483,103 +474,29 @@ impl Dialog {
             if self.dirty {
                 if let Err(err) = self.redraw(phase, started) {
                     tracing::warn!("desktop: the install prompt could not draw: {err}");
-                    break 'wait;
+                    break;
                 }
             }
-            let messages = match self.poll(Duration::from_millis(100)) {
-                Ok(messages) => messages,
+            let input = match self.take_input(phase) {
+                Ok(input) => input,
                 Err(err) => {
                     tracing::warn!("desktop: the install prompt stopped listening: {err}");
-                    break 'wait;
+                    break;
                 }
             };
-            if install_child.is_some() && messages.is_empty() {
-                // The installer is running; fall through to the completion
-                // check below without busy-spinning on an empty poll.
-            }
-            let mut clicked: Option<Btn> = None;
-            let mut escape = false;
-            for message in &messages {
-                if message.object == self.buffer_id && message.opcode == 0 {
-                    self.buffer_released = true;
-                    self.dirty = true;
-                    continue;
-                }
-                if message.object == self.wm_base && message.opcode == 0 {
-                    let _ = self.handle_prelude(message);
-                    continue;
-                }
-                if message.object == self.xdg_surface && message.opcode == 0 {
-                    let mut args = Args::new(&message.body);
-                    let serial = args.uint();
-                    let _ = self.send(Writer::new(self.xdg_surface, 4).uint(serial).finish());
-                    self.dirty = true;
-                    continue;
-                }
-                if message.object == self.toplevel && message.opcode == 1 {
-                    break 'wait;
-                }
-                if message.object == self.pointer && message.opcode == 2 {
-                    let mut args = Args::new(&message.body);
-                    let _time = args.uint();
-                    let x = args.fixed();
-                    let y = args.fixed();
-                    self.pointer_pos = (x, y);
-                    let hit = hit_button(x, y, phase);
-                    if hit != self.hover {
-                        self.hover = hit;
-                        self.dirty = true;
-                    }
-                } else if message.object == self.pointer && message.opcode == 0 {
-                    let mut args = Args::new(&message.body);
-                    let _serial = args.uint();
-                    let _surface = args.object();
-                    let x = args.fixed();
-                    let y = args.fixed();
-                    self.pointer_pos = (x, y);
-                    let hit = hit_button(x, y, phase);
-                    if hit != self.hover {
-                        self.hover = hit;
-                        self.dirty = true;
-                    }
-                } else if message.object == self.pointer && message.opcode == 3 {
-                    let mut args = Args::new(&message.body);
-                    let _serial = args.uint();
-                    let _time = args.uint();
-                    let button = args.uint();
-                    let state = args.uint();
-                    if button == 0x110 && state == 1 {
-                        clicked = hit_button(self.pointer_pos.0, self.pointer_pos.1, phase);
-                    }
-                } else if message.object == self.keyboard && message.opcode == 3 {
-                    let mut args = Args::new(&message.body);
-                    let _serial = args.uint();
-                    let _time = args.uint();
-                    let key = args.uint();
-                    let state = args.uint();
-                    if state == 1 {
-                        if key == 9 {
-                            escape = true;
-                        } else if key == 36 || key == 104 {
-                            clicked = Some(match phase {
-                                Phase::Ask => Btn::Install,
-                                Phase::Failed => Btn::Cancel,
-                                Phase::Installing => Btn::Cancel,
-                            });
-                        }
-                    }
-                }
+            if input.closed {
+                break;
             }
             match phase {
                 Phase::Ask => {
-                    if escape || clicked == Some(Btn::Cancel) {
-                        break 'wait;
+                    if input.escape || input.clicked == Some(Btn::Cancel) {
+                        break;
                     }
-                    if clicked == Some(Btn::Install) {
+                    if input.clicked == Some(Btn::Install) {
                         phase = Phase::Installing;
                         self.dirty = true;
-                        install_child = spawn_install(runtime_dir);
-                        if install_child.is_none() {
+                        child = spawn_install(runtime_dir);
+                        if child.is_none() {
                             phase = Phase::Failed;
                         }
                     }
@@ -587,8 +504,11 @@ impl Dialog {
                 // Checked at the top of the loop, before the socket wait.
                 Phase::Installing => {}
                 Phase::Failed => {
-                    if escape || clicked == Some(Btn::Cancel) || clicked == Some(Btn::Install) {
-                        break 'wait;
+                    if input.escape
+                        || input.clicked == Some(Btn::Cancel)
+                        || input.clicked == Some(Btn::Install)
+                    {
+                        break;
                     }
                 }
             }
@@ -597,11 +517,109 @@ impl Dialog {
         // its result still decides: wait for it on this dedicated thread
         // rather than dropping the child and reporting a failure for an
         // install that went on to succeed (leaving a zombie behind).
-        if let Some(mut child) = install_child.take() {
+        if let Some(mut child) = child.take() {
             outcome = matches!(child.wait(), Ok(status) if status.success());
         }
         self.close();
         outcome
+    }
+
+    /// Read one batch of window messages and report what they asked for.
+    ///
+    /// Drawing is not done from here: the caller redraws at the top of its
+    /// loop, so a message that only moves the pointer does not paint a frame
+    /// per event.
+    fn take_input(&mut self, phase: Phase) -> io::Result<Input> {
+        let messages = self.poll(Duration::from_millis(100))?;
+        let mut input = Input::default();
+        for message in &messages {
+            self.apply(message, phase, &mut input);
+        }
+        Ok(input)
+    }
+
+    /// One window message: frame callbacks, pointer movement, a click, a key.
+    fn apply(&mut self, message: &Event, phase: Phase, input: &mut Input) {
+        if message.object == self.buffer_id && message.opcode == 0 {
+            self.buffer_released = true;
+            self.dirty = true;
+            return;
+        }
+        if message.object == self.wm_base && message.opcode == 0 {
+            let _ = self.handle_prelude(message);
+            return;
+        }
+        if message.object == self.xdg_surface && message.opcode == 0 {
+            let mut args = Args::new(&message.body);
+            let serial = args.uint();
+            let _ = self.send(Writer::new(self.xdg_surface, 4).uint(serial).finish());
+            self.dirty = true;
+            return;
+        }
+        if message.object == self.toplevel && message.opcode == 1 {
+            input.closed = true;
+            return;
+        }
+        if message.object == self.pointer && (message.opcode == 2 || message.opcode == 0) {
+            let mut args = Args::new(&message.body);
+            let _serial = args.uint();
+            let _arg = args.uint();
+            let x = args.fixed();
+            let y = args.fixed();
+            self.pointer_pos = (x, y);
+            let hit = hit_button(x, y, phase);
+            if hit != self.hover {
+                self.hover = hit;
+                self.dirty = true;
+            }
+        } else if message.object == self.pointer && message.opcode == 3 {
+            let mut args = Args::new(&message.body);
+            let _serial = args.uint();
+            let _time = args.uint();
+            let button = args.uint();
+            let state = args.uint();
+            if button == 0x110 && state == 1 {
+                input.clicked = hit_button(self.pointer_pos.0, self.pointer_pos.1, phase);
+            }
+        } else if message.object == self.keyboard && message.opcode == 3 {
+            let mut args = Args::new(&message.body);
+            let _serial = args.uint();
+            let _time = args.uint();
+            let key = args.uint();
+            let state = args.uint();
+            if state == 1 {
+                if key == 9 {
+                    input.escape = true;
+                } else if key == 36 || key == 104 {
+                    input.clicked = Some(match phase {
+                        Phase::Ask => Btn::Install,
+                        Phase::Failed => Btn::Cancel,
+                        Phase::Installing => Btn::Cancel,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// What a batch of window messages asked the dialog to do.
+#[derive(Default)]
+struct Input {
+    clicked: Option<Btn>,
+    escape: bool,
+    /// The window manager closed the window.
+    closed: bool,
+}
+
+/// The installer's result, if it has one. `None` means it is still running.
+fn installer_finished(child: &mut Option<std::process::Child>) -> Option<bool> {
+    match child.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(Some(status)) => Some(status.success()),
+            Ok(None) => None,
+            Err(_) => Some(false),
+        },
+        None => Some(false),
     }
 }
 

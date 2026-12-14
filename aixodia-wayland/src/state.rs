@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::keymap;
 use crate::protocol::{Args, Writer};
 use crate::server::{Client, Interface, GLOBALS};
-use crate::shm::{Buffer, Pool, ARGB8888, XRGB8888};
+use crate::shm::{Buffer, Pool, Target, ARGB8888, XRGB8888};
 
 /// A window as the compositor knows it: one toplevel surface that has been
 /// committed with a buffer, and where it sits.
@@ -385,6 +385,13 @@ impl State {
         Ok(handled)
     }
 
+    /// Routes one request to the interface that owns it.
+    ///
+    /// A Wayland request is an `(object, opcode)` pair, and the object decides
+    /// which request table the opcode is read against. One flat match over both
+    /// said that in 380 lines and put every interface within reach of every
+    /// other; one method per interface keeps a request next to the state it
+    /// changes.
     fn dispatch(
         &mut self,
         index: usize,
@@ -401,6 +408,62 @@ impl State {
                 ))
             }
         };
+        match interface {
+            Interface::Display => self.display_request(index, interface, object, opcode, body),
+            Interface::Registry => self.registry_request(index, interface, object, opcode, body),
+            Interface::Compositor => {
+                self.compositor_request(index, interface, object, opcode, body)
+            }
+            Interface::Shm | Interface::ShmPool => {
+                self.shm_request(index, interface, object, opcode, body)
+            }
+            Interface::Surface => self.surface_request(index, object, opcode, body),
+            Interface::Seat | Interface::Pointer => {
+                self.seat_request(index, interface, object, opcode, body)
+            }
+            Interface::XdgWmBase => self.xdg_request(index, interface, object, opcode, body),
+            Interface::XdgSurface => {
+                self.xdg_surface_request(index, interface, object, opcode, body)
+            }
+            Interface::XdgPopup => self.popup_request(index, interface, object, opcode, body),
+            Interface::Positioner => {
+                self.positioner_request(index, interface, object, opcode, body)
+            }
+            Interface::Subcompositor | Interface::Subsurface => {
+                self.subsurface_request(index, interface, object, opcode, body)
+            }
+            Interface::XdgToplevel => self.toplevel_request(index, interface, object, opcode, body),
+            Interface::TextInputManager | Interface::TextInput => {
+                self.text_input_request(index, interface, object, opcode, body)
+            }
+            Interface::DataDeviceManager | Interface::DataDevice | Interface::DataSource => {
+                self.data_request(index, interface, object, opcode, body)
+            }
+            Interface::Callback => self.callback_request(index, interface, object, opcode, body),
+            Interface::Buffer | Interface::Region => {
+                self.destroy_request(index, interface, object, opcode, body)
+            }
+            other => self.ignored(other, opcode),
+        }
+    }
+
+    /// A request this compositor has nothing to do with: a region's shape, a
+    /// data source's offers, a keyboard release. Not its business, or answered
+    /// when the object was created.
+    fn ignored(&self, interface: Interface, opcode: u16) -> std::io::Result<()> {
+        tracing::trace!("wayland: {} request {opcode} ignored", interface.name());
+        Ok(())
+    }
+
+    /// `wl_display`: the sync pair every client starts with.
+    fn display_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        _object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
         match (interface, opcode) {
             (Interface::Display, 0) => {
                 let callback = Args::new(body).new_id();
@@ -420,6 +483,21 @@ impl State {
                     self.send(index, event)?;
                 }
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `wl_registry`: one request, the bind that makes an object.
+    fn registry_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        _object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::Registry, 0) => {
                 let mut args = Args::new(body);
                 let name = args.uint();
@@ -428,6 +506,21 @@ impl State {
                 let id = args.new_id();
                 self.bind(index, name, &interface, version, id)?;
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `wl_compositor`: two factories, a surface and a region.
+    fn compositor_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        _object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::Compositor, 0) => {
                 let surface = Args::new(body).new_id();
                 self.insert(index, surface, Object::Surface(Surface::default()));
@@ -436,6 +529,21 @@ impl State {
                 let region = Args::new(body).new_id();
                 self.insert(index, region, Object::Region);
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `wl_shm` and `wl_shm_pool`: the memory a client draws into.
+    fn shm_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::Shm, 0) => {
                 let mut args = Args::new(body);
                 let pool = args.new_id();
@@ -498,10 +606,21 @@ impl State {
                     self.insert(index, id, Object::Buffer(buffer));
                 }
             }
-            (Interface::Surface, opcode) => self.surface_request(index, object, opcode, body)?,
-            // set_cursor(serial, surface, hotspot_x, hotspot_y): the client is
-            // telling us what to draw, as a surface of its own. A null surface
-            // means it has nothing to say and the caller's own pointer stands.
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `wl_seat` and `wl_pointer`: input objects and the cursor.
+    fn seat_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        _object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::Pointer, 0) => {
                 let mut args = Args::new(body);
                 let _serial = args.uint();
@@ -519,7 +638,6 @@ impl State {
                     })
                 };
             }
-            // release(): the pointer object is going away; its cursor with it.
             (Interface::Pointer, 1) => {
                 self.pointer.cursor = None;
             }
@@ -556,6 +674,21 @@ impl State {
                 let touch = Args::new(body).new_id();
                 self.insert(index, touch, Object::Touch);
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `xdg_wm_base`: the two factories for a shell object.
+    fn xdg_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        _object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::XdgWmBase, 2) => {
                 let mut args = Args::new(body);
                 let xdg_surface = args.new_id();
@@ -575,6 +708,21 @@ impl State {
                 let positioner = Args::new(body).new_id();
                 self.insert(index, positioner, Object::Positioner(Positioner::default()));
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `xdg_surface`: one window, from its first configure to its destroy.
+    fn xdg_surface_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::XdgSurface, 1) => {
                 let toplevel = Args::new(body).new_id();
                 self.insert(
@@ -619,85 +767,6 @@ impl State {
                     mapped: false,
                 });
             }
-            (Interface::Positioner, opcode) => {
-                let mut args = Args::new(body);
-                let mut asked = match self.clients[index].objects.get(&object) {
-                    Some(Object::Positioner(positioner)) => *positioner,
-                    _ => Positioner::default(),
-                };
-                match opcode {
-                    // set_size
-                    1 => asked.size = (args.int(), args.int()),
-                    // set_anchor_rect
-                    2 => {
-                        asked.anchor = (args.int(), args.int(), args.int(), args.int());
-                    }
-                    // set_offset
-                    6 => asked.offset = (args.int(), args.int()),
-                    // destroy, and the anchor/gravity/constraint words: read, not
-                    // remembered, since one screen has no edge to slide away from.
-                    0 => {
-                        self.clients[index].objects.remove(&object);
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                self.clients[index]
-                    .objects
-                    .insert(object, Object::Positioner(asked));
-            }
-            (Interface::XdgPopup, 0) => {
-                self.clients[index].objects.remove(&object);
-                self.popups.retain(|popup| popup.object != object);
-                if self.pointer.grab == Some(object) {
-                    self.pointer.grab = None;
-                }
-                self.dirty = true;
-            }
-            // grab(serial): the popup takes an explicit grab until the user
-            // dismisses it. A compositor that ignores this leaves a browser's
-            // omnibox dropdown believing it still owns the input, and the next
-            // keystroke is typed into a state that never settled.
-            (Interface::XdgPopup, 1) => {
-                self.pointer.grab = Some(object);
-            }
-            // wl_subcompositor: get_subsurface(id, surface, parent). Chrome
-            // uses these for its bubbles and for the browser's own overlay
-            // planes. The child keeps the parent's geometry and is drawn above
-            // it; the compositor needs no other state to keep the client alive.
-            (Interface::Subcompositor, 0) => {
-                self.clients[index].objects.remove(&object);
-            }
-            (Interface::Subcompositor, 1) => {
-                let mut args = Args::new(body);
-                let subsurface = args.new_id();
-                let surface = args.object();
-                let parent = args.object();
-                self.insert(index, subsurface, Object::Subsurface { surface, parent });
-            }
-            (Interface::Subsurface, 0) => {
-                self.clients[index].objects.remove(&object);
-            }
-            // set_position, place_above/below, set_sync/desync: stacking hints.
-            // The composer already draws every committed surface above its
-            // parent in commit order, which is the visible result of them.
-            (Interface::Subsurface, 1..=5) => {}
-            // Destroys. A table that keeps what the client has thrown away starts
-            // sending events about objects that no longer exist, and the first
-            // thing that does is a buffer release for a buffer the client already
-            // destroyed. Measured against a real browser, that was the last thing
-            // it was told before it died.
-            (Interface::Buffer, 0) | (Interface::Region, 0) => {
-                self.clients[index].objects.remove(&object);
-            }
-            (Interface::Callback, 0) => {
-                self.clients[index].objects.remove(&object);
-                for held in self.clients[index].objects.values_mut() {
-                    if let Object::Surface(surface) = held {
-                        surface.frame_callbacks.retain(|id| *id != object);
-                    }
-                }
-            }
             (Interface::XdgSurface, 3) => {
                 // set_window_geometry: the visible window's bounds, in surface
                 // coordinates, the client's shadow margin excluded. Chrome
@@ -726,6 +795,118 @@ impl State {
             (Interface::XdgSurface, 0) => {
                 self.clients[index].objects.remove(&object);
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `xdg_popup`: a menu that takes the input while it is up.
+    fn popup_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        _body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
+            (Interface::XdgPopup, 0) => {
+                self.clients[index].objects.remove(&object);
+                self.popups.retain(|popup| popup.object != object);
+                if self.pointer.grab == Some(object) {
+                    self.pointer.grab = None;
+                }
+                self.dirty = true;
+            }
+            (Interface::XdgPopup, 1) => {
+                self.pointer.grab = Some(object);
+            }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `xdg_positioner`: where a popup asked to be placed.
+    fn positioner_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
+            (Interface::Positioner, opcode) => {
+                let mut args = Args::new(body);
+                let mut asked = match self.clients[index].objects.get(&object) {
+                    Some(Object::Positioner(positioner)) => *positioner,
+                    _ => Positioner::default(),
+                };
+                match opcode {
+                    // set_size
+                    1 => asked.size = (args.int(), args.int()),
+                    // set_anchor_rect
+                    2 => {
+                        asked.anchor = (args.int(), args.int(), args.int(), args.int());
+                    }
+                    // set_offset
+                    6 => asked.offset = (args.int(), args.int()),
+                    // destroy, and the anchor/gravity/constraint words: read, not
+                    // remembered, since one screen has no edge to slide away from.
+                    0 => {
+                        self.clients[index].objects.remove(&object);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                self.clients[index]
+                    .objects
+                    .insert(object, Object::Positioner(asked));
+            }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `wl_subcompositor` and `wl_subsurface`: a surface inside another.
+    fn subsurface_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
+            (Interface::Subcompositor, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            (Interface::Subcompositor, 1) => {
+                let mut args = Args::new(body);
+                let subsurface = args.new_id();
+                let surface = args.object();
+                let parent = args.object();
+                self.insert(index, subsurface, Object::Subsurface { surface, parent });
+            }
+            (Interface::Subsurface, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            (Interface::Subsurface, 1..=5) => {}
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `xdg_toplevel`: the title and app id a window reports.
+    fn toplevel_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::XdgToplevel, 2) => {
                 let title = Args::new(body).string().unwrap_or_default();
                 if let Some(window) = self.toplevel_window(index, object) {
@@ -751,10 +932,21 @@ impl State {
             (Interface::XdgToplevel, 0) => {
                 self.clients[index].objects.remove(&object);
             }
-            // get_text_input: the manager's only request besides its own destroy,
-            // and it is the second one on the wire. Measured: guessing it at
-            // opcode 0 left the client asking for an object that never existed,
-            // and this compositor dropped it for asking.
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `zwp_text_input_manager_v3` and `zwp_text_input_v3`: the on-screen keyboard sl contract.
+    fn text_input_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::TextInputManager, 1) => {
                 let text_input = Args::new(body).new_id();
                 self.insert(
@@ -791,6 +983,21 @@ impl State {
                     _ => {}
                 }
             }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// `wl_data_device_manager`, `wl_data_device` and the drag it starts.
+    fn data_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
             (Interface::DataDeviceManager, 0) => {
                 let source = Args::new(body).new_id();
                 if let Some(Object::DataDeviceManager(version)) =
@@ -816,16 +1023,51 @@ impl State {
                 self.delete_id(index, object)?;
             }
             (Interface::DataDevice, 2) => self.delete_id(index, object)?,
-            // Everything else — a region's shape, a data source's offers, a
-            // keyboard release — is either not this compositor's business or was
-            // answered when the object was created.
-            (interface, opcode) => {
-                tracing::trace!("wayland: {} request {opcode} ignored", interface.name());
-            }
+            _ => self.ignored(interface, opcode)?,
         }
         Ok(())
     }
 
+    /// `wl_callback`: the client is done waiting, and the id is gone.
+    fn callback_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        _body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
+            (Interface::Callback, 0) => {
+                self.clients[index].objects.remove(&object);
+                for held in self.clients[index].objects.values_mut() {
+                    if let Object::Surface(surface) = held {
+                        surface.frame_callbacks.retain(|id| *id != object);
+                    }
+                }
+            }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
+
+    /// The destroys: what a client has thrown away is forgotten.
+    fn destroy_request(
+        &mut self,
+        index: usize,
+        interface: Interface,
+        object: u32,
+        opcode: u16,
+        _body: &[u8],
+    ) -> std::io::Result<()> {
+        match (interface, opcode) {
+            (Interface::Buffer, 0) | (Interface::Region, 0) => {
+                self.clients[index].objects.remove(&object);
+            }
+            _ => self.ignored(interface, opcode)?,
+        }
+        Ok(())
+    }
     fn start_drag(&mut self, index: usize, body: &[u8]) {
         let mut args = Args::new(body);
         let source = args.object();
@@ -1646,12 +1888,11 @@ impl State {
             let (margin_x, margin_y) = window.surface_margin();
             // The buffer sits where the client asked: its own offset from the
             // attach, plus the shadow margin the geometry excludes.
+            let mut target = Target::new(&mut self.frame, self.width, self.height);
             buffer.blit(
                 pool,
                 None,
-                &mut self.frame,
-                self.width,
-                self.height,
+                &mut target,
                 window.x - margin_x + surface.attach.0,
                 window.y - margin_y + surface.attach.1,
             );
@@ -1676,15 +1917,8 @@ impl State {
             let Some(Object::ShmPool(pool)) = client.objects.get(&buffer.pool) else {
                 continue;
             };
-            buffer.blit(
-                pool,
-                None,
-                &mut self.frame,
-                self.width,
-                self.height,
-                popup.x,
-                popup.y,
-            );
+            let mut target = Target::new(&mut self.frame, self.width, self.height);
+            buffer.blit(pool, None, &mut target, popup.x, popup.y);
         }
         let titles: Vec<&str> = self
             .windows
@@ -1894,78 +2128,112 @@ impl State {
     /// window's close button had been, and the desktop's tile was in the middle of
     /// the screen right under it.
     pub fn pointer_button(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
-        // A press outside the popup that holds the grab dismisses it, before
-        // anything else sees the click. The protocol's rule and the browser's
-        // way of closing its address-bar suggestions.
-        if pressed {
-            let inside = self.pointer.grab.is_some_and(|grab| {
-                self.popups.iter().any(|popup| {
-                    popup.object == grab
-                        && popup.mapped
-                        && self.pointer.x >= popup.x as f64
-                        && self.pointer.y >= popup.y as f64
-                        && self.pointer.x < (popup.x + popup.width as i32) as f64
-                        && self.pointer.y < (popup.y + popup.height as i32) as f64
-                })
-            });
-            if !inside {
-                self.dismiss_grab()?;
-            }
-        }
-        // The right button on the desktop's own pixels opens its menu. On a window it
-        // belongs to the window, which is what a context menu inside a page is.
-        // The bar's empty room is the desktop too, so the menu is reachable while a
-        // window fills the screen — which is when "close that window" is wanted.
-        let empty_desktop = self.window_at(self.pointer.x, self.pointer.y).is_none()
-            || crate::desktop::on_bar(self.pointer.y, self.width, self.height);
-        if button == 0x111 && pressed && empty_desktop {
-            let titles: Vec<&str> = self
-                .windows
-                .iter()
-                .map(|window| window.title.as_str())
-                .collect();
-            let entries = crate::desktop::menu_entries(&titles);
-            let rect = crate::desktop::menu_rect(
-                self.pointer.x as i32,
-                self.pointer.y as i32,
-                self.width,
-                self.height,
-                entries.len(),
-            );
-            tracing::info!(
-                "desktop: menu opened at {},{} with {} entries",
-                rect.x,
-                rect.y,
-                entries.len()
-            );
-            self.menu = Some((rect, entries));
-            self.dirty = true;
+        self.dismiss_grab_outside(pressed)?;
+        if self.open_desktop_menu(button, pressed)? {
             return Ok(());
         }
-        // Only a press reads the menu. Taking it in an expression that also runs on
-        // a release is a menu that closes the moment the button comes up: measured as
-        // a menu that opened and then answered nothing.
-        if pressed {
-            if let Some((rect, entries)) = self.menu.take() {
-                // A click with the menu open picks an entry or dismisses the menu, and
-                // never falls through to what is under it.
-                let picked =
-                    crate::desktop::menu_at(rect, self.pointer.x, self.pointer.y, entries.len());
-                self.dirty = true;
-                if let Some(index) = picked {
-                    tracing::info!("desktop: menu entry {:?} picked", entries[index].1);
-                    match entries[index].1 {
-                        crate::desktop::Entry::Open(app) => {
-                            if let Some(launcher) = self.launcher.as_ref() {
-                                let _ = launcher.send(app);
-                            }
-                        }
-                        crate::desktop::Entry::Close(window) => self.close_window(window)?,
+        if self.take_menu_click(pressed)? {
+            return Ok(());
+        }
+        if self.click_desktop_tile(pressed)? {
+            return Ok(());
+        }
+        self.send_button_to_client(button, pressed)
+    }
+
+    /// A press outside the popup that holds the grab dismisses it, before
+    /// anything else sees the click. The protocol's rule and the browser's way
+    /// of closing its address-bar suggestions.
+    fn dismiss_grab_outside(&mut self, pressed: bool) -> std::io::Result<()> {
+        if !pressed {
+            return Ok(());
+        }
+        let inside = self.pointer.grab.is_some_and(|grab| {
+            self.popups.iter().any(|popup| {
+                popup.object == grab
+                    && popup.mapped
+                    && self.pointer.x >= popup.x as f64
+                    && self.pointer.y >= popup.y as f64
+                    && self.pointer.x < (popup.x + popup.width as i32) as f64
+                    && self.pointer.y < (popup.y + popup.height as i32) as f64
+            })
+        });
+        if inside {
+            return Ok(());
+        }
+        self.dismiss_grab()
+    }
+
+    /// The right button on the desktop's own pixels opens its menu. On a window
+    /// it belongs to the window, which is what a context menu inside a page is.
+    /// The bar's empty room is the desktop too, so the menu is reachable while a
+    /// window fills the screen — which is when "close that window" is wanted.
+    ///
+    /// Returns whether the press was the menu's.
+    fn open_desktop_menu(&mut self, button: u32, pressed: bool) -> std::io::Result<bool> {
+        let empty_desktop = self.window_at(self.pointer.x, self.pointer.y).is_none()
+            || crate::desktop::on_bar(self.pointer.y, self.width, self.height);
+        if button != 0x111 || !pressed || !empty_desktop {
+            return Ok(false);
+        }
+        let titles: Vec<&str> = self
+            .windows
+            .iter()
+            .map(|window| window.title.as_str())
+            .collect();
+        let entries = crate::desktop::menu_entries(&titles);
+        let rect = crate::desktop::menu_rect(
+            self.pointer.x as i32,
+            self.pointer.y as i32,
+            self.width,
+            self.height,
+            entries.len(),
+        );
+        tracing::info!(
+            "desktop: menu opened at {},{} with {} entries",
+            rect.x,
+            rect.y,
+            entries.len()
+        );
+        self.menu = Some((rect, entries));
+        self.dirty = true;
+        Ok(true)
+    }
+
+    /// A click with the menu open picks an entry or dismisses the menu, and
+    /// never falls through to what is under it.
+    ///
+    /// Only a press reads the menu. Taking it in an expression that also runs on
+    /// a release is a menu that closes the moment the button comes up: measured
+    /// as a menu that opened and then answered nothing.
+    fn take_menu_click(&mut self, pressed: bool) -> std::io::Result<bool> {
+        if !pressed {
+            return Ok(false);
+        }
+        let Some((rect, entries)) = self.menu.take() else {
+            return Ok(false);
+        };
+        let picked = crate::desktop::menu_at(rect, self.pointer.x, self.pointer.y, entries.len());
+        self.dirty = true;
+        if let Some(index) = picked {
+            tracing::info!("desktop: menu entry {:?} picked", entries[index].1);
+            match entries[index].1 {
+                crate::desktop::Entry::Open(app) => {
+                    if let Some(launcher) = self.launcher.as_ref() {
+                        let _ = launcher.send(app);
                     }
                 }
-                return Ok(());
+                crate::desktop::Entry::Close(window) => self.close_window(window)?,
             }
         }
+        Ok(true)
+    }
+
+    /// The bar's tasks and the desktop's own tiles: a press starts one, and the
+    /// release is a click only where the press was.
+    ///
+    /// Returns whether the click belonged to the desktop rather than a window.
+    fn click_desktop_tile(&mut self, pressed: bool) -> std::io::Result<bool> {
         if pressed {
             if let Some(task) = crate::desktop::bar_at(
                 self.pointer.x,
@@ -1982,28 +2250,33 @@ impl State {
                     }
                     crate::desktop::Task::Raise(window) => self.raise_window(window)?,
                 }
-                return Ok(());
+                return Ok(true);
             }
             if let Some(app) =
                 crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
             {
                 self.pressed_app = Some(app);
-                return Ok(());
+                return Ok(true);
             }
-        } else if let Some(app) = self.pressed_app.take() {
-            // The release is a click only where the press was.
-            if crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
-                == Some(app)
-            {
-                if let Some(launcher) = self.launcher.as_ref() {
-                    let _ = launcher.send(app);
-                }
-            }
-            return Ok(());
+            return Ok(false);
         }
-        // An implicit grab starts on the first press, on whichever surface the
-        // pointer was over. The button event, every motion until release and the
-        // release itself all belong to that one surface.
+        let Some(app) = self.pressed_app.take() else {
+            return Ok(false);
+        };
+        if crate::desktop::app_at(self.pointer.x, self.pointer.y, self.width, self.height)
+            == Some(app)
+        {
+            if let Some(launcher) = self.launcher.as_ref() {
+                let _ = launcher.send(app);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The button event itself, sent to whichever surface the pointer is
+    /// grabbed on. The grab starts on the first press; every motion until
+    /// release and the release itself belong to that one surface.
+    fn send_button_to_client(&mut self, button: u32, pressed: bool) -> std::io::Result<()> {
         let first_press = pressed && self.pointer.buttons_down == 0;
         let (client, _) = if pressed {
             let target = self

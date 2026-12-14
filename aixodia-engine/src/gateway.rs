@@ -431,6 +431,61 @@ async fn start_tunnel(
     mode: &Mode,
     cancel: CancellationToken,
 ) -> anyhow::Result<Tunnel> {
+    let (mut command, expected) = tunnel_command(path, mode)?;
+    let mut child = command
+        .spawn()
+        .map_err(|err| anyhow!("cannot run {}: {err}", path.display()))?;
+    let pid = child.id();
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("cloudflared: no stderr pipe"))?;
+
+    let (ready_tx, ready_rx) = oneshot::channel::<String>();
+    let (metrics_tx, metrics_rx) = watch::channel::<Option<u16>>(None);
+    tokio::spawn(read_stderr(stderr, expected, ready_tx, metrics_tx));
+
+    let (done_tx, done_rx) = watch::channel(false);
+    let (kill_tx, kill_rx) = watch::channel(false);
+    tokio::spawn(await_exit(child, kill_rx, done_tx));
+
+    let mut done_wait = done_rx.clone();
+    let url = tokio::select! {
+        biased;
+        ready = ready_rx => ready.ok(),
+        _ = done_wait.changed() => None,
+        _ = tokio::time::sleep(READY_TIMEOUT) => {
+            let _ = kill_tx.send(true);
+            return Err(anyhow!("timed out waiting for the tunnel to register"));
+        }
+        _ = cancel.cancelled() => {
+            let _ = kill_tx.send(true);
+            return Err(anyhow!("cloudflared was cancelled"));
+        }
+    };
+    let Some(url) = url else {
+        let _ = kill_tx.send(true);
+        return Err(anyhow!(
+            "cloudflared exited before the tunnel registered; is cloudflared installed?"
+        ));
+    };
+
+    Ok(Tunnel {
+        url,
+        pid,
+        metrics: metrics_rx,
+        done: done_rx,
+        kill: kill_tx,
+    })
+}
+
+/// The cloudflared invocation for a mode, and the address it should be trusted
+/// for: a named tunnel's hostname is configured, a quick one's is generated and
+/// has to be read back off stderr.
+fn tunnel_command(
+    path: &Path,
+    mode: &Mode,
+) -> anyhow::Result<(tokio::process::Command, Option<String>)> {
     let mut command = tokio::process::Command::new(path);
     command
         .stdout(std::process::Stdio::null())
@@ -468,87 +523,57 @@ async fn start_tunnel(
             Some(format!("https://{hostname}"))
         }
     };
+    Ok((command, expected))
+}
 
-    let mut child = command
-        .spawn()
-        .map_err(|err| anyhow!("cannot run {}: {err}", path.display()))?;
-    let pid = child.id();
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("cloudflared: no stderr pipe"))?;
-
-    let (ready_tx, ready_rx) = oneshot::channel::<String>();
-    let (metrics_tx, metrics_rx) = watch::channel::<Option<u16>>(None);
-    tokio::spawn(async move {
-        let mut lines = BufReader::with_capacity(64 * 1024, stderr).lines();
-        let mut printed: Option<String> = None;
-        let mut ready_tx = Some(ready_tx);
-        while let Ok(Some(line)) = lines.next_line().await {
-            if printed.is_none() {
-                printed = quick_url(&line);
-            }
-            if let Some(port) = metrics_port(&line) {
-                let _ = metrics_tx.send(Some(port));
-            }
-            if !line.contains(REGISTERED_LINE) {
-                continue;
-            }
-            let url = match &printed {
-                // A named tunnel's address is configured, not printed; a quick
-                // tunnel's address is the one cloudflared just generated.
-                Some(_) if expected.is_none() => printed.clone(),
-                _ => expected.clone(),
-            };
-            if let (Some(url), Some(tx)) = (url, ready_tx.take()) {
-                let _ = tx.send(url);
-            }
+/// Watches cloudflared's stderr for as long as it runs: the address it
+/// generated, the metrics port, and the line that says the edge is registered.
+async fn read_stderr(
+    stderr: tokio::process::ChildStderr,
+    expected: Option<String>,
+    ready: oneshot::Sender<String>,
+    metrics: watch::Sender<Option<u16>>,
+) {
+    let mut lines = BufReader::with_capacity(64 * 1024, stderr).lines();
+    let mut printed: Option<String> = None;
+    let mut ready = Some(ready);
+    while let Ok(Some(line)) = lines.next_line().await {
+        if printed.is_none() {
+            printed = quick_url(&line);
         }
-    });
-
-    let (done_tx, done_rx) = watch::channel(false);
-    let (kill_tx, mut kill_rx) = watch::channel(false);
-    let done_task = done_tx.clone();
-    tokio::spawn(async move {
-        let mut child = child;
-        tokio::select! {
-            _ = child.wait() => {}
-            _ = kill_rx.changed() => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
+        if let Some(port) = metrics_port(&line) {
+            let _ = metrics.send(Some(port));
         }
-        let _ = done_task.send(true);
-    });
-
-    let mut done_wait = done_rx.clone();
-    let url = tokio::select! {
-        biased;
-        ready = ready_rx => ready.ok(),
-        _ = done_wait.changed() => None,
-        _ = tokio::time::sleep(READY_TIMEOUT) => {
-            let _ = kill_tx.send(true);
-            return Err(anyhow!("timed out waiting for the tunnel to register"));
+        if !line.contains(REGISTERED_LINE) {
+            continue;
         }
-        _ = cancel.cancelled() => {
-            let _ = kill_tx.send(true);
-            return Err(anyhow!("cloudflared was cancelled"));
+        let url = match &printed {
+            // A named tunnel's address is configured, not printed; a quick
+            // tunnel's address is the one cloudflared just generated.
+            Some(_) if expected.is_none() => printed.clone(),
+            _ => expected.clone(),
+        };
+        if let (Some(url), Some(tx)) = (url, ready.take()) {
+            let _ = tx.send(url);
         }
-    };
-    let Some(url) = url else {
-        let _ = kill_tx.send(true);
-        return Err(anyhow!(
-            "cloudflared exited before the tunnel registered; is cloudflared installed?"
-        ));
-    };
+    }
+}
 
-    Ok(Tunnel {
-        url,
-        pid,
-        metrics: metrics_rx,
-        done: done_rx,
-        kill: kill_tx,
-    })
+/// Waits for cloudflared to exit, either on its own or because `kill` was set,
+/// and says so once it has, so the caller can tell "gone" from "never started".
+async fn await_exit(
+    mut child: tokio::process::Child,
+    mut kill: watch::Receiver<bool>,
+    done: watch::Sender<bool>,
+) {
+    tokio::select! {
+        _ = child.wait() => {}
+        _ = kill.changed() => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    let _ = done.send(true);
 }
 
 /// Resolves when the tunnel process is alive but has had no working edge for

@@ -356,107 +356,29 @@ pub fn plan(
         .unwrap_or_default();
 
     // Reused hashes need no read; everything else is hashed in parallel.
-    let mut reused_sha: HashMap<usize, String> = HashMap::new();
-    let mut to_hash: Vec<usize> = Vec::new();
-    for (i, item) in scanned.iter().enumerate() {
-        if item.kind != Kind::File {
-            continue;
-        }
-        if let Some(old) = previous_by_path.get(item.path.as_str()) {
-            if old.kind == Kind::File && old.size == item.size && old.mtime == item.mtime {
-                if let Some(known) = old.sha256.as_ref() {
-                    reused_sha.insert(i, known.clone());
-                    continue;
-                }
-            }
-        }
-        to_hash.push(i);
-    }
-
-    let mut hashed: HashMap<usize, String> = HashMap::new();
-    let mut read_errors: Vec<(usize, String)> = Vec::new();
-    if !to_hash.is_empty() {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(to_hash.len())
-            .min(16);
-        let scanned_ref = &scanned;
-        let root_ref = root;
-        let results: Vec<Vec<(usize, std::result::Result<String, String>)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for chunk in to_hash.chunks(to_hash.len().div_ceil(threads)) {
-                    let chunk = chunk.to_vec();
-                    handles.push(scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|&i| {
-                                let path = root_ref.join(&scanned_ref[i].path);
-                                let out = hash_file(&path).map_err(|err| err.to_string());
-                                (i, out)
-                            })
-                            .collect()
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-        for batch in results {
-            for (i, outcome) in batch {
-                match outcome {
-                    Ok(sha) => {
-                        hashed.insert(i, sha);
-                    }
-                    Err(err) => read_errors.push((i, err)),
-                }
-            }
-        }
-    }
+    let (mut reused_sha, to_hash) = reusable(&scanned, &previous_by_path);
+    let (mut hashed, read_errors) = hash_all(root, &scanned, &to_hash);
 
     let mut plan = Plan::default();
     for (i, item) in scanned.into_iter().enumerate() {
-        match item.kind {
-            Kind::Dir | Kind::Symlink => {
-                plan.entries.push(crate::Entry {
-                    path: item.path,
-                    kind: item.kind,
-                    size: 0,
-                    mode: item.mode,
-                    mtime: item.mtime,
-                    target: item.target,
-                    sha256: None,
-                    // Only regular files are ever packed: a directory or a link is
-                    // a few bytes of metadata, and the pre-pass makes it before any
-                    // shard is opened.
-                    shard: None,
-                });
-                continue;
-            }
-            Kind::File => {}
+        if item.kind != Kind::File {
+            plan.entries.push(metadata_entry(item));
+            continue;
         }
-        let sha = match reused_sha.remove(&i) {
-            Some(sha) => {
-                plan.reused += 1;
-                plan.bytes_reused += item.size;
-                sha
-            }
-            None => match hashed.remove(&i) {
-                Some(sha) => sha,
-                None => {
-                    let reason = read_errors
-                        .iter()
-                        .find(|(at, _)| *at == i)
-                        .map(|(_, why)| why.clone())
-                        .unwrap_or_else(|| "not hashed".to_string());
-                    unreadable.push(format!("{} (cannot read: {reason})", item.path));
-                    continue;
-                }
-            },
+        let Some((sha, reused)) = known_sha(
+            i,
+            &item,
+            &mut reused_sha,
+            &mut hashed,
+            &read_errors,
+            unreadable,
+        ) else {
+            continue;
         };
-
+        if reused {
+            plan.reused += 1;
+            plan.bytes_reused += item.size;
+        }
         let key = format!("{prefix}/objects/{}/{}", &sha[..2], sha);
         if !known_keys.contains(&key) {
             plan.uploads.push((root.join(&item.path), key.clone()));
@@ -476,6 +398,131 @@ pub fn plan(
         });
     }
     Ok(plan)
+}
+
+/// The hashes the previous manifest already knows, and the files that still have
+/// to be read.
+///
+/// A file whose size and mtime are unchanged is trusted to be the same file; the
+/// manifest is the record of what it was.
+fn reusable<'a>(
+    scanned: &[Scanned],
+    previous_by_path: &HashMap<&str, &'a crate::Entry>,
+) -> (HashMap<usize, String>, Vec<usize>) {
+    let mut reused_sha: HashMap<usize, String> = HashMap::new();
+    let mut to_hash: Vec<usize> = Vec::new();
+    for (i, item) in scanned.iter().enumerate() {
+        if item.kind != Kind::File {
+            continue;
+        }
+        if let Some(old) = previous_by_path.get(item.path.as_str()) {
+            if old.kind == Kind::File && old.size == item.size && old.mtime == item.mtime {
+                if let Some(known) = old.sha256.as_ref() {
+                    reused_sha.insert(i, known.clone());
+                    continue;
+                }
+            }
+        }
+        to_hash.push(i);
+    }
+    (reused_sha, to_hash)
+}
+
+/// Hashes the files that must be read, on several threads.
+///
+/// A first full backup of a large tree is bound by hashing, not by the wire.
+fn hash_all(
+    root: &Path,
+    scanned: &[Scanned],
+    to_hash: &[usize],
+) -> (HashMap<usize, String>, Vec<(usize, String)>) {
+    let mut hashed: HashMap<usize, String> = HashMap::new();
+    let mut read_errors: Vec<(usize, String)> = Vec::new();
+    if to_hash.is_empty() {
+        return (hashed, read_errors);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(to_hash.len())
+        .min(16);
+    let results: Vec<Vec<(usize, std::result::Result<String, String>)>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for chunk in to_hash.chunks(to_hash.len().div_ceil(threads)) {
+                let chunk = chunk.to_vec();
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&i| {
+                            let path = root.join(&scanned[i].path);
+                            let out = hash_file(&path).map_err(|err| err.to_string());
+                            (i, out)
+                        })
+                        .collect()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+    for batch in results {
+        for (i, outcome) in batch {
+            match outcome {
+                Ok(sha) => {
+                    hashed.insert(i, sha);
+                }
+                Err(err) => read_errors.push((i, err)),
+            }
+        }
+    }
+    (hashed, read_errors)
+}
+
+/// A directory or a symlink, which never needs reading or packing.
+fn metadata_entry(item: Scanned) -> crate::Entry {
+    crate::Entry {
+        path: item.path,
+        kind: item.kind,
+        size: 0,
+        mode: item.mode,
+        mtime: item.mtime,
+        target: item.target,
+        sha256: None,
+        // Only regular files are ever packed: a directory or a link is a few
+        // bytes of metadata, and the pre-pass makes it before any shard is
+        // opened.
+        shard: None,
+    }
+}
+
+/// This file's hash, either one the previous manifest trusted or one just
+/// computed, and whether it was the former. A file that could not be read leaves
+/// the manifest, and says why.
+fn known_sha(
+    i: usize,
+    item: &Scanned,
+    reused_sha: &mut HashMap<usize, String>,
+    hashed: &mut HashMap<usize, String>,
+    read_errors: &[(usize, String)],
+    unreadable: &mut Vec<String>,
+) -> Option<(String, bool)> {
+    if let Some(sha) = reused_sha.remove(&i) {
+        return Some((sha, true));
+    }
+    match hashed.remove(&i) {
+        Some(sha) => Some((sha, false)),
+        None => {
+            let reason = read_errors
+                .iter()
+                .find(|(at, _)| *at == i)
+                .map(|(_, why)| why.clone())
+                .unwrap_or_else(|| "not hashed".to_string());
+            unreadable.push(format!("{} (cannot read: {reason})", item.path));
+            None
+        }
+    }
 }
 
 #[cfg(test)]

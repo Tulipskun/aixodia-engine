@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hub::{Admission, Channels, Direct, Occupant};
 use crate::link::{Event, Link};
-use crate::pool::{self, Pool};
+use crate::pool::Pool;
 use crate::wire::{Channel, Control, Packet, WINDOW};
 use crate::{Shared, WebSocketOut, CLOSE_OCCUPIED, CLOSE_REPLACED};
 

@@ -27,7 +27,6 @@ use chacha20poly1305::{
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 
 use crate::hub::Routes;
 use crate::link::Event;

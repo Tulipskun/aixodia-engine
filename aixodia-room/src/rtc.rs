@@ -334,151 +334,56 @@ pub(crate) fn start(
     }
 }
 
+/// The streams a connected peer exposes, grouped so that the exchange loop
+/// takes one argument instead of six.
+struct Streams {
+    remote: mpsc::Receiver<RTCIceCandidateInit>,
+    local: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
+    channels: mpsc::UnboundedReceiver<DataChannel>,
+    disconnected: tokio::sync::watch::Receiver<bool>,
+    states: tokio::sync::watch::Receiver<peer::RTCPeerConnectionState>,
+}
+
+/// How long ICE has been proven, in milliseconds, for the debug lines.
+fn since_ice_ms(report: &Report<'_>) -> u128 {
+    report
+        .ice_connected_at
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .map(|at| at.elapsed().as_millis())
+        .unwrap_or(0)
+}
+
 async fn run(
     report: Report<'_>,
     ch: Channel,
     attempt: u32,
     sdp: String,
-    mut remote: mpsc::Receiver<RTCIceCandidateInit>,
+    remote: mpsc::Receiver<RTCIceCandidateInit>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let answer = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        result = peer::answer(peer::default_ice_servers()) => result,
-    };
-    let mut peer = match answer {
-        Ok(peer) => peer,
+    let mut peer = match negotiate(&report, ch, attempt, &sdp, cancel).await {
+        Ok(Some(peer)) => peer,
+        Ok(None) => return Ok(()),
         Err(err) => {
             let _ = report.events.send(Event::Closed(attempt)).await;
             return Err(err);
         }
     };
-    let mut disconnected = peer.disconnects();
-    let mut conn_state = peer.connection_state();
-    let (mut local, mut channels) = peer.take_event_streams();
-    let exchange = async {
-        let sdp = peer.accept_offer(&sdp).await?;
-        tracing::debug!(
-            channel = ch.label(),
-            attempt,
-            "room attempt: offer accepted"
-        );
-        report
-            .ws
-            .control(Control::Answer { ch, attempt, sdp })
-            .await?;
-        let mut pump = tokio::task::JoinSet::new();
-        // Spray guesses queue here and register in small batches between
-        // other signaling work. Adding them all inline blocked this loop
-        // — including forwarding our own srflx candidates to the peer —
-        // behind hundreds of adds. The peer's first checks (and the NAT
-        // mapping they create) were delayed by seconds, inflating the
-        // port delta the spray then had to hit.
-        let mut spray: VecDeque<RTCIceCandidateInit> = VecDeque::new();
-        loop {
-            tokio::select! {
-                Some(candidate) = remote.recv() => {
-                    tracing::debug!(
-                        channel = ch.label(),
-                        attempt,
-                        candidate = %candidate.candidate,
-                        "room attempt: remote candidate"
-                    );
-                    // The first group's exact sub (id 8) is the plain
-                    // measured pair: spraying there only keeps the ICE agent
-                    // busy while DTLS builds. Everything else — the group's
-                    // sprayed sub and every later group — carries guesses,
-                    // and a guess is never expanded again.
-                    let predicted = if attempt > 8 && !is_guess(&candidate) {
-                        predicted_candidates(&candidate, spray_band(attempt % 8))
-                    } else {
-                        Vec::new()
-                    };
-                    if let Err(err) = peer.add_candidate(candidate).await {
-                        tracing::debug!(%err, "room ICE candidate unavailable");
-                    }
-                    spray.extend(predicted);
-                    if spray.len() > SPRAY_LIMIT {
-                        spray.truncate(SPRAY_LIMIT);
-                    }
-                }
-                Some(candidate) = local.recv() => {
-                    tracing::debug!(
-                        channel = ch.label(),
-                        attempt,
-                        candidate = %candidate.candidate,
-                        "room attempt: local candidate"
-                    );
-                    report.ws.control(Control::Ice { ch, attempt, candidate }).await?;
-                }
-                Some(dc) = channels.recv() => {
-                    if !pump.is_empty() || dc.label().await? != ch.label() || !dc.ordered().await?
-                        || dc.max_retransmits().await?.is_some() || dc.max_packet_life_time().await?.is_some() {
-                        bail!("unexpected room data channel");
-                    }
-                    tracing::debug!(
-                        channel = ch.label(),
-                        attempt,
-                        since_ice_ms = report.ice_connected_at
-                            .lock()
-                            .ok()
-                            .and_then(|slot| *slot)
-                            .map(|at| at.elapsed().as_millis())
-                            .unwrap_or(0),
-                        "room attempt: data channel open"
-                    );
-                    pump.spawn(read(dc, attempt, report.events.clone()));
-                }
-                Some(result) = pump.join_next() => return result?,
-                // 'Disconnected' is transient by spec: the pair usually
-                // recovers within seconds (NAT rebinding, radio handover).
-                // Cutting the attempt on the first one killed handshakes
-                // that were about to prove. Give it a grace window; a
-                // genuinely dead path is caught by the probe echo timeout.
-                _ = async {
-                    disconnected.wait_for(|down| *down).await;
-                    tokio::time::sleep(DISCONNECT_GRACE).await;
-                } => {
-                    if *disconnected.borrow() {
-                        bail!("peer disconnected");
-                    }
-                }
-                _ = conn_state.changed() => {
-                    let state = *conn_state.borrow();
-                    tracing::debug!(
-                        channel = ch.label(),
-                        attempt,
-                        since_ice_ms = report.ice_connected_at
-                            .lock()
-                            .ok()
-                            .and_then(|slot| *slot)
-                            .map(|at| at.elapsed().as_millis())
-                            .unwrap_or(0),
-                        ?state,
-                        "room attempt: connection state"
-                    );
-                    if state == peer::RTCPeerConnectionState::Connected {
-                        if let Ok(mut slot) = report.ice_connected_at.lock() {
-                            if slot.is_none() {
-                                *slot = Some(Instant::now());
-                            }
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(1)), if !spray.is_empty() => {
-                    for _ in 0..16 {
-                        let Some(guess) = spray.pop_front() else { break };
-                        if let Err(err) = peer.add_candidate(guess).await {
-                            tracing::debug!(%err, "room ICE candidate unavailable");
-                        }
-                    }
-                }
-            }
-        }
+    let disconnected = peer.disconnects();
+    let states = peer.connection_state();
+    let (local, channels) = peer.take_event_streams();
+    let streams = Streams {
+        remote,
+        local,
+        channels,
+        disconnected,
+        states,
     };
     let result = tokio::select! {
         _ = cancel.cancelled() => Ok(()),
-        result = exchange => result,
+        result = exchange(&report, ch, attempt, &mut peer, streams) => result,
     };
     // Notify the link before waiting for peer teardown. The WebSocket can
     // start replay immediately, even if the RTC driver is stuck.
@@ -489,18 +394,157 @@ async fn run(
         tracing::debug!(
             channel = ch.label(),
             attempt,
-            since_ice_ms = report.ice_connected_at
-                .lock()
-                .ok()
-                .and_then(|slot| *slot)
-                .map(|at| at.elapsed().as_millis())
-                .unwrap_or(0),
+            since_ice_ms = since_ice_ms(&report),
             %err,
             "room attempt: ended before probe proof"
         );
     }
     let _ = timeout(Duration::from_secs(2), peer.close()).await;
     result
+}
+
+/// Answer the phone's offer and send our side back.
+///
+/// `Ok(None)` means this attempt was abandoned before it said anything: the
+/// session was cancelled while the peer was being built.
+async fn negotiate(
+    report: &Report<'_>,
+    ch: Channel,
+    attempt: u32,
+    sdp: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<peer::Peer<impl peer::PeerConnection>>> {
+    let answer = tokio::select! {
+        _ = cancel.cancelled() => return Ok(None),
+        result = peer::answer(peer::default_ice_servers()) => result,
+    };
+    let peer = answer?;
+    let sdp = peer.accept_offer(sdp).await?;
+    tracing::debug!(
+        channel = ch.label(),
+        attempt,
+        "room attempt: offer accepted"
+    );
+    report
+        .ws
+        .control(Control::Answer { ch, attempt, sdp })
+        .await?;
+    Ok(Some(peer))
+}
+
+/// Signal, dial and pump until the path proves itself or gives up.
+async fn exchange(
+    report: &Report<'_>,
+    ch: Channel,
+    attempt: u32,
+    peer: &mut peer::Peer<impl peer::PeerConnection>,
+    streams: Streams,
+) -> Result<()> {
+    let Streams {
+        mut remote,
+        mut local,
+        mut channels,
+        mut disconnected,
+        mut states,
+    } = streams;
+    let mut pump = tokio::task::JoinSet::new();
+    // Spray guesses queue here and register in small batches between
+    // other signaling work. Adding them all inline blocked this loop
+    // — including forwarding our own srflx candidates to the peer —
+    // behind hundreds of adds. The peer's first checks (and the NAT
+    // mapping they create) were delayed by seconds, inflating the
+    // port delta the spray then had to hit.
+    let mut spray: VecDeque<RTCIceCandidateInit> = VecDeque::new();
+    loop {
+        tokio::select! {
+            Some(candidate) = remote.recv() => {
+                tracing::debug!(
+                    channel = ch.label(),
+                    attempt,
+                    candidate = %candidate.candidate,
+                    "room attempt: remote candidate"
+                );
+                // The first group's exact sub (id 8) is the plain
+                // measured pair: spraying there only keeps the ICE agent
+                // busy while DTLS builds. Everything else — the group's
+                // sprayed sub and every later group — carries guesses,
+                // and a guess is never expanded again.
+                let predicted = if attempt > 8 && !is_guess(&candidate) {
+                    predicted_candidates(&candidate, spray_band(attempt % 8))
+                } else {
+                    Vec::new()
+                };
+                if let Err(err) = peer.add_candidate(candidate).await {
+                    tracing::debug!(%err, "room ICE candidate unavailable");
+                }
+                spray.extend(predicted);
+                if spray.len() > SPRAY_LIMIT {
+                    spray.truncate(SPRAY_LIMIT);
+                }
+            }
+            Some(candidate) = local.recv() => {
+                tracing::debug!(
+                    channel = ch.label(),
+                    attempt,
+                    candidate = %candidate.candidate,
+                    "room attempt: local candidate"
+                );
+                report.ws.control(Control::Ice { ch, attempt, candidate }).await?;
+            }
+            Some(dc) = channels.recv() => {
+                if !pump.is_empty() || dc.label().await? != ch.label() || !dc.ordered().await?
+                    || dc.max_retransmits().await?.is_some() || dc.max_packet_life_time().await?.is_some() {
+                    bail!("unexpected room data channel");
+                }
+                tracing::debug!(
+                    channel = ch.label(),
+                    attempt,
+                    since_ice_ms = since_ice_ms(report),
+                    "room attempt: data channel open"
+                );
+                pump.spawn(read(dc, attempt, report.events.clone()));
+            }
+            Some(result) = pump.join_next() => return result?,
+            // 'Disconnected' is transient by spec: the pair usually
+            // recovers within seconds (NAT rebinding, radio handover).
+            // Cutting the attempt on the first one killed handshakes
+            // that were about to prove. Give it a grace window; a
+            // genuinely dead path is caught by the probe echo timeout.
+            _ = async {
+                let _ = disconnected.wait_for(|down| *down).await;
+                tokio::time::sleep(DISCONNECT_GRACE).await;
+            } => {
+                if *disconnected.borrow() {
+                    bail!("peer disconnected");
+                }
+            }
+            _ = states.changed() => {
+                let state = *states.borrow();
+                tracing::debug!(
+                    channel = ch.label(),
+                    attempt,
+                    since_ice_ms = since_ice_ms(report),
+                    ?state,
+                    "room attempt: connection state"
+                );
+                if state == peer::RTCPeerConnectionState::Connected {
+                    if let Ok(mut slot) = report.ice_connected_at.lock() {
+                        if slot.is_none() {
+                            *slot = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(1)), if !spray.is_empty() => {
+                for _ in 0..16 {
+                    let Some(guess) = spray.pop_front() else { break };
+                    if let Err(err) = peer.add_candidate(guess).await {
+                        tracing::debug!(%err, "room ICE candidate unavailable");
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn read(dc: DataChannel, attempt: u32, events: mpsc::Sender<Event>) -> Result<()> {

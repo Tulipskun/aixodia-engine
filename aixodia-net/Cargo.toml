@@ -10,3 +10,6 @@ repository.workspace = true
 [dependencies]
 reqwest.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

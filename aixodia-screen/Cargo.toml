@@ -20,3 +20,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 tracing = { workspace = true }
 rayon = "1"
 openh264 = { version = "0.6", features = ["source"] }
+
+[lints]
+workspace = true

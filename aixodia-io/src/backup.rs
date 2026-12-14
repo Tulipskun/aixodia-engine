@@ -160,64 +160,7 @@ pub async fn api_backup_status(State(g): State<Arc<Gateway>>) -> Response {
             return write_error(StatusCode::BAD_GATEWAY, "database_error", &err.to_string())
         }
     };
-    let mut persisted_last = persisted_raw
-        .as_deref()
-        .and_then(|value| serde_json::from_str::<Value>(value).ok())
-        .unwrap_or(Value::Null);
-    if persisted_last["none"] == true {
-        persisted_last = Value::Null;
-    }
-    // Migrate the timestamp from the bucket's existing manifest on the first
-    // read after upgrading from an engine that kept its result only in memory.
-    // A small sentinel prevents a bucket with no backup from being queried on
-    // every status poll.
-    if persisted_raw.is_none() && ready(&config, RESTORE_RUN) {
-        let lookup_config = config.clone();
-        let legacy = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-            let hub = aixodia_backup::open(&lookup_config).map_err(|err| err.to_string())?;
-            let Some(manifest) =
-                aixodia_backup::latest_manifest(hub.as_ref()).map_err(|err| err.to_string())?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(json!({
-                "operation": "backup",
-                "started_at": manifest.created_at,
-                "finished_at": manifest.created_at,
-                "summary": {
-                    "ok": true,
-                    "report": {
-                        "name": manifest.name,
-                        "bucket": lookup_config.bucket,
-                        "root": manifest.root,
-                        "files": manifest.counts.files,
-                        "dirs": manifest.counts.dirs,
-                        "symlinks": manifest.counts.symlinks,
-                        "bytes": manifest.counts.bytes,
-                        "uploaded_bytes": manifest.uploaded_bytes,
-                        "skipped": manifest.skipped,
-                        "duration_ms": 0
-                    }
-                }
-            })))
-        })
-        .await;
-        match legacy {
-            Ok(Ok(Some(record))) => {
-                if let Err(err) = store.put_state(LAST_BACKUP_KEY, &record.to_string()).await {
-                    tracing::warn!("could not persist migrated last-backup manifest: {err}");
-                }
-                persisted_last = record;
-            }
-            Ok(Ok(None)) => {
-                if let Err(err) = store.put_state(LAST_BACKUP_KEY, r#"{"none":true}"#).await {
-                    tracing::warn!("could not persist empty last-backup marker: {err}");
-                }
-            }
-            Ok(Err(err)) => tracing::warn!("could not read legacy last-backup manifest: {err}"),
-            Err(err) => tracing::warn!("legacy last-backup lookup worker failed: {err}"),
-        }
-    }
+    let persisted_last = adopt_legacy_last(store.as_ref(), &config, persisted_raw).await;
     let slots = slots().lock().unwrap_or_else(|e| e.into_inner());
     let active = slots.active.as_ref().map(|active| {
         json!({
@@ -241,30 +184,128 @@ pub async fn api_backup_status(State(g): State<Arc<Gateway>>) -> Response {
     };
     write_json(
         StatusCode::OK,
-        json!({
-            "configured": ready(&config, BACKUP_RUN),
-            "needs": needs(&config, BACKUP_RUN),
-            "restorable": ready(&config, RESTORE_RUN),
-            "needs_restore": needs(&config, RESTORE_RUN),
-            "store": match config.store {
-                aixodia_backup::Store::Hub => "hub",
-                aixodia_backup::Store::S3 => "s3",
-            },
-            "endpoint": config.endpoint,
-            "region": config.region,
-            "access_key": mask(&config.access_key),
-            "bucket": config.bucket,
-            "prefix": config.prefix,
-            "root": config.root.display().to_string(),
-            "excludes": config.excludes,
-            "includes": config.includes,
-            "token": mask(&config.token),
-            "active": active,
-            "finished": slots.finished,
-            "last_backup": last_backup,
-            "auto": auto_status_with_config(stored.as_deref()),
-        }),
+        status_json(
+            &config,
+            stored.as_deref(),
+            active,
+            &slots.finished,
+            &last_backup,
+        ),
     )
+}
+
+/// The last finished run as this engine remembers it, with the timestamp taken
+/// from the bucket's manifest the first time one is seen.
+///
+/// An engine that kept its result only in memory left the bucket as the only
+/// record of the last backup, so the first status poll after upgrading reads it
+/// back and writes it down. A sentinel is written when the bucket has nothing,
+/// so a bucket with no backup is not queried on every poll.
+async fn adopt_legacy_last(
+    store: &dyn crate::gateway::StateStore,
+    config: &aixodia_backup::Config,
+    raw: Option<String>,
+) -> Value {
+    let mut persisted_last = raw
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .unwrap_or(Value::Null);
+    if persisted_last["none"] == true {
+        persisted_last = Value::Null;
+    }
+    if raw.is_some() || !ready(config, RESTORE_RUN) {
+        return persisted_last;
+    }
+    let lookup_config = config.clone();
+    let legacy = tokio::task::spawn_blocking(move || legacy_manifest(&lookup_config)).await;
+    match legacy {
+        Ok(Ok(Some(record))) => {
+            if let Err(err) = store.put_state(LAST_BACKUP_KEY, &record.to_string()).await {
+                tracing::warn!("could not persist migrated last-backup manifest: {err}");
+            }
+            record
+        }
+        Ok(Ok(None)) => {
+            if let Err(err) = store.put_state(LAST_BACKUP_KEY, r#"{"none":true}"#).await {
+                tracing::warn!("could not persist empty last-backup marker: {err}");
+            }
+            persisted_last
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("could not read legacy last-backup manifest: {err}");
+            persisted_last
+        }
+        Err(err) => {
+            tracing::warn!("legacy last-backup lookup worker failed: {err}");
+            persisted_last
+        }
+    }
+}
+
+/// The bucket's newest manifest, as the record `/api/backup` reports.
+///
+/// Blocking: it talks to the bucket, so it runs on the blocking pool.
+fn legacy_manifest(config: &aixodia_backup::Config) -> Result<Option<Value>, String> {
+    let hub = aixodia_backup::open(config).map_err(|err| err.to_string())?;
+    let Some(manifest) =
+        aixodia_backup::latest_manifest(hub.as_ref()).map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "operation": "backup",
+        "started_at": manifest.created_at,
+        "finished_at": manifest.created_at,
+        "summary": {
+            "ok": true,
+            "report": {
+                "name": manifest.name,
+                "bucket": config.bucket,
+                "root": manifest.root,
+                "files": manifest.counts.files,
+                "dirs": manifest.counts.dirs,
+                "symlinks": manifest.counts.symlinks,
+                "bytes": manifest.counts.bytes,
+                "uploaded_bytes": manifest.uploaded_bytes,
+                "skipped": manifest.skipped,
+                "duration_ms": 0
+            }
+        }
+    })))
+}
+
+/// The body of `GET /api/backup`: what is configured, what is running, and the
+/// last run that finished.
+fn status_json(
+    config: &aixodia_backup::Config,
+    stored: Option<&str>,
+    active: Option<Value>,
+    finished: &Value,
+    last_backup: &Value,
+) -> Value {
+    json!({
+        "configured": ready(config, BACKUP_RUN),
+        "needs": needs(config, BACKUP_RUN),
+        "restorable": ready(config, RESTORE_RUN),
+        "needs_restore": needs(config, RESTORE_RUN),
+        "store": match config.store {
+            aixodia_backup::Store::Hub => "hub",
+            aixodia_backup::Store::S3 => "s3",
+        },
+        "endpoint": config.endpoint,
+        "region": config.region,
+        "access_key": mask(&config.access_key),
+        "bucket": config.bucket,
+        "prefix": config.prefix,
+        "root": config.root.display().to_string(),
+        "excludes": config.excludes,
+        "includes": config.includes,
+        "token": mask(&config.token),
+        "active": active,
+        "finished": finished,
+        "last_backup": last_backup,
+        "auto": auto_status_with_config(stored),
+    })
 }
 
 /// `PUT /api/backup/config` — store the hub token and the bucket in D1.

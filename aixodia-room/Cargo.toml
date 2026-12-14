@@ -27,3 +27,5 @@ tokio-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 
+[lints]
+workspace = true

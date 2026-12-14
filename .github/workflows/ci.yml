@@ -69,13 +69,13 @@ jobs:
       - name: Clippy
         run: cargo clippy -p aixodia-engine --bin aixodia-engine --no-deps -- -D warnings
 
-      # The room is the crate this policy was written against: named state
-      # instead of tuple soups, and functions short enough to read. Denied on
-      # the crate itself as well, so the two cannot drift apart.
-      - name: Clippy (room structure)
+      # The workspace lints in Cargo.toml deny these already; this step says so
+      # out loud, across every target, so the policy cannot be lost by deleting
+      # one line from a manifest.
+      - name: Clippy (structure)
         run: |
-          cargo clippy -p aixodia-room --all-targets --no-deps -- \
-            -D clippy::type_complexity -D clippy::too_many_arguments
+          cargo clippy --workspace --all-targets --no-deps -- \
+            -D clippy::type_complexity -D clippy::too_many_arguments -D clippy::too_many_lines
 
       # The pane is a feature so a machine without X can still run the engine.
       # That promise is a property of the binary, so it is checked on the binary.

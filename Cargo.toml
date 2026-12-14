@@ -59,6 +59,16 @@ chrono = "0.4"
 chrono-tz = "0.10"
 unicode-general-category = "1"
 
+[workspace.lints.clippy]
+# Structure, not style: these are the shapes that turn a crate into spaghetti,
+# and the whole workspace is now clear of every one of them. They are denied
+# rather than warned because the ratchet is only worth having while it cannot
+# slip: a function that grows past a hundred lines fails the build, and the
+# answer is a split by phase, not an `#[allow]`.
+type_complexity = "deny"
+too_many_arguments = "deny"
+too_many_lines = "deny"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

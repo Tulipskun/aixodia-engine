@@ -157,39 +157,9 @@ pub fn start(mut config: Config) -> std::io::Result<u16> {
 /// One viewer, from its greeting to its close.
 fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.write_all(protocol::GREETING)?;
-
-    let mut greeting = [0u8; 12];
-    stream.read_exact(&mut greeting)?;
-    let Some((_, minor)) = protocol::agreed_version(&greeting) else {
-        // Not RFB at all, or a family this server has never heard of. Nothing
-        // sensible can be said to it, so the connection is simply closed.
+    if !handshake(&mut stream)? {
         return Ok(());
-    };
-
-    // Security: one option, and it is "none".
-    if minor >= 7 {
-        stream.write_all(&[1, protocol::SECURITY_NONE])?;
-        let mut chosen = [0u8; 1];
-        stream.read_exact(&mut chosen)?;
-        if chosen[0] != protocol::SECURITY_NONE {
-            // Only a refusal can be reported, and only to a 3.8 viewer.
-            if minor >= 8 {
-                stream.write_all(&1u32.to_be_bytes())?;
-            }
-            return Ok(());
-        }
-        if minor >= 8 {
-            stream.write_all(&0u32.to_be_bytes())?;
-        }
-    } else {
-        // 3.3 sends the single security type as a 32-bit number and says nothing
-        // about a result.
-        stream.write_all(&(protocol::SECURITY_NONE as u32).to_be_bytes())?;
     }
-
-    let mut shared = [0u8; 1];
-    stream.read_exact(&mut shared)?;
 
     // The pane is whatever this engine shows: an X display somebody else owns,
     // or the compositor this process made. Both doors into the screen ask for it
@@ -204,32 +174,128 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
     let input = panes.events;
     let screen = panes.source;
     let (width, height) = input.display_size();
+    write_server_init(&mut stream, width, height)?;
 
-    // ServerInit: the size, the format this server works in, and a name.
+    let mut viewer = Viewer::new(width, height);
+    loop {
+        match viewer.read(&mut stream, &input, config)? {
+            Ask::Close => return Ok(()),
+            Ask::Noted => continue,
+            Ask::Frame => viewer.send_frame(&mut stream, &screen, &input, config)?,
+        }
+    }
+}
+
+/// Greeting, version, security type and the shared flag, in that order.
+///
+/// Returns whether this is a viewer the server can talk to. A refusal is
+/// silence: RFB 3.3 has no way to say why, so a closed connection is the whole
+/// answer.
+fn handshake(stream: &mut TcpStream) -> std::io::Result<bool> {
+    stream.write_all(protocol::GREETING)?;
+
+    let mut greeting = [0u8; 12];
+    stream.read_exact(&mut greeting)?;
+    let Some((_, minor)) = protocol::agreed_version(&greeting) else {
+        // Not RFB at all, or a family this server has never heard of. Nothing
+        // sensible can be said to it, so the connection is simply closed.
+        return Ok(false);
+    };
+
+    // Security: one option, and it is "none".
+    if minor >= 7 {
+        stream.write_all(&[1, protocol::SECURITY_NONE])?;
+        let mut chosen = [0u8; 1];
+        stream.read_exact(&mut chosen)?;
+        if chosen[0] != protocol::SECURITY_NONE {
+            // Only a refusal can be reported, and only to a 3.8 viewer.
+            if minor >= 8 {
+                stream.write_all(&1u32.to_be_bytes())?;
+            }
+            return Ok(false);
+        }
+        if minor >= 8 {
+            stream.write_all(&0u32.to_be_bytes())?;
+        }
+    } else {
+        // 3.3 sends the single security type as a 32-bit number and says nothing
+        // about a result.
+        stream.write_all(&(protocol::SECURITY_NONE as u32).to_be_bytes())?;
+    }
+
+    let mut shared = [0u8; 1];
+    stream.read_exact(&mut shared)?;
+    Ok(true)
+}
+
+/// ServerInit: the size, the format this server works in, and a name.
+fn write_server_init(stream: &mut TcpStream, width: u32, height: u32) -> std::io::Result<()> {
     let mut init = Vec::with_capacity(24);
     init.extend_from_slice(&(width as u16).to_be_bytes());
     init.extend_from_slice(&(height as u16).to_be_bytes());
     init.extend_from_slice(&PixelFormat::NATIVE.to_wire());
     init.extend_from_slice(&(NAME.len() as u32).to_be_bytes());
     init.extend_from_slice(NAME.as_bytes());
-    stream.write_all(&init)?;
+    stream.write_all(&init)
+}
 
-    // Nothing is sent until a viewer asks: an update nobody requested is a
-    // picture the viewer is not waiting for, and one that shifts everything it
-    // reads by a frame.
-    let mut requested = false;
-    let mut whole = true;
-    let mut format = PixelFormat::NATIVE;
-    let mut encoding = encoding::RAW;
-    // Whether this viewer draws the cursor itself, and the shape it has already
-    // been given. Both are per connection: one viewer's change is not another's.
-    let mut cursor_wanted = false;
-    let mut cursor_serial: Option<u64> = None;
-    let mut previous = vec![0u8; (width as usize) * (height as usize) * 4];
-    let started = Instant::now();
-    let mut buttons = 0u8;
+/// What one client message asked for.
+enum Ask {
+    /// Understood, with nothing to send back yet.
+    Noted,
+    /// The viewer is waiting for a framebuffer update.
+    Frame,
+    /// The viewer is done, or said something this server does not speak.
+    Close,
+}
 
-    loop {
+/// What this connection remembers between messages.
+///
+/// Per viewer, not per server: one viewer's pixel format, encoding or cursor
+/// belongs to it alone, and the copy of the last frame is what a delta is
+/// computed against.
+struct Viewer {
+    width: u32,
+    height: u32,
+    requested: bool,
+    whole: bool,
+    format: PixelFormat,
+    encoding: i32,
+    cursor_wanted: bool,
+    cursor_serial: Option<u64>,
+    previous: Vec<u8>,
+    started: Instant,
+    buttons: u8,
+}
+
+impl Viewer {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            requested: false,
+            whole: true,
+            format: PixelFormat::NATIVE,
+            encoding: encoding::RAW,
+            cursor_wanted: false,
+            cursor_serial: None,
+            previous: vec![0u8; (width as usize) * (height as usize) * 4],
+            started: Instant::now(),
+            buttons: 0,
+        }
+    }
+
+    /// Read one client message and apply it.
+    ///
+    /// Nothing is sent from here: a request only marks that an update is due,
+    /// because an update nobody asked for is a picture the viewer is not
+    /// waiting for, and one that shifts everything it reads by a frame.
+    fn read(
+        &mut self,
+        stream: &mut TcpStream,
+        input: &Events,
+        config: &Config,
+    ) -> std::io::Result<Ask> {
         let mut kind = [0u8; 1];
         stream.read_exact(&mut kind)?;
         match kind[0] {
@@ -238,10 +304,10 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
                 let mut body = [0u8; 19];
                 stream.read_exact(&mut body)?;
                 if let Some(asked) = PixelFormat::from_wire(&body[3..19]) {
-                    format = asked;
-                    whole = true;
+                    self.format = asked;
+                    self.whole = true;
                     // The cursor already sent was packed for the old format.
-                    cursor_serial = None;
+                    self.cursor_serial = None;
                 }
             }
             // SetEncodings
@@ -257,11 +323,11 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
                         number[0], number[1], number[2], number[3],
                     ]));
                 }
-                encoding = protocol::choose(&offered);
+                self.encoding = protocol::choose(&offered);
                 // A viewer that asked for the cursor is declaring it can draw
                 // one itself, which is the whole point: the shape then travels
                 // once instead of being painted into every frame.
-                cursor_wanted = offered.contains(&protocol::encoding::CURSOR);
+                self.cursor_wanted = offered.contains(&protocol::encoding::CURSOR);
             }
             // FramebufferUpdateRequest
             3 => {
@@ -271,9 +337,9 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
                 // changed, which is what a viewer does when its window is
                 // uncovered.
                 if body[0] == 0 {
-                    whole = true;
+                    self.whole = true;
                 }
-                requested = true;
+                self.requested = true;
             }
             // KeyEvent
             4 => {
@@ -282,7 +348,14 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
                 let down = body[0] != 0;
                 let keysym = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
                 input.keysym(keysym, down);
-                record(config, started, "key", None, keysym as i32, i32::from(down));
+                record(
+                    config,
+                    self.started,
+                    "key",
+                    None,
+                    keysym as i32,
+                    i32::from(down),
+                );
             }
             // PointerEvent
             5 => {
@@ -292,8 +365,8 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
                 let x = u16::from_be_bytes([body[1], body[2]]) as i32;
                 let y = u16::from_be_bytes([body[3], body[4]]) as i32;
                 input.move_pointer(x, y);
-                press_buttons(&input, &mut buttons, mask);
-                record(config, started, "pointer", Some(mask), x, y);
+                press_buttons(input, &mut self.buttons, mask);
+                record(config, self.started, "pointer", Some(mask), x, y);
             }
             // ClientCutText: the viewer's clipboard. Nothing here reads it.
             6 => {
@@ -304,81 +377,100 @@ fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
                 let mut text = vec![0u8; length];
                 stream.read_exact(&mut text)?;
             }
-            _ => return Ok(()),
+            _ => return Ok(Ask::Close),
         }
+        if self.requested {
+            Ok(Ask::Frame)
+        } else {
+            Ok(Ask::Noted)
+        }
+    }
 
-        if !requested {
-            continue;
-        }
+    /// Send what changed since the viewer last asked.
+    fn send_frame(
+        &mut self,
+        stream: &mut TcpStream,
+        screen: &Arc<crate::wayland::Pane>,
+        input: &Events,
+        config: &Config,
+    ) -> std::io::Result<()> {
         let frame = match screen.frame() {
             Ok(frame) => frame,
             Err(err) => {
                 tracing::warn!("rfb: frame failed: {err}");
-                continue;
+                self.requested = false;
+                return Ok(());
             }
         };
-        let tiles = protocol::changed_tiles(&frame.pixels, &previous, width, height, config.tile);
+        let tiles = protocol::changed_tiles(
+            &frame.pixels,
+            &self.previous,
+            self.width,
+            self.height,
+            config.tile,
+        );
         // The cursor is checked on every request the viewer makes, which is
         // how often a viewer can draw it. Only a change is sent: a cursor that
         // has not moved is bytes nobody can see.
-        let cursor = if cursor_wanted {
-            input
-                .cursor_shape()
-                .filter(|now| cursor_serial != Some(now.serial) && now.width > 0 && now.height > 0)
+        let cursor = if self.cursor_wanted {
+            input.cursor_shape().filter(|now| {
+                self.cursor_serial != Some(now.serial) && now.width > 0 && now.height > 0
+            })
         } else {
             None
         };
-        if !whole && tiles.is_empty() && cursor.is_none() {
+        if !self.whole && tiles.is_empty() && cursor.is_none() {
             // Nothing has changed, but the viewer still asked: it is answered
             // with an update of no rectangles. A viewer is entitled to wait for
             // the reply before it asks again, and one that does would otherwise
             // sit looking at a picture that never moves.
             write_update(
-                &mut stream,
+                stream,
                 &Picture {
                     frame: &frame.pixels,
-                    frame_width: width,
+                    frame_width: self.width,
                     tiles: &[],
-                    format: &format,
-                    encoding,
+                    format: &self.format,
+                    encoding: self.encoding,
                     quality: config.quality,
                     cursor: None,
                 },
             )?;
-            requested = false;
-            continue;
+            self.requested = false;
+            return Ok(());
         }
-        let tiles = if whole {
+        let tiles = if self.whole {
             // Every tile, whatever changed: the viewer has just asked for the
             // whole picture, and its own copy cannot be trusted.
             protocol::changed_tiles(
                 &frame.pixels,
-                &vec![0u8; previous.len()],
-                width,
-                height,
+                &vec![0u8; self.previous.len()],
+                self.width,
+                self.height,
                 config.tile,
             )
         } else {
             tiles
         };
         write_update(
-            &mut stream,
+            stream,
             &Picture {
                 frame: &frame.pixels,
-                frame_width: width,
+                frame_width: self.width,
                 tiles: &tiles,
-                format: &format,
-                encoding,
+                format: &self.format,
+                encoding: self.encoding,
                 quality: config.quality,
                 cursor: cursor.as_ref(),
             },
         )?;
         if let Some(now) = &cursor {
-            cursor_serial = Some(now.serial);
+            self.cursor_serial = Some(now.serial);
         }
-        previous.copy_from_slice(&frame.pixels);
-        requested = false;
-        whole = false;
+        self.previous.copy_from_slice(&frame.pixels);
+        self.requested = false;
+        self.whole = false;
+        Ok(())
     }
 }
 
@@ -544,8 +636,11 @@ fn region(frame: &[u8], frame_width: u32, region: (u32, u32, u32, u32)) -> Vec<u
 mod tests {
     use super::*;
 
+    /// A tile rectangle: x, y, width, height.
+    type Tiles = Vec<(u32, u32, u32, u32)>;
+
     /// Two tiles of nonsense, to be written as Raw.
-    fn frame_and_tiles() -> (Vec<u8>, Vec<(u32, u32, u32, u32)>) {
+    fn frame_and_tiles() -> (Vec<u8>, Tiles) {
         let mut frame = vec![0u8; 8 * 8 * 4];
         for (index, byte) in frame.iter_mut().enumerate() {
             *byte = (index % 251) as u8;

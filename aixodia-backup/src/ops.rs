@@ -136,8 +136,128 @@ impl ShardBuild {
     }
 }
 
+/// Reads everything, then writes one manifest and no more.
+///
+/// The run has five phases and each one refuses to start on a broken answer from
+/// the one before: what to read, what the bucket already holds, what to send,
+/// what is actually there, and only then what to publish.
 pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
     let started = std::time::Instant::now();
+    let mut skipped = Vec::new();
+    let scanned = scanned_scope(cfg, reporter, &mut skipped)?;
+
+    let hub = crate::open(cfg)?;
+    reporter.set(Phase::Scanning, "reading the previous manifest");
+    let previous = latest_manifest(hub.as_ref())?;
+    // Paths in a manifest are relative to its root. Reusing hashes or carrying
+    // entries forward across a root change would silently map old files elsewhere.
+    let previous = previous.filter(|manifest| manifest.root == cfg.root.display().to_string());
+    let known = known_keys(previous.as_ref(), cfg, reporter);
+
+    let mut unreadable = Vec::new();
+    let mut plan = scan::plan(
+        &cfg.root,
+        scanned,
+        previous.as_ref(),
+        &known,
+        &cfg.prefix,
+        &mut unreadable,
+    )?;
+    skipped.extend(unreadable);
+    reporter.set(
+        Phase::Scanning,
+        format!(
+            "{} of {} file(s) must be read, {} reused unread",
+            plan.uploads.len(),
+            plan.entries.iter().filter(|e| e.kind == Kind::File).count(),
+            plan.reused
+        ),
+    );
+
+    // Everything that can be packed is, and packed here: a restore pays for its
+    // round trips, and nineteen thousand of them is the eight minutes the operator
+    // is not willing to wait out. This runs before the object list is read, since
+    // a packed entry names no object of its own.
+    let scratch = Scratch::new()?;
+    let mut shards = pack(
+        cfg,
+        &mut plan.entries,
+        previous.as_ref(),
+        &known,
+        scratch.path(),
+        reporter,
+        &mut skipped,
+    )?;
+
+    let mut work = settle_pending(hub.as_ref(), cfg, reporter, &mut shards, &plan, &known)?;
+    let mut uploaded_bytes = send_new(hub.as_ref(), cfg, reporter, &shards, &mut work)?;
+
+    let name = crate::stamp_utc();
+    let mut manifest = Manifest {
+        version: 2,
+        name: name.clone(),
+        created_at: crate::now_unix(),
+        host: crate::hostname(),
+        root: cfg.root.display().to_string(),
+        counts: count(&plan.entries),
+        uploaded_bytes,
+        skipped: skipped.clone(),
+        entries: plan.entries,
+        shards: shards.iter().map(ShardBuild::reference).collect(),
+    };
+    uploaded_bytes += repair_missing(
+        hub.as_ref(),
+        cfg,
+        reporter,
+        &manifest,
+        &shards,
+        &work.owners,
+        scratch.path(),
+    )?;
+    manifest.uploaded_bytes = uploaded_bytes;
+    let (manifest_key, deleted_manifests) = publish(hub.as_ref(), cfg, reporter, &manifest)?;
+
+    let shards_reused = shards.iter().filter(|s| s.temp.is_none()).count();
+    let packed = shards.iter().map(|s| s.members).sum::<usize>();
+    reporter.set(
+        Phase::Done,
+        format!(
+            "{} file(s) in {} shard(s) ({} reused as they stood), {} byte(s) uploaded, {} file(s) re-hashed for nothing",
+            manifest.counts.files,
+            shards.len(),
+            shards_reused,
+            uploaded_bytes,
+            plan.reused
+        ),
+    );
+    Ok(BackupReport {
+        name,
+        manifest_key,
+        bucket: hub.bucket().to_string(),
+        root: manifest.root.clone(),
+        files: manifest.counts.files,
+        dirs: manifest.counts.dirs,
+        symlinks: manifest.counts.symlinks,
+        bytes: manifest.counts.bytes,
+        uploaded_bytes,
+        files_reused: plan.reused,
+        objects_reused: work.reused,
+        shards: shards.len(),
+        shards_reused,
+        packed,
+        packed_bytes: shards.iter().map(|s| s.raw).sum(),
+        skipped,
+        deleted_manifests,
+        duration_ms: elapsed_ms(started),
+    })
+}
+
+/// Walks the tree this run is allowed to see, and refuses an empty answer.
+fn scanned_scope(
+    cfg: &Config,
+    reporter: &Reporter,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<Scanned>> {
     cfg.validate()?;
     // A backup reads the tree. Walking a root that is not there would write an
     // empty manifest and then pruning would treat the real tree's objects as
@@ -148,8 +268,7 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
             cfg.root.display()
         )));
     }
-    let mut skipped = Vec::new();
-    let scanned: Vec<Scanned> = scan::scan(&cfg.root, &cfg.excludes, &cfg.includes, &mut skipped)?;
+    let scanned = scan::scan(&cfg.root, &cfg.excludes, &cfg.includes, skipped)?;
     // A scope that selects nothing is not a backup of an empty machine, it is a
     // mistake — an empty allowlist, or exclusions that swallowed the tree. It
     // used to publish an empty manifest over a good one and then prune the good
@@ -183,93 +302,90 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
             cfg.root.display()
         ),
     );
+    Ok(scanned)
+}
 
-    let hub = crate::open(cfg)?;
-
-    reporter.set(Phase::Scanning, "reading the previous manifest");
-    let previous = latest_manifest(hub.as_ref())?;
-    // Paths in a manifest are relative to its root. Reusing hashes or carrying
-    // entries forward across a root change would silently map old files elsewhere.
-    let compatible_previous = previous
-        .as_ref()
-        .filter(|manifest| manifest.root == cfg.root.display().to_string());
+/// The keys the previous manifest says the bucket holds, so this run can reuse
+/// them unread.
+fn known_keys(previous: Option<&Manifest>, cfg: &Config, reporter: &Reporter) -> HashSet<String> {
     let mut known: HashSet<String> = HashSet::new();
-    match compatible_previous {
+    match previous {
         Some(manifest) => known.extend(manifest.absolute(&cfg.prefix)),
         None => reporter.set(Phase::Scanning, "no previous backup: this one is full"),
     }
+    known
+}
 
-    let mut unreadable = Vec::new();
-    let mut plan = scan::plan(
-        &cfg.root,
-        scanned,
-        compatible_previous,
-        &known,
-        &cfg.prefix,
-        &mut unreadable,
-    )?;
-    skipped.extend(unreadable);
-    reporter.set(
-        Phase::Scanning,
-        format!(
-            "{} of {} file(s) must be read, {} reused unread",
-            plan.uploads.len(),
-            plan.entries.iter().filter(|e| e.kind == Kind::File).count(),
-            plan.reused
-        ),
-    );
-
-    // Everything that can be packed is, and packed here: a restore pays for its
-    // round trips, and nineteen thousand of them is the eight minutes the operator
-    // is not willing to wait out. This runs before the object list is read, since
-    // a packed entry names no object of its own.
-    let scratch = Scratch::new()?;
+/// Builds the containers, then takes the files that went away while they were
+/// being built out of the manifest and out of every shard's member list.
+fn pack(
+    cfg: &Config,
+    entries: &mut Vec<Entry>,
+    previous: Option<&Manifest>,
+    known: &HashSet<String>,
+    scratch: &Path,
+    reporter: &Reporter,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<ShardBuild>> {
     let mut lost: Vec<String> = Vec::new();
-    let mut shards = pack_shards(
-        cfg,
-        &mut plan.entries,
-        compatible_previous,
-        &known,
-        scratch.path(),
-        reporter,
-        &mut lost,
-    )?;
-    if !lost.is_empty() {
-        // Files that had gone by the time their container was built, which on a live
-        // tree is a matter of when, not whether. They leave the manifest exactly as
-        // an unreadable file leaves it when the scan finds one, and every shard's
-        // member positions move with them — a shard whose list pointed at a removed
-        // entry would be rebuilt around the wrong file.
-        tracing::warn!(
-            "backup: {} file(s) went before they could be packed",
-            lost.len()
-        );
-        let gone: HashSet<&str> = lost.iter().map(String::as_str).collect();
-        let mut remap: Vec<usize> = Vec::with_capacity(plan.entries.len());
-        let mut kept: Vec<Entry> = Vec::with_capacity(plan.entries.len());
-        for entry in std::mem::take(&mut plan.entries) {
-            if gone.contains(entry.path.as_str()) {
-                continue;
-            }
-            remap.push(kept.len());
-            kept.push(entry);
-        }
-        plan.entries = kept;
-        for shard in shards.iter_mut() {
-            shard.group = shard
-                .group
-                .iter()
-                .filter_map(|&at| remap.get(at).copied())
-                .collect();
-        }
-        skipped.extend(
-            lost.into_iter()
-                .map(|path| format!("{path} (gone before it could be packed)")),
-        );
+    let mut shards = pack_shards(cfg, entries, previous, known, scratch, reporter, &mut lost)?;
+    if lost.is_empty() {
+        return Ok(shards);
     }
+    // Files that had gone by the time their container was built, which on a live
+    // tree is a matter of when, not whether. They leave the manifest exactly as
+    // an unreadable file leaves it when the scan finds one, and every shard's
+    // member positions move with them — a shard whose list pointed at a removed
+    // entry would be rebuilt around the wrong file.
+    tracing::warn!(
+        "backup: {} file(s) went before they could be packed",
+        lost.len()
+    );
+    let gone: HashSet<&str> = lost.iter().map(String::as_str).collect();
+    let mut remap: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut kept: Vec<Entry> = Vec::with_capacity(entries.len());
+    for entry in std::mem::take(entries) {
+        if gone.contains(entry.path.as_str()) {
+            continue;
+        }
+        remap.push(kept.len());
+        kept.push(entry);
+    }
+    *entries = kept;
+    for shard in shards.iter_mut() {
+        shard.group = shard
+            .group
+            .iter()
+            .filter_map(|&at| remap.get(at).copied())
+            .collect();
+    }
+    skipped.extend(
+        lost.into_iter()
+            .map(|path| format!("{path} (gone before it could be packed)")),
+    );
+    Ok(shards)
+}
 
-    // The manifest contains only paths selected in this run.
+/// What still has to be sent once the bucket has said what it already holds.
+struct PendingWork {
+    /// Loose files to upload, each named by its content key.
+    objects: Vec<Pending>,
+    /// Every object key this manifest could name, so a missing one can be sent
+    /// again by name after the fact.
+    owners: HashMap<String, Pending>,
+    /// How many keys the bucket already held.
+    reused: usize,
+}
 
+/// Asks the bucket which of this run's objects it already has.
+fn settle_pending(
+    hub: &dyn Bucket,
+    cfg: &Config,
+    reporter: &Reporter,
+    shards: &mut [ShardBuild],
+    plan: &scan::Plan,
+    known: &HashSet<String>,
+) -> Result<PendingWork> {
     // Which bytes belong to which object key, so a file that turns out to be
     // missing from the bucket can be sent again by name. A packed entry names no
     // key of its own, so what is left here is the short list of files that still
@@ -294,13 +410,13 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
         );
     }
     let mut pending: Vec<Pending> = Vec::new();
-    let mut objects_reused = 0usize;
+    let mut reused = 0usize;
     let mut object_keys: Vec<&String> = owners.keys().collect();
     object_keys.sort();
     for key in object_keys {
         if known.contains(key) {
             // The previous manifest named it, and objects are never deleted.
-            objects_reused += 1;
+            reused += 1;
             continue;
         }
         pending.push(owners[key].clone());
@@ -324,7 +440,7 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
         let existing: HashSet<String> = hub.existing_keys(&to_ask)?.into_iter().collect();
         let before = pending.len();
         pending.retain(|p| !existing.contains(&p.key));
-        objects_reused += before - pending.len();
+        reused += before - pending.len();
         for shard in shards.iter_mut() {
             if existing.contains(&shard.key) {
                 // The bucket holds these bytes already, so the container built for
@@ -334,146 +450,168 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
             }
         }
     }
+    Ok(PendingWork {
+        objects: pending,
+        owners,
+        reused,
+    })
+}
 
-    let mut uploaded_bytes = 0u64;
+/// Sends the new shards and the loose objects, and reports how many bytes went.
+fn send_new(
+    hub: &dyn Bucket,
+    cfg: &Config,
+    reporter: &Reporter,
+    shards: &[ShardBuild],
+    work: &mut PendingWork,
+) -> Result<u64> {
     let going: Vec<&ShardBuild> = shards.iter().filter(|s| s.temp.is_some()).collect();
-    if pending.is_empty() && going.is_empty() {
+    if work.objects.is_empty() && going.is_empty() {
         reporter.set(Phase::Uploading, "nothing new to upload");
-    } else {
-        reporter.set(
-            Phase::Uploading,
-            format!(
-                "{} shard(s) and {} object(s), {} byte(s)",
-                going.len(),
-                pending.len(),
-                going.iter().map(|s| s.size).sum::<u64>()
-                    + pending.iter().map(|p| p.size).sum::<u64>()
-            ),
-        );
-        let mut jobs: Vec<Job> = Vec::new();
-        for shard in going {
-            // `going` is exactly the shards with a container on disk.
-            if let Some(temp) = &shard.temp {
-                jobs.push(Job {
-                    key: shard.key.clone(),
-                    source: Source::File(temp.clone()),
-                    sha256: Some(shard.sha256.clone()),
-                    size: shard.size,
-                });
-            }
-        }
-        jobs.extend(pending.into_iter().map(|p| Job {
-            key: p.key,
-            source: Source::File(p.path),
-            sha256: p.sha256,
-            size: p.size,
-        }));
-        uploaded_bytes = hub.upload(cfg, jobs, reporter)?;
+        return Ok(0);
     }
+    reporter.set(
+        Phase::Uploading,
+        format!(
+            "{} shard(s) and {} object(s), {} byte(s)",
+            going.len(),
+            work.objects.len(),
+            going.iter().map(|s| s.size).sum::<u64>()
+                + work.objects.iter().map(|p| p.size).sum::<u64>()
+        ),
+    );
+    let mut jobs: Vec<Job> = Vec::new();
+    for shard in going {
+        // `going` is exactly the shards with a container on disk.
+        if let Some(temp) = &shard.temp {
+            jobs.push(Job {
+                key: shard.key.clone(),
+                source: Source::File(temp.clone()),
+                sha256: Some(shard.sha256.clone()),
+                size: shard.size,
+            });
+        }
+    }
+    jobs.extend(work.objects.drain(..).map(|p| Job {
+        key: p.key,
+        source: Source::File(p.path),
+        sha256: p.sha256,
+        size: p.size,
+    }));
+    hub.upload(cfg, jobs, reporter)
+}
 
-    let counts = count(&plan.entries);
-    let name = crate::stamp_utc();
-    let mut manifest = Manifest {
-        version: 2,
-        name: name.clone(),
-        created_at: crate::now_unix(),
-        host: crate::hostname(),
-        root: cfg.root.display().to_string(),
-        counts,
-        uploaded_bytes,
-        skipped: skipped.clone(),
-        entries: plan.entries,
-        shards: shards.iter().map(ShardBuild::reference).collect(),
-    };
-
-    // A manifest naming an object the bucket does not hold is how a restore comes
-    // back with holes in the tree, so the bucket is asked whether it holds every
-    // key — shards included — before the manifest is published. This is now a
-    // request about a few dozen keys rather than nineteen thousand, which is the
-    // other thing packing bought.
+/// Asks the bucket whether it holds every key the manifest names, sends what it
+/// does not, and refuses the run if anything is still absent.
+///
+/// A manifest naming an object the bucket does not hold is how a restore comes
+/// back with holes in the tree. This is now a request about a few dozen keys
+/// rather than nineteen thousand, which is the other thing packing bought.
+fn repair_missing(
+    hub: &dyn Bucket,
+    cfg: &Config,
+    reporter: &Reporter,
+    manifest: &Manifest,
+    shards: &[ShardBuild],
+    owners: &HashMap<String, Pending>,
+    scratch: &Path,
+) -> Result<u64> {
     let mut absent: Vec<String> = manifest.absolute(&cfg.prefix);
     {
         let present: HashSet<String> = hub.existing_keys(&absent)?.into_iter().collect();
         absent.retain(|key| !present.contains(key));
     }
-    if !absent.is_empty() {
-        // Trusting the previous manifest's key list was what let a hole through: an
-        // object the last run believed was there is re-sent here, once, and then
-        // believed only if the bucket says so.
-        tracing::warn!(
-            "backup: {} object(s) the bucket did not hold: {}",
-            absent.len(),
-            absent[..absent.len().min(5)].join(", ")
-        );
-        reporter.set(
-            Phase::Uploading,
-            format!(
-                "{} object(s) were missing from the bucket; sending them",
-                absent.len()
-            ),
-        );
-        let missing_shards: Vec<String> = absent
-            .iter()
-            .filter(|key| shards.iter().any(|s| key == &&s.key))
-            .cloned()
-            .collect();
-        let missing_objects: Vec<String> = absent
-            .iter()
-            .filter(|key| owners.contains_key(*key))
-            .cloned()
-            .collect();
-        uploaded_bytes += rebuild_shards(
-            hub.as_ref(),
-            cfg,
-            reporter,
-            &shards,
-            &missing_shards,
-            scratch.path(),
-            &manifest.entries,
-        )?;
-        uploaded_bytes += upload_objects(hub.as_ref(), cfg, reporter, &missing_objects, &owners)?;
-        let now: HashSet<String> = hub.existing_keys(&absent)?.into_iter().collect();
-        absent.retain(|key| !now.contains(key));
-        if !absent.is_empty() {
-            // A committed object can be slow to show up, so one more look is
-            // cheaper than failing a run over a lag.
-            std::thread::sleep(Duration::from_secs(1));
-            let late: HashSet<String> = hub.existing_keys(&absent)?.into_iter().collect();
-            absent.retain(|key| !late.contains(key));
-        }
-        if !absent.is_empty() {
-            // Refuse to publish. `latest.json` still names the manifest that was
-            // good before this run, so the next restore gets a tree that is whole;
-            // a half-true manifest is the thing that broke the machine.
-            return Err(Error::Api {
-                operation: "backup".into(),
-                message: format!(
-                    "{} object(s) are still not in the bucket after upload, so this manifest was not published: {}",
-                    absent.len(),
-                    absent[..absent.len().min(5)].join(", ")
-                ),
-            });
-        }
+    if absent.is_empty() {
+        return Ok(0);
     }
+    // Trusting the previous manifest's key list was what let a hole through: an
+    // object the last run believed was there is re-sent here, once, and then
+    // believed only if the bucket says so.
+    tracing::warn!(
+        "backup: {} object(s) the bucket did not hold: {}",
+        absent.len(),
+        absent[..absent.len().min(5)].join(", ")
+    );
+    reporter.set(
+        Phase::Uploading,
+        format!(
+            "{} object(s) were missing from the bucket; sending them",
+            absent.len()
+        ),
+    );
+    let missing_shards: Vec<String> = absent
+        .iter()
+        .filter(|key| shards.iter().any(|s| key == &&s.key))
+        .cloned()
+        .collect();
+    let missing_objects: Vec<String> = absent
+        .iter()
+        .filter(|key| owners.contains_key(*key))
+        .cloned()
+        .collect();
+    let mut sent = rebuild_shards(
+        hub,
+        cfg,
+        reporter,
+        shards,
+        &missing_shards,
+        scratch,
+        &manifest.entries,
+    )?;
+    sent += upload_objects(hub, cfg, reporter, &missing_objects, owners)?;
+    let now: HashSet<String> = hub.existing_keys(&absent)?.into_iter().collect();
+    absent.retain(|key| !now.contains(key));
+    if !absent.is_empty() {
+        // A committed object can be slow to show up, so one more look is
+        // cheaper than failing a run over a lag.
+        std::thread::sleep(Duration::from_secs(1));
+        let late: HashSet<String> = hub.existing_keys(&absent)?.into_iter().collect();
+        absent.retain(|key| !late.contains(key));
+    }
+    if !absent.is_empty() {
+        // Refuse to publish. `latest.json` still names the manifest that was
+        // good before this run, so the next restore gets a tree that is whole;
+        // a half-true manifest is the thing that broke the machine.
+        return Err(Error::Api {
+            operation: "backup".into(),
+            message: format!(
+                "{} object(s) are still not in the bucket after upload, so this manifest was not published: {}",
+                absent.len(),
+                absent[..absent.len().min(5)].join(", ")
+            ),
+        });
+    }
+    Ok(sent)
+}
 
-    manifest.uploaded_bytes = uploaded_bytes;
-    let manifest_key = hub.manifest_key(&name);
+/// Writes the manifest and the pointer to it, then removes every older manifest.
+///
+/// One batch, manifest first: until `latest.json` names it, readers still see the
+/// manifest that was good before this run. The bucket holds one manifest after
+/// this — the objects stay, so the next run can reuse them unread.
+fn publish(
+    hub: &dyn Bucket,
+    cfg: &Config,
+    reporter: &Reporter,
+    manifest: &Manifest,
+) -> Result<(String, usize)> {
+    let manifest_key = hub.manifest_key(&manifest.name);
     let pointer = serde_json::json!({
         "name": manifest.name,
         "created_at": manifest.created_at,
         "manifest": manifest_key,
     });
-
-    reporter.set(Phase::Writing, format!("writing manifest {name}"));
-    // One batch, manifest first: until `latest.json` names it, readers still
-    // see the manifest that was good before this run.
+    reporter.set(
+        Phase::Writing,
+        format!("writing manifest {}", manifest.name),
+    );
     write_json(
-        hub.as_ref(),
+        hub,
         cfg,
         &[
             (
                 manifest_key.as_str(),
-                serde_json::to_vec_pretty(&manifest)?,
+                serde_json::to_vec_pretty(manifest)?,
                 Some("application/json"),
             ),
             (
@@ -484,55 +622,17 @@ pub fn backup(cfg: &Config, reporter: &Reporter) -> Result<BackupReport> {
         ],
     )?;
 
-    // The bucket holds one manifest: this run's. Older ones are replaced,
-    // while objects stay so the next run can reuse them unread.
-    let deleted_manifests = {
-        reporter.set(Phase::Pruning, "replacing the previous manifest");
-        let stale: Vec<String> = hub
-            .list_files(&hub.manifests_prefix())?
-            .into_iter()
-            .map(|item| item.path)
-            .filter(|path| path != &manifest_key)
-            .collect();
-        if !stale.is_empty() {
-            hub.delete_keys(&stale)?;
-        }
-        stale.len()
-    };
-
-    let shards_reused = shards.iter().filter(|s| s.temp.is_none()).count();
-    let packed = shards.iter().map(|s| s.members).sum::<usize>();
-    reporter.set(
-        Phase::Done,
-        format!(
-            "{} file(s) in {} shard(s) ({} reused as they stood), {} byte(s) uploaded, {} file(s) re-hashed for nothing",
-            manifest.counts.files,
-            shards.len(),
-            shards_reused,
-            uploaded_bytes,
-            plan.reused
-        ),
-    );
-    Ok(BackupReport {
-        name,
-        manifest_key,
-        bucket: hub.bucket().to_string(),
-        root: manifest.root.clone(),
-        files: manifest.counts.files,
-        dirs: manifest.counts.dirs,
-        symlinks: manifest.counts.symlinks,
-        bytes: manifest.counts.bytes,
-        uploaded_bytes,
-        files_reused: plan.reused,
-        objects_reused,
-        shards: shards.len(),
-        shards_reused,
-        packed,
-        packed_bytes: shards.iter().map(|s| s.raw).sum(),
-        skipped,
-        deleted_manifests,
-        duration_ms: elapsed_ms(started),
-    })
+    reporter.set(Phase::Pruning, "replacing the previous manifest");
+    let stale: Vec<String> = hub
+        .list_files(&hub.manifests_prefix())?
+        .into_iter()
+        .map(|item| item.path)
+        .filter(|path| path != &manifest_key)
+        .collect();
+    if !stale.is_empty() {
+        hub.delete_keys(&stale)?;
+    }
+    Ok((manifest_key, stale.len()))
 }
 
 /// Paths that write themselves. A log line or a state save changes its file's
@@ -608,20 +708,42 @@ fn pack_shards(
     lost_names: &mut Vec<String>,
 ) -> Result<Vec<ShardBuild>> {
     let volatile: Vec<String> = VOLATILE.iter().map(|pattern| pattern.to_string()).collect();
+    let (steady, shifting) = by_volatility(entries, &volatile);
+    let previous_by_fingerprint = fingerprints(previous);
+    let (mut slots, tasks) = plan_groups(
+        cfg,
+        entries,
+        &previous_by_fingerprint,
+        known,
+        [steady, shifting],
+    );
+    build_groups(
+        cfg, entries, tasks, scratch, reporter, &mut slots, lost_names,
+    )?;
+    Ok(number(entries, slots))
+}
+
+/// Which files write themselves, and which stay put.
+fn by_volatility(entries: &[Entry], volatile: &[String]) -> (Vec<usize>, Vec<usize>) {
     let mut steady: Vec<usize> = Vec::new();
     let mut shifting: Vec<usize> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if entry.kind != Kind::File || entry.sha256.is_none() {
             continue;
         }
-        if scan::is_excluded(&entry.path, &volatile) {
+        if scan::is_excluded(&entry.path, volatile) {
             shifting.push(index);
         } else {
             steady.push(index);
         }
     }
+    (steady, shifting)
+}
 
-    let previous_by_fingerprint: HashMap<&str, &crate::ShardRef> = previous
+/// The previous manifest's shards by the fingerprint of what they hold, which is
+/// how a group of unchanged files is recognised as already stored.
+fn fingerprints<'a>(previous: Option<&'a Manifest>) -> HashMap<&'a str, &'a crate::ShardRef> {
+    previous
         .map(|manifest| {
             manifest
                 .shards
@@ -629,17 +751,28 @@ fn pack_shards(
                 .map(|shard| (shard.fingerprint.as_str(), shard))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    // Keep the final shard order deterministic, but build changed containers in
-    // parallel. Packing used to read and compress every changed shard on one
-    // thread after the parallel hash pass, leaving the machine mostly idle during
-    // the second full read of a first backup.
+/// A container that has to be built: its slot, its members, and its fingerprint.
+type GroupToBuild = (usize, Vec<usize>, Vec<pack::Member>, String);
+
+/// Decides which groups are already in the bucket and which must be built.
+///
+/// The final shard order stays deterministic, but changed containers are built in
+/// parallel: packing used to read and compress every changed shard on one thread
+/// after the parallel hash pass, leaving the machine mostly idle during the second
+/// full read of a first backup.
+fn plan_groups(
+    cfg: &Config,
+    entries: &[Entry],
+    previous_by_fingerprint: &HashMap<&str, &crate::ShardRef>,
+    known: &HashSet<String>,
+    sets: [Vec<usize>; 2],
+) -> (Vec<Option<ShardBuild>>, Vec<GroupToBuild>) {
     let mut slots: Vec<Option<ShardBuild>> = Vec::new();
-    let mut tasks: Vec<(usize, Vec<usize>, Vec<pack::Member>, String)> = Vec::new();
-    let whole = steady.len() + shifting.len();
-
-    for set in [steady, shifting] {
+    let mut tasks: Vec<GroupToBuild> = Vec::new();
+    for set in sets {
         let sizes: Vec<u64> = set.iter().map(|&index| entries[index].size).collect();
         for group in pack::group(&sizes) {
             let group: Vec<usize> = group.into_iter().map(|at| set[at]).collect();
@@ -675,109 +808,141 @@ fn pack_shards(
             }
         }
     }
+    (slots, tasks)
+}
 
-    if !tasks.is_empty() {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .min(tasks.len())
-            .min(8);
-        reporter.set(
-            Phase::Uploading,
-            format!(
-                "packing {whole} file(s) into {} container(s) using {workers} workers",
-                tasks.len()
-            ),
-        );
-
-        type BuiltShard = (usize, Vec<usize>, String, PathBuf, Result<pack::Built>);
-        let built: Vec<BuiltShard> = std::thread::scope(|scope| -> Result<Vec<_>> {
-            let mut handles = Vec::new();
-            for chunk in tasks.chunks(tasks.len().div_ceil(workers)) {
-                handles.push(scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|(position, group, members, fingerprint)| {
-                            let temp = scratch.join(format!("{fingerprint}.shard"));
-                            let result = pack::build(members, &cfg.root, &temp);
-                            (*position, group.clone(), fingerprint.clone(), temp, result)
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            let mut out = Vec::with_capacity(tasks.len());
-            for handle in handles {
-                out.extend(handle.join().map_err(|_| Error::Api {
-                    operation: "pack".into(),
-                    message: "a shard worker panicked".into(),
-                })?);
-            }
-            Ok(out)
-        })?;
-
-        for (position, group, _fingerprint, temp, built) in built {
-            let built = built?;
-            if built.sha256.is_empty() {
-                lost_names.extend(built.lost);
-                continue;
-            }
-            let mut held: Vec<usize> = Vec::with_capacity(group.len());
-            let mut as_packed: Vec<pack::Member> = Vec::with_capacity(group.len());
-            // Reconcile the files the container actually held with the scan. A
-            // live file may have changed or disappeared between the two passes.
-            // The original member list is reconstructed from the current entries
-            // and the build's drift/lost reports, preserving the same group order.
-            let lost: HashSet<&str> = built.lost.iter().map(String::as_str).collect();
-            let drifted: HashMap<&str, &pack::Drift> = built
-                .drifted
-                .iter()
-                .map(|item| (item.path.as_str(), item))
-                .collect();
-            for index in group {
-                let path = entries[index].path.clone();
-                if lost.contains(path.as_str()) {
-                    continue;
-                }
-                let member = if let Some(drift) = drifted.get(path.as_str()) {
-                    entries[index].size = drift.size;
-                    entries[index].sha256 = Some(drift.sha256.clone());
-                    pack::Member {
-                        path: drift.path.clone(),
-                        size: drift.size,
-                        sha256: drift.sha256.clone(),
-                    }
-                } else {
-                    pack::Member {
-                        path: path.clone(),
-                        size: entries[index].size,
-                        sha256: entries[index].sha256.clone().unwrap_or_default(),
-                    }
-                };
-                as_packed.push(member);
-                held.push(index);
-            }
-            if !built.drifted.is_empty() {
-                tracing::info!(
-                    "backup: {} file(s) moved while they were packed; the manifest names what was read: {}",
-                    built.drifted.len(),
-                    built.drifted[0].path
-                );
-            }
-            lost_names.extend(built.lost);
-            let fingerprint = pack::fingerprint(&as_packed);
-            slots[position] = Some(ShardBuild {
-                key: cfg.shard_key(&built.sha256),
-                size: built.size,
-                raw: held.iter().map(|&index| entries[index].size).sum(),
-                members: held.len(),
-                temp: Some(temp),
-                group: held,
-                sha256: built.sha256,
-                fingerprint,
-            });
-        }
+/// Builds the pending containers on several threads and fills their slots.
+fn build_groups(
+    cfg: &Config,
+    entries: &mut [Entry],
+    tasks: Vec<GroupToBuild>,
+    scratch: &Path,
+    reporter: &Reporter,
+    slots: &mut [Option<ShardBuild>],
+    lost_names: &mut Vec<String>,
+) -> Result<()> {
+    if tasks.is_empty() {
+        return Ok(());
     }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(tasks.len())
+        .min(8);
+    let whole: usize = slots.iter().flatten().map(|s| s.members).sum::<usize>()
+        + tasks
+            .iter()
+            .map(|(_, group, _, _)| group.len())
+            .sum::<usize>();
+    reporter.set(
+        Phase::Uploading,
+        format!(
+            "packing {whole} file(s) into {} container(s) using {workers} workers",
+            tasks.len()
+        ),
+    );
 
+    type BuiltShard = (usize, Vec<usize>, String, PathBuf, Result<pack::Built>);
+    let built: Vec<BuiltShard> = std::thread::scope(|scope| -> Result<Vec<_>> {
+        let mut handles = Vec::new();
+        for chunk in tasks.chunks(tasks.len().div_ceil(workers)) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|(position, group, members, fingerprint)| {
+                        let temp = scratch.join(format!("{fingerprint}.shard"));
+                        let result = pack::build(members, &cfg.root, &temp);
+                        (*position, group.clone(), fingerprint.clone(), temp, result)
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut out = Vec::with_capacity(tasks.len());
+        for handle in handles {
+            out.extend(handle.join().map_err(|_| Error::Api {
+                operation: "pack".into(),
+                message: "a shard worker panicked".into(),
+            })?);
+        }
+        Ok(out)
+    })?;
+
+    for (position, group, _fingerprint, temp, built) in built {
+        let built = built?;
+        if built.sha256.is_empty() {
+            lost_names.extend(built.lost);
+            continue;
+        }
+        let (held, as_packed) = reconcile(entries, &group, &built);
+        if !built.drifted.is_empty() {
+            tracing::info!(
+                "backup: {} file(s) moved while they were packed; the manifest names what was read: {}",
+                built.drifted.len(),
+                built.drifted[0].path
+            );
+        }
+        lost_names.extend(built.lost);
+        let fingerprint = pack::fingerprint(&as_packed);
+        slots[position] = Some(ShardBuild {
+            key: cfg.shard_key(&built.sha256),
+            size: built.size,
+            raw: held.iter().map(|&index| entries[index].size).sum(),
+            members: held.len(),
+            temp: Some(temp),
+            group: held,
+            sha256: built.sha256,
+            fingerprint,
+        });
+    }
+    Ok(())
+}
+
+/// Reconciles the files the container actually held with the scan.
+///
+/// A live file may have changed or disappeared between the two passes. The
+/// original member list is reconstructed from the current entries and the
+/// build's drift/lost reports, preserving the same group order.
+fn reconcile(
+    entries: &mut [Entry],
+    group: &[usize],
+    built: &pack::Built,
+) -> (Vec<usize>, Vec<pack::Member>) {
+    let lost: HashSet<&str> = built.lost.iter().map(String::as_str).collect();
+    let drifted: HashMap<&str, &pack::Drift> = built
+        .drifted
+        .iter()
+        .map(|item| (item.path.as_str(), item))
+        .collect();
+    let mut held: Vec<usize> = Vec::with_capacity(group.len());
+    let mut as_packed: Vec<pack::Member> = Vec::with_capacity(group.len());
+    for &index in group {
+        let path = entries[index].path.clone();
+        if lost.contains(path.as_str()) {
+            continue;
+        }
+        let member = if let Some(drift) = drifted.get(path.as_str()) {
+            entries[index].size = drift.size;
+            entries[index].sha256 = Some(drift.sha256.clone());
+            pack::Member {
+                path: drift.path.clone(),
+                size: drift.size,
+                sha256: drift.sha256.clone(),
+            }
+        } else {
+            pack::Member {
+                path: path.clone(),
+                size: entries[index].size,
+                sha256: entries[index].sha256.clone().unwrap_or_default(),
+            }
+        };
+        as_packed.push(member);
+        held.push(index);
+    }
+    (held, as_packed)
+}
+
+/// Drops the groups nothing was built for, and gives each file its shard number.
+fn number(entries: &mut [Entry], slots: Vec<Option<ShardBuild>>) -> Vec<ShardBuild> {
     let mut shards = Vec::with_capacity(slots.len());
     for shard in slots.into_iter().flatten() {
         let position = shards.len();
@@ -786,7 +951,7 @@ fn pack_shards(
         }
         shards.push(shard);
     }
-    Ok(shards)
+    shards
 }
 
 /// Build and send the containers the bucket turned out not to hold.
@@ -911,32 +1076,109 @@ fn restore_target_root(
     }
 }
 
+/// Rebuilds the tree the bucket holds.
+///
+/// Three things are written before anything is downloaded — directories,
+/// symlinks, and the empty files — and then the bytes arrive through one queue
+/// of range requests that any worker may take. What the run could not write it
+/// names: refusing the whole run over one file is what leaves a tree
+/// half-restored with no record of which half.
 pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<RestoreReport> {
     let started = std::time::Instant::now();
     cfg.validate()?;
     let hub = crate::open(cfg)?;
+    let (manifest, root) = opened(hub.as_ref(), cfg, root, reporter)?;
+
+    let mut problems: Vec<String> = Vec::new();
+    let (dirs, files, links) = sorted_entries(&manifest, &root, &mut problems);
+    let dirs_out = restore_dirs(&root, &dirs, &mut problems, reporter);
+    let links_out = restore_links(&root, &links, &mut problems, reporter);
+
+    let wanted_files = files.len();
+    let counters = Arc::new(Mutex::new((0usize, 0u64, 0usize)));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(problems));
+    let slowest: Arc<Mutex<(u64, String)>> = Arc::new(Mutex::new((0, String::new())));
+    // Where a container is held while its members are taken out of it. Not in the
+    // tree: what appears there is what the manifest names, and a shard is nobody's
+    // file. A v1 restore never writes in it.
+    let scratch = Scratch::new()?;
+
+    let mut plan = Downloads::new(counters.clone(), errors.clone(), reporter);
+    for (entry, path) in files {
+        plan.queue_file(cfg, &manifest, &entry, path);
+    }
+    plan.queue_shards(cfg, &manifest, scratch.path());
+
+    let transferring = download(hub.as_ref(), plan, &counters, &errors, &slowest, reporter)?;
+    let problems = errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (files_out, bytes, unchanged) = *counters.lock().unwrap_or_else(|e| e.into_inner());
+    let (slow_ms, slow_path) = slowest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tracing::info!(
+        "restore: {} of {wanted_files} file(s) written in {}ms, {unchanged} already current, {} failed",
+        files_out,
+        elapsed_ms(transferring),
+        problems.len(),
+    );
+    if !slow_path.is_empty() {
+        tracing::warn!("restore: slowest file {slow_path} took {slow_ms}ms");
+    }
+    if problems.is_empty() {
+        reporter.set(
+            Phase::Done,
+            format!("{files_out} file(s) restored under {}", root.display()),
+        );
+    } else {
+        reporter.set(
+            Phase::Failed,
+            format!(
+                "{files_out} file(s) written, {} could not be",
+                problems.len()
+            ),
+        );
+    }
+    // The containers were only ever a way to get many files down at once. What the
+    // tree holds afterwards is what the manifest names, and the scratch leaves with
+    // the run.
+    Ok(RestoreReport {
+        name: manifest.name.clone(),
+        root: root.display().to_string(),
+        files: files_out,
+        dirs: dirs_out,
+        symlinks: links_out,
+        bytes,
+        unchanged,
+        failed: problems,
+        duration_ms: elapsed_ms(started),
+    })
+}
+
+/// The manifest this restore works from, and the root it is allowed to write to.
+fn opened(
+    hub: &dyn Bucket,
+    cfg: &Config,
+    root: &Path,
+    reporter: &Reporter,
+) -> Result<(Manifest, PathBuf)> {
     let reading = std::time::Instant::now();
-    let manifest = latest_manifest(hub.as_ref())?
+    let manifest = latest_manifest(hub)?
         .ok_or_else(|| Error::Config("the bucket holds no backup yet".into()))?;
     // A legacy manifest stores paths relative to its original root. When the
     // API asks for the configured root, restore to that recorded root so an
     // upgrade from a single-root backup cannot write files into the wrong place.
     let target_root = restore_target_root(&cfg.root, root, &manifest.root);
-    let root = target_root.as_path();
     tracing::info!(
         "restore: manifest {} holds {} entries, read in {}ms",
         manifest.name,
         manifest.entries.len(),
         elapsed_ms(reading),
     );
-    fs::create_dir_all(root).map_err(|source| Error::Io {
-        path: root.display().to_string(),
+    fs::create_dir_all(&target_root).map_err(|source| Error::Io {
+        path: target_root.display().to_string(),
         source,
     })?;
-
     reporter.set(
         Phase::Writing,
-        format!("restoring {} into {}", manifest.name, root.display()),
+        format!("restoring {} into {}", manifest.name, target_root.display()),
     );
     reporter.set_totals(
         manifest.entries.len(),
@@ -947,8 +1189,18 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
             .map(|e| e.size)
             .sum(),
     );
+    Ok((manifest, target_root))
+}
 
-    let mut problems: Vec<String> = Vec::new();
+/// The manifest's entries in the order each kind is written: directories by
+/// depth, links by depth, and files with the path each one lands on.
+type Sorted<'a> = (Vec<&'a Entry>, Vec<(Entry, PathBuf)>, Vec<(Entry, PathBuf)>);
+
+fn sorted_entries<'a>(
+    manifest: &'a Manifest,
+    root: &Path,
+    problems: &mut Vec<String>,
+) -> Sorted<'a> {
     let mut dirs: Vec<&Entry> = Vec::new();
     let mut files: Vec<(Entry, PathBuf)> = Vec::new();
     let mut links: Vec<(Entry, PathBuf)> = Vec::new();
@@ -968,11 +1220,22 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
             Kind::Symlink => links.push((entry.clone(), path)),
         }
     }
-    // Shallowest first, so a parent directory always exists before its
-    // children are written into it.
+    // Shallowest first, so a parent directory always exists before its children
+    // are written into it.
     dirs.sort_by_key(|e| depth(&e.path));
+    links.sort_by_key(|(_, path)| path.components().count());
+    (dirs, files, links)
+}
+
+/// Makes every directory, shallowest first.
+fn restore_dirs(
+    root: &Path,
+    dirs: &[&Entry],
+    problems: &mut Vec<String>,
+    reporter: &Reporter,
+) -> usize {
     let mut dirs_out = 0usize;
-    for entry in dirs.clone() {
+    for entry in dirs {
         let Ok(path) = crate::join_under(root, &entry.path) else {
             continue;
         };
@@ -986,10 +1249,19 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
         }
         reporter.tick();
     }
+    dirs_out
+}
 
-    links.sort_by_key(|(_, path)| path.components().count());
+/// Makes every symlink, shallowest first, replacing one that points elsewhere.
+fn restore_links(
+    root: &Path,
+    links: &[(Entry, PathBuf)],
+    problems: &mut Vec<String>,
+    reporter: &Reporter,
+) -> usize {
     let mut links_out = 0usize;
-    for (entry, path) in &links {
+    for (entry, path) in links {
+        let _ = root;
         let want = entry.target.as_deref().unwrap_or_default();
         if fs::symlink_metadata(path).is_ok() {
             if read_link_text(path).as_deref() == Some(want) {
@@ -1016,91 +1288,110 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
         }
         reporter.tick();
     }
+    links_out
+}
 
-    let wanted_files = files.len();
-    let counters = Arc::new(Mutex::new((0usize, 0u64, 0usize)));
-    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(problems));
-    let slowest: Arc<Mutex<(u64, String)>> = Arc::new(Mutex::new((0, String::new())));
-    // Where a container is held while its members are taken out of it. Not in the
-    // tree: what appears there is what the manifest names, and a shard is nobody's
-    // file. A v1 restore never writes in it.
-    let scratch = Scratch::new()?;
+/// What a restore has to fetch: one slot per thing to download, and the pieces
+/// still owed for each of them.
+struct Downloads {
+    slots: Vec<Slot>,
+    queue: VecDeque<Piece>,
+    /// The files still owed by a container, by shard position. A file whose bytes
+    /// are already in the tree never appears here, which is why a warm restore of
+    /// a packed backup asks the bucket for nothing at all.
+    members: HashMap<usize, Vec<(String, MemberTarget)>>,
+    /// What the run has written so far: files, bytes, and files already current.
+    counters: Arc<Mutex<(usize, u64, usize)>>,
+    errors: Arc<Mutex<Vec<String>>>,
+    reporter: Reporter,
+}
 
-    // The unit of work is a range request, not a file. The bucket answers a
-    // download at a fraction of a megabyte per second per connection, so one
-    // ninety-megabyte binary is a seven-minute tail on a restore that is
-    // otherwise finished — and a single request cannot use more than one
-    // connection. A large file is therefore cut into pieces that land in the
-    // same temporary sibling at their own offsets, and any worker may take any
-    // piece of any file.
-    let mut slots: Vec<Slot> = Vec::new();
-    let mut queue: VecDeque<Piece> = VecDeque::new();
-    // The files still owed by a container, by shard position. A file whose bytes are
-    // already in the tree never appears here, which is why a warm restore of a packed
-    // backup asks the bucket for nothing at all.
-    let mut members: HashMap<usize, Vec<(String, MemberTarget)>> = HashMap::new();
-    for (entry, path) in files {
+impl Downloads {
+    fn new(
+        counters: Arc<Mutex<(usize, u64, usize)>>,
+        errors: Arc<Mutex<Vec<String>>>,
+        reporter: &Reporter,
+    ) -> Self {
+        Self {
+            slots: Vec::new(),
+            queue: VecDeque::new(),
+            members: HashMap::new(),
+            counters,
+            errors,
+            reporter: reporter.clone(),
+        }
+    }
+
+    /// Files whose bytes are already in the tree are settled here and never
+    /// fetched; everything else becomes a slot.
+    fn add_slot(&mut self, slot: Slot) {
+        let index = self.slots.len();
+        let ranges = ranges_for(slot.size);
+        self.queue.extend(ranges.iter().map(|(first, last)| Piece {
+            slot: index,
+            first: *first,
+            last: *last,
+            attempts: 0,
+        }));
+        let mut slot = slot;
+        slot.index = index;
+        // Only the worker that takes the last piece finalises the slot, so the
+        // count has to be the number of pieces queued here.
+        slot.outstanding = AtomicUsize::new(ranges.len());
+        self.slots.push(slot);
+    }
+}
+
+/// Queues one file: the bytes it still needs, if any.
+///
+/// The unit of work is a range request, not a file. The bucket answers a
+/// download at a fraction of a megabyte per second per connection, so one
+/// ninety-megabyte binary is a seven-minute tail on a restore that is otherwise
+/// finished — and a single request cannot use more than one connection. A large
+/// file is therefore cut into pieces that land in the same temporary sibling at
+/// their own offsets, and any worker may take any piece of any file.
+impl Downloads {
+    fn queue_file(&mut self, cfg: &Config, manifest: &Manifest, entry: &Entry, path: PathBuf) {
         let label = entry.path.clone();
         let want = entry.sha256.clone().unwrap_or_default();
-        if let Ok(found) = fs::symlink_metadata(&path) {
-            if found.is_file() && found.len() == entry.size {
-                // A restore is the only writer of a restored file's stamp, so an
-                // mtime that matches is enough to know the bytes are current.
-                let fresh = entry.mtime > 0 && found.mtime() == entry.mtime;
-                let same = !want.is_empty() && scan::hash_file(&path).is_ok_and(|got| got == want);
-                if fresh || same {
-                    if let Err(source) = fs::set_permissions(
-                        &path,
-                        fs::Permissions::from_mode(entry.mode.max(0o600)),
-                    ) {
-                        note(&errors, format!("{label}: set mode: {source}"));
-                    } else {
-                        set_mtime(&path, entry.mtime);
-                        counters.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
-                    }
-                    reporter.advance(1, entry.size);
-                    continue;
-                }
-            } else if !found.is_file() {
-                // Something else occupies the path: a symlink, or a directory
-                // where a file belongs. Refusing to replace a directory is how a
-                // restore dies at the moment the machine needs it most.
-                if found.is_dir() {
-                    tracing::warn!(
-                        "restore: {label} is a directory in a file's place; replacing it"
-                    );
-                }
-                let removing = if found.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                if let Err(source) = removing {
-                    note(&errors, format!("{label}: replace what is there: {source}"));
-                    reporter.tick();
-                    continue;
-                }
+        if Self::already_current(entry, &path, &want) {
+            if let Err(source) =
+                fs::set_permissions(&path, fs::Permissions::from_mode(entry.mode.max(0o600)))
+            {
+                note(&self.errors, format!("{label}: set mode: {source}"));
+            } else {
+                set_mtime(&path, entry.mtime);
+                self.counters.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
             }
+            self.reporter.advance(1, entry.size);
+            return;
+        }
+        if !Self::make_room(entry, &path, &self.errors) {
+            self.reporter.tick();
+            return;
         }
         if let Some(parent) = path.parent() {
             if let Err(source) = fs::create_dir_all(parent) {
-                note(&errors, format!("{label}: {}: {source}", parent.display()));
-                reporter.tick();
-                continue;
+                note(
+                    &self.errors,
+                    format!("{label}: {}: {source}", parent.display()),
+                );
+                self.reporter.tick();
+                return;
             }
         }
         if entry.size == 0 {
             // Nothing to fetch: an empty file is entirely its own content.
             if let Err(source) = fs::File::create(&path) {
-                note(&errors, format!("{label}: create: {source}"));
-                reporter.tick();
-                continue;
+                note(&self.errors, format!("{label}: create: {source}"));
+                self.reporter.tick();
+                return;
             }
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(entry.mode.max(0o600)));
             set_mtime(&path, entry.mtime);
-            counters.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
-            reporter.tick();
-            continue;
+            self.counters.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+            self.reporter.tick();
+            return;
         }
         // Packed or standing alone. A file the manifest put inside a container waits
         // for that container; one it stored as its own object is fetched here, which
@@ -1110,13 +1401,13 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
                 // A number past the end of the shard list is this file's problem, and
                 // no reason to abandon the rest of the tree.
                 note(
-                    &errors,
+                    &self.errors,
                     format!("{label}: shard {at} is not in this manifest"),
                 );
-                reporter.tick();
-                continue;
+                self.reporter.tick();
+                return;
             }
-            members.entry(at).or_default().push((
+            self.members.entry(at).or_default().push((
                 label,
                 MemberTarget {
                     temp: crate::hub::temp_path(&path),
@@ -1129,23 +1420,24 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
                     mtime: entry.mtime,
                 },
             ));
-            continue;
+            return;
         }
         let Some(key) = entry.object_key(&cfg.prefix) else {
-            note(&errors, format!("{label}: no object key"));
-            reporter.tick();
-            continue;
+            note(&self.errors, format!("{label}: no object key"));
+            self.reporter.tick();
+            return;
         };
         let temp = crate::hub::temp_path(&path);
         if let Err(source) = sized_temp(&temp, entry.size) {
-            note(&errors, format!("{label}: {}: {source}", temp.display()));
-            reporter.tick();
-            continue;
+            note(
+                &self.errors,
+                format!("{label}: {}: {source}", temp.display()),
+            );
+            self.reporter.tick();
+            return;
         }
-        let ranges = ranges_for(entry.size);
-        let index = slots.len();
-        slots.push(Slot {
-            index,
+        self.add_slot(Slot {
+            index: 0,
             label,
             key,
             path,
@@ -1156,71 +1448,117 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
             mtime: entry.mtime,
             seal: Seal::File,
             shard: None,
-            outstanding: AtomicUsize::new(ranges.len()),
+            outstanding: AtomicUsize::new(0),
             failed: Mutex::new(None),
             verifies: AtomicUsize::new(0),
             started: std::time::Instant::now(),
         });
-        queue.extend(ranges.into_iter().map(|(first, last)| Piece {
-            slot: index,
-            first,
-            last,
-            attempts: 0,
-        }));
     }
 
-    // One slot per container that still owes a file. This is where packing earns its
-    // keep: thirty-odd requests, each range-split like a large file and carried by
-    // whichever worker is free, instead of nineteen thousand of them.
-    let mut groups: Vec<(usize, Vec<(String, MemberTarget)>)> = members.into_iter().collect();
-    groups.sort_by_key(|(at, _)| *at);
-    for (at, group) in groups {
-        let Some(shard) = manifest.shards.get(at) else {
-            continue;
+    /// Whether the file on disk is already the one the manifest names.
+    ///
+    /// A restore is the only writer of a restored file's stamp, so an mtime that
+    /// matches is enough to know the bytes are current; otherwise it is hashed.
+    fn already_current(entry: &Entry, path: &Path, want: &str) -> bool {
+        let Ok(found) = fs::symlink_metadata(path) else {
+            return false;
         };
-        let seal = Arc::new(Mutex::new(ShardSeal {
-            targets: group.into_iter().collect(),
-        }));
-        if shard.size == 0 {
-            // There is nothing to fetch from an empty object, and a file nobody could
-            // write is named rather than left silent.
-            let lost = seal.lock().unwrap_or_else(|e| e.into_inner()).owed();
-            for label in lost {
-                note(&errors, format!("{label}: its shard is empty"));
-                reporter.tick();
-            }
-            continue;
+        if !found.is_file() || found.len() != entry.size {
+            return false;
         }
-        let temp = scratch.path().join(format!("restore-{at}.shard"));
-        let ranges = ranges_for(shard.size);
-        let index = slots.len();
-        slots.push(Slot {
-            index,
-            label: format!("shard {at}/{}", manifest.shards.len()),
-            key: shard.object_key(&cfg.prefix),
-            // A container has no name in the tree: its members are what appear there.
-            path: temp.clone(),
-            temp,
-            want: shard.sha256.clone(),
-            size: shard.size,
-            mode: 0,
-            mtime: 0,
-            seal: Seal::Shard,
-            shard: Some(seal),
-            outstanding: AtomicUsize::new(ranges.len()),
-            failed: Mutex::new(None),
-            verifies: AtomicUsize::new(0),
-            started: std::time::Instant::now(),
-        });
-        queue.extend(ranges.into_iter().map(|(first, last)| Piece {
-            slot: index,
-            first,
-            last,
-            attempts: 0,
-        }));
+        let fresh = entry.mtime > 0 && found.mtime() == entry.mtime;
+        let same = !want.is_empty() && scan::hash_file(path).is_ok_and(|got| got == want);
+        fresh || same
     }
-    let slots = Arc::new(slots);
-    let queue = Arc::new(Mutex::new(queue));
+
+    /// Clears whatever occupies a file's path, and says whether the path is now free.
+    fn make_room(entry: &Entry, path: &Path, errors: &Mutex<Vec<String>>) -> bool {
+        let Ok(found) = fs::symlink_metadata(path) else {
+            return true;
+        };
+        if found.is_file() {
+            return true;
+        }
+        let label = &entry.path;
+        // Something else occupies the path: a symlink, or a directory where a file
+        // belongs. Refusing to replace a directory is how a restore dies at the
+        // moment the machine needs it most.
+        if found.is_dir() {
+            tracing::warn!("restore: {label} is a directory in a file's place; replacing it");
+            if let Err(source) = fs::remove_dir_all(path) {
+                note(errors, format!("{label}: replace what is there: {source}"));
+                return false;
+            }
+            return true;
+        }
+        if let Err(source) = fs::remove_file(path) {
+            note(errors, format!("{label}: replace what is there: {source}"));
+            return false;
+        }
+        true
+    }
+
+    /// Queues one slot per container that still owes a file.
+    ///
+    /// This is where packing earns its keep: thirty-odd requests, each range-split
+    /// like a large file and carried by whichever worker is free, instead of
+    /// nineteen thousand of them.
+    fn queue_shards(&mut self, cfg: &Config, manifest: &Manifest, scratch: &Path) {
+        let mut groups: Vec<(usize, Vec<(String, MemberTarget)>)> =
+            std::mem::take(&mut self.members).into_iter().collect();
+        groups.sort_by_key(|(at, _)| *at);
+        for (at, group) in groups {
+            let Some(shard) = manifest.shards.get(at) else {
+                continue;
+            };
+            let seal = Arc::new(Mutex::new(ShardSeal {
+                targets: group.into_iter().collect(),
+            }));
+            if shard.size == 0 {
+                // There is nothing to fetch from an empty object, and a file nobody
+                // could write is named rather than left silent.
+                let lost = seal.lock().unwrap_or_else(|e| e.into_inner()).owed();
+                for label in lost {
+                    note(&self.errors, format!("{label}: its shard is empty"));
+                    self.reporter.tick();
+                }
+                continue;
+            }
+            let temp = scratch.join(format!("restore-{at}.shard"));
+            self.add_slot(Slot {
+                index: 0,
+                label: format!("shard {at}/{}", manifest.shards.len()),
+                key: shard.object_key(&cfg.prefix),
+                // A container has no name in the tree: its members are what appear there.
+                path: temp.clone(),
+                temp,
+                want: shard.sha256.clone(),
+                size: shard.size,
+                mode: 0,
+                mtime: 0,
+                seal: Seal::Shard,
+                shard: Some(seal),
+                outstanding: AtomicUsize::new(0),
+                failed: Mutex::new(None),
+                verifies: AtomicUsize::new(0),
+                started: std::time::Instant::now(),
+            });
+        }
+    }
+}
+
+/// Carries every piece in the queue, then returns the instant the transfer
+/// started so the caller can say how long it took.
+fn download(
+    hub: &dyn Bucket,
+    plan: Downloads,
+    counters: &Mutex<(usize, u64, usize)>,
+    errors: &Mutex<Vec<String>>,
+    slowest: &Mutex<(u64, String)>,
+    reporter: &Reporter,
+) -> Result<std::time::Instant> {
+    let slots = Arc::new(plan.slots);
+    let queue = Arc::new(Mutex::new(plan.queue));
     // One window on the bucket per worker. A `reqwest` blocking client drives
     // every request it is handed from a single internal thread, so workers that
     // share one client queue behind each other — and behind whatever one of them
@@ -1231,14 +1569,8 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
     let transferring = std::time::Instant::now();
     std::thread::scope(|scope| {
         for downloader in &downloaders {
-            let (slots, queue, counters, errors, slowest, reporter) = (
-                &slots,
-                &queue,
-                &counters,
-                &errors,
-                &slowest,
-                reporter.clone(),
-            );
+            let (slots, queue, counters, errors, slowest, reporter) =
+                (&slots, &queue, counters, errors, slowest, reporter.clone());
             scope.spawn(move || loop {
                 let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                 let Some(piece) = next else { break };
@@ -1259,50 +1591,7 @@ pub fn restore(cfg: &Config, root: &Path, reporter: &Reporter) -> Result<Restore
             });
         }
     });
-    let problems = errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (files_out, bytes, unchanged) = *counters.lock().unwrap_or_else(|e| e.into_inner());
-    let (slow_ms, slow_path) = slowest.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    tracing::info!(
-        "restore: {} of {wanted_files} file(s) written in {}ms, {unchanged} already current, {} failed",
-        files_out,
-        elapsed_ms(transferring),
-        problems.len(),
-    );
-    if !slow_path.is_empty() {
-        tracing::warn!("restore: slowest file {slow_path} took {slow_ms}ms");
-    }
-
-    if !problems.is_empty() {
-        // Whatever the run could write, it wrote, and then it says which files
-        // it could not. Refusing the whole run over one of them is what left a
-        // tree half-restored with no record of which half.
-        reporter.set(
-            Phase::Failed,
-            format!(
-                "{files_out} file(s) written, {} could not be",
-                problems.len()
-            ),
-        );
-    } else {
-        reporter.set(
-            Phase::Done,
-            format!("{files_out} file(s) restored under {}", root.display()),
-        );
-    }
-    // The containers were only ever a way to get many files down at once. What the
-    // tree holds afterwards is what the manifest names, and the scratch leaves with
-    // the run.
-    Ok(RestoreReport {
-        name: manifest.name.clone(),
-        root: root.display().to_string(),
-        files: files_out,
-        dirs: dirs_out,
-        symlinks: links_out,
-        bytes,
-        unchanged,
-        failed: problems,
-        duration_ms: elapsed_ms(started),
-    })
+    Ok(transferring)
 }
 
 /// What a settled slot's bytes turn into: a file that stands as an object of its
@@ -2385,37 +2674,26 @@ mod tests {
         format!("/buckets/u/b/resolve/{prefix}/shards/{}/{}", &sha[..2], sha)
     }
 
-    /// A bucket holding containers packed from `bodies`, and a v2 manifest naming
-    /// them. `shards` says how many members go in each container, in the order they
-    /// are listed; `missing` says which containers the bucket does not have.
-    ///
-    /// The directories and links are added by the fixture rather than passed in, so
-    /// every packed restore test also proves the two kinds that stay outside the
-    /// containers.
-    fn packed_tree_with(
-        name: &str,
+    /// What a fixture's containers produced: the manifest's file entries, the
+    /// shard references, and the routes the fake bucket answers on.
+    type PackedContainers = (
+        Vec<Entry>,
+        Vec<ShardRef>,
+        HashMap<String, Route>,
+        HashMap<String, String>,
+    );
+
+    /// Packs the bodies into the containers the test describes, and returns the
+    /// entries the manifest names, the shard references, and the routes the fake
+    /// bucket answers on: one per container, and a `urls` entry per position.
+    fn packed_containers(
+        source: &Path,
         bodies: &[(String, Vec<u8>)],
         shards: &[usize],
         missing: &[usize],
         short: Option<usize>,
-        alter: impl FnOnce(&mut Manifest),
-    ) -> Tree {
-        let source =
-            std::env::temp_dir().join(format!("aix-packed-src-{name}-{}", std::process::id()));
-        let dir = std::env::temp_dir().join(format!("aix-packed-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&source);
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&source).expect("a packing root");
-        fs::create_dir_all(&dir).expect("a restore root");
-        let prefix = "aixodia/root";
-
-        for (path, body) in bodies {
-            let full = source.join(path);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent).expect("a parent directory");
-            }
-            fs::write(&full, body).expect("a file to pack");
-        }
+        prefix: &str,
+    ) -> PackedContainers {
         let mut entries: Vec<Entry> = Vec::new();
         let mut routes: HashMap<String, Route> = HashMap::new();
         let mut urls: HashMap<String, String> = HashMap::new();
@@ -2480,6 +2758,13 @@ mod tests {
             );
             urls.insert(format!(":{position}"), url);
         }
+        (entries, refs, routes, urls)
+    }
+
+    /// The two kinds of entry that stay outside the containers, so every packed
+    /// restore test also proves a directory and a symlink arrive.
+    fn outside_containers() -> Vec<Entry> {
+        let mut entries = Vec::new();
         entries.push(Entry {
             path: "sub".into(),
             kind: Kind::Dir,
@@ -2501,6 +2786,44 @@ mod tests {
             shard: None,
         });
 
+        entries
+    }
+
+    /// A bucket holding containers packed from `bodies`, and a v2 manifest naming
+    /// them. `shards` says how many members go in each container, in the order they
+    /// are listed; `missing` says which containers the bucket does not have.
+    ///
+    /// The directories and links are added by the fixture rather than passed in, so
+    /// every packed restore test also proves the two kinds that stay outside the
+    /// containers.
+    fn packed_tree_with(
+        name: &str,
+        bodies: &[(String, Vec<u8>)],
+        shards: &[usize],
+        missing: &[usize],
+        short: Option<usize>,
+        alter: impl FnOnce(&mut Manifest),
+    ) -> Tree {
+        let source =
+            std::env::temp_dir().join(format!("aix-packed-src-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aix-packed-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&source);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&source).expect("a packing root");
+        fs::create_dir_all(&dir).expect("a restore root");
+        let prefix = "aixodia/root";
+
+        for (path, body) in bodies {
+            let full = source.join(path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("a parent directory");
+            }
+            fs::write(&full, body).expect("a file to pack");
+        }
+
+        let (mut entries, refs, mut routes, urls) =
+            packed_containers(&source, bodies, shards, missing, short, prefix);
+        entries.extend(outside_containers());
         let mut manifest = Manifest {
             version: 2,
             name: "test".into(),

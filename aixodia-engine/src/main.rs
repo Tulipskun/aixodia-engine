@@ -171,50 +171,14 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     let store = Store::for_this_engine()?;
     tracing::info!("local state {}", Store::path().display());
 
+    // The socket is up before anything else, answering "starting" until the
+    // real routes are installed: a host that restarts the engine should see a
+    // refusal for a second, not a connection error.
     let listener = listen();
-
     let routes: SharedRoutes = Arc::new(tokio::sync::RwLock::new(None));
-    let booting = routes.clone();
-    let boot_instance = keys.name().to_string();
     let public_name: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
-    let boot_name = public_name.clone();
-    let boot = Router::new().fallback(move |mut request: axum::extract::Request| {
-        let booting = booting.clone();
-        let boot_instance = boot_instance.clone();
-        let boot_name = boot_name.clone();
-        async move {
-            if let Some(name) = boot_name.get() {
-                registry::take_name(name, &mut request);
-            }
-            if let Some(router) = booting.read().await.clone() {
-                return router
-                    .oneshot(request)
-                    .await
-                    .unwrap_or_else(|never| match never {});
-            }
-            if request.uri().path() == "/healthz" {
-                let body = json!({
-                    "ok": true,
-                    "instance": boot_instance,
-                    "version": aixodia_io::gateway::VERSION,
-                    "pid": std::process::id(),
-                    "update": "signal:USR1",
-                    "starting": true,
-                });
-                return (StatusCode::OK, axum::Json(body)).into_response();
-            }
-            (StatusCode::SERVICE_UNAVAILABLE, "engine is starting").into_response()
-        }
-    });
-    let shutting_down = cancel.clone();
-    let mut serving_task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            boot.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { shutting_down.cancelled().await })
-        .await
-    });
+    let boot = boot_router(routes.clone(), keys.name().to_string(), public_name.clone());
+    let mut serving_task = spawn_serving(listener, boot, cancel.clone());
 
     // The owner is decided by `aixodia start`; an engine with no owner file
     // still runs, but nobody can sign in. Saying so at boot is cheaper than a
@@ -246,114 +210,13 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     d1log::info("engine started");
     tracing::info!("engine started");
 
-    let gateway = Arc::new(Gateway::new());
-    gateway.set_state_store(Arc::new(store.clone()));
-    gateway.set_started_at(tunnel::started_at());
-    gateway.set_instance(keys.name());
-    gateway.set_log_reader(Arc::new(|limit: i64, level: &str| {
-        d1log::recent(limit, level)
-            .into_iter()
-            .map(serde_json::Value::Object)
-            .collect()
-    }));
+    let gateway = build_gateway(&store, keys.name());
 
     let terminal_server = TerminalServer::new(daemon_url.to_string());
     let screen = screen::ScreenHub::new(daemon_url.to_string());
-    {
-        let file = std::env::var("AIXODIA_SCREEN_CONF")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| home_dir().join("screen.conf"));
-        let mut browser = None;
-        match std::fs::read_to_string(&file) {
-            Ok(text) => {
-                browser = screen_values(&text, "browser")
-                    .find(|value| !value.is_empty())
-                    .map(str::to_owned);
-                if let Some(fps) = screen_fps(&text) {
-                    screen.set_fps(fps);
-                    tracing::info!(
-                        "screen frame rate {} fps from {}",
-                        screen.fps(),
-                        file.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => tracing::warn!("screen: cannot read {}: {err}", file.display()),
-        }
-        aixodia_screen::launch::configure_browser(browser, home_dir().join("browser-profiles"));
-    }
-    {
-        let vnc_file = std::env::var("AIXODIA_RFB_CONF")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| home_dir().join("vnc.conf"));
-        let vnc = match std::fs::read_to_string(&vnc_file) {
-            Ok(text) => {
-                tracing::info!("vnc (RFB) settings from {}", vnc_file.display());
-                screen::rfb::Settings::parse(&text)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                screen::rfb::Settings::default()
-            }
-            Err(err) => {
-                tracing::warn!("vnc (RFB) cannot read {}: {err}", vnc_file.display());
-                screen::rfb::Settings::default()
-            }
-        };
-        let environment_off = matches!(
-            std::env::var("AIXODIA_RFB").as_deref(),
-            Ok("0" | "off" | "no")
-        );
-        if !vnc.off && !environment_off {
-            let port = vnc
-                .port
-                .or_else(|| {
-                    std::env::var("AIXODIA_RFB_PORT")
-                        .ok()
-                        .and_then(|port| port.parse().ok())
-                })
-                .unwrap_or(5900);
-            let host = vnc
-                .host
-                .clone()
-                .or_else(|| std::env::var("AIXODIA_RFB_HOST").ok())
-                .filter(|host| !host.trim().is_empty())
-                .unwrap_or_else(|| "127.0.0.1".to_string());
-            if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-                tracing::warn!("vnc (RFB) on {host}: no password, so anyone who can reach that address can use this desktop");
-            }
-            let log_path = vnc.input_log.clone().or_else(|| {
-                std::env::var("AIXODIA_RFB_INPUT_LOG")
-                    .ok()
-                    .filter(|path| !path.trim().is_empty())
-            });
-            let record = match log_path {
-                Some(path) => match std::fs::File::create(&path) {
-                    Ok(file) => {
-                        tracing::info!("vnc (RFB) recording input to {path}");
-                        Some(std::sync::Arc::new(std::sync::Mutex::new(
-                            std::io::BufWriter::new(file),
-                        )))
-                    }
-                    Err(err) => {
-                        tracing::warn!("vnc (RFB) not recording input: {err}");
-                        None
-                    }
-                },
-                None => None,
-            };
-            match screen::rfb::start(screen::rfb::Config {
-                port,
-                host: host.clone(),
-                quality: vnc.quality.unwrap_or(75),
-                tile: 64,
-                record,
-            }) {
-                Ok(port) => tracing::info!("vnc (RFB) listening on {host}:{port}"),
-                Err(err) => tracing::warn!("vnc (RFB) not started: {err}"),
-            }
-        }
-    }
+    configure_screen(&screen);
+    start_vnc();
+
     let terminal = Arc::new(terminal_server);
     terminal.set_logf(Arc::new(|message| {
         d1log::info(message.clone());
@@ -409,6 +272,173 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The router the listening socket starts with: "starting" until `run` has
+/// something to install, then every request goes to it.
+fn boot_router(
+    routes: SharedRoutes,
+    instance: String,
+    public_name: Arc<std::sync::OnceLock<String>>,
+) -> Router {
+    Router::new().fallback(move |mut request: axum::extract::Request| {
+        let booting = routes.clone();
+        let boot_instance = instance.clone();
+        let boot_name = public_name.clone();
+        async move {
+            if let Some(name) = boot_name.get() {
+                registry::take_name(name, &mut request);
+            }
+            if let Some(router) = booting.read().await.clone() {
+                return router
+                    .oneshot(request)
+                    .await
+                    .unwrap_or_else(|never| match never {});
+            }
+            if request.uri().path() == "/healthz" {
+                let body = json!({
+                    "ok": true,
+                    "instance": boot_instance,
+                    "version": aixodia_io::gateway::VERSION,
+                    "pid": std::process::id(),
+                    "update": "signal:USR1",
+                    "starting": true,
+                });
+                return (StatusCode::OK, axum::Json(body)).into_response();
+            }
+            (StatusCode::SERVICE_UNAVAILABLE, "engine is starting").into_response()
+        }
+    })
+}
+
+/// Serve until the token cancels; the handle is awaited at the end of `run`.
+fn spawn_serving(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { cancel.cancelled().await })
+        .await
+    })
+}
+
+/// The gateway the HTTP surface is built on: what it knows about itself, and
+/// how it reads back its own log.
+fn build_gateway(store: &Store, instance: &str) -> Arc<Gateway> {
+    let gateway = Arc::new(Gateway::new());
+    gateway.set_state_store(Arc::new(store.clone()));
+    gateway.set_started_at(tunnel::started_at());
+    gateway.set_instance(instance);
+    gateway.set_log_reader(Arc::new(|limit: i64, level: &str| {
+        d1log::recent(limit, level)
+            .into_iter()
+            .map(serde_json::Value::Object)
+            .collect()
+    }));
+    gateway
+}
+
+/// Frame rate and browser from `screen.conf`, if the host wrote one.
+fn configure_screen(screen: &screen::ScreenHub) {
+    let file = std::env::var("AIXODIA_SCREEN_CONF")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| home_dir().join("screen.conf"));
+    let mut browser = None;
+    match std::fs::read_to_string(&file) {
+        Ok(text) => {
+            browser = screen_values(&text, "browser")
+                .find(|value| !value.is_empty())
+                .map(str::to_owned);
+            if let Some(fps) = screen_fps(&text) {
+                screen.set_fps(fps);
+                tracing::info!(
+                    "screen frame rate {} fps from {}",
+                    screen.fps(),
+                    file.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!("screen: cannot read {}: {err}", file.display()),
+    }
+    aixodia_screen::launch::configure_browser(browser, home_dir().join("browser-profiles"));
+}
+
+/// The VNC door, if `vnc.conf` (or the environment) asks for it.
+fn start_vnc() {
+    let vnc_file = std::env::var("AIXODIA_RFB_CONF")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| home_dir().join("vnc.conf"));
+    let vnc = match std::fs::read_to_string(&vnc_file) {
+        Ok(text) => {
+            tracing::info!("vnc (RFB) settings from {}", vnc_file.display());
+            screen::rfb::Settings::parse(&text)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => screen::rfb::Settings::default(),
+        Err(err) => {
+            tracing::warn!("vnc (RFB) cannot read {}: {err}", vnc_file.display());
+            screen::rfb::Settings::default()
+        }
+    };
+    let environment_off = matches!(
+        std::env::var("AIXODIA_RFB").as_deref(),
+        Ok("0" | "off" | "no")
+    );
+    if vnc.off || environment_off {
+        return;
+    }
+    let port = vnc
+        .port
+        .or_else(|| {
+            std::env::var("AIXODIA_RFB_PORT")
+                .ok()
+                .and_then(|port| port.parse().ok())
+        })
+        .unwrap_or(5900);
+    let host = vnc
+        .host
+        .clone()
+        .or_else(|| std::env::var("AIXODIA_RFB_HOST").ok())
+        .filter(|host| !host.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        tracing::warn!("vnc (RFB) on {host}: no password, so anyone who can reach that address can use this desktop");
+    }
+    let log_path = vnc.input_log.clone().or_else(|| {
+        std::env::var("AIXODIA_RFB_INPUT_LOG")
+            .ok()
+            .filter(|path| !path.trim().is_empty())
+    });
+    let record = match log_path {
+        Some(path) => match std::fs::File::create(&path) {
+            Ok(file) => {
+                tracing::info!("vnc (RFB) recording input to {path}");
+                Some(std::sync::Arc::new(std::sync::Mutex::new(
+                    std::io::BufWriter::new(file),
+                )))
+            }
+            Err(err) => {
+                tracing::warn!("vnc (RFB) not recording input: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+    match screen::rfb::start(screen::rfb::Config {
+        port,
+        host: host.clone(),
+        quality: vnc.quality.unwrap_or(75),
+        tile: 64,
+        record,
+    }) {
+        Ok(port) => tracing::info!("vnc (RFB) listening on {host}:{port}"),
+        Err(err) => tracing::warn!("vnc (RFB) not started: {err}"),
+    }
 }
 
 /// The router the listening socket dispatches to, empty until it is built.

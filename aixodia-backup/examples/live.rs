@@ -11,22 +11,8 @@ use std::path::{Path, PathBuf};
 use aixodia_backup::{scan, Config, Hub, Reporter};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let root = PathBuf::from(args.next().expect("usage: live <root> <prefix> [purge]"));
-    let prefix = args
-        .next()
-        .unwrap_or_else(|| "aixodia-selftest/live".to_string());
-    let purge = args.next().as_deref() == Some("purge");
-    let prefix_for_cfg = prefix.clone();
-    let token = std::env::var("HF_TOKEN").expect("HF_TOKEN");
-
-    let cfg = Config {
-        token,
-        bucket: "kyomu53n/Bucket".into(),
-        prefix: prefix_for_cfg,
-        root: root.clone(),
-        ..Default::default()
-    };
+    let options = Options::from_args();
+    let cfg = options.config();
 
     // Taken before the walk, so any file newer than this was written after the
     // manifest read it and is allowed to disagree with the restored copy.
@@ -35,35 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    let reporter = Reporter::new("live-backup");
-    let report = aixodia_backup::backup(&cfg, &reporter)?;
-    println!(
-        "backup {}: {} files, {} dirs, {} links, {} bytes, uploaded {}, reused {} files / {} objects, {} skipped, replaced {} manifest(s), {} ms",
-        report.name,
-        report.files,
-        report.dirs,
-        report.symlinks,
-        report.bytes,
-        report.uploaded_bytes,
-        report.files_reused,
-        report.objects_reused,
-        report.skipped.len(),
-        report.deleted_manifests,
-        report.duration_ms
-    );
-    for line in &report.skipped {
-        println!("  skipped: {line}");
-    }
-
-    let again = aixodia_backup::backup(&cfg, &Reporter::new("live-backup-2"))?;
-    println!(
-        "backup {} (incremental): uploaded {}, reused {} files / {} objects, {} ms",
-        again.name,
-        again.uploaded_bytes,
-        again.files_reused,
-        again.objects_reused,
-        again.duration_ms
-    );
+    backup_twice(&cfg)?;
 
     let into = std::env::temp_dir().join(format!("aix-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&into);
@@ -81,53 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         started.elapsed().as_millis()
     );
 
-    let before = fingerprint(&root)?;
-    let after = fingerprint(&into)?;
-    if before == after {
-        println!("MATCH: {} entries identical", before.len());
-    } else {
-        // The source is a live machine: the engine writes its own log while this
-        // runs, so a file the manifest read at second N legitimately differs
-        // from the same file at second N+6. What must never happen is a restored
-        // file that does not match what the manifest recorded, or an entry the
-        // manifest named and the restore did not write.
-        let mut churned = 0usize;
-        let mut wrong = 0usize;
-        for (path, hash) in &before {
-            match after.get(path) {
-                Some(got) if got == hash => {}
-                Some(got) => {
-                    if touched_after(&root.join(path), wrote_at) {
-                        churned += 1;
-                        println!("  CHURN {path}: source moved on after the manifest");
-                    } else {
-                        wrong += 1;
-                        println!("  DIFF {path}: wanted {hash}, got {got}");
-                    }
-                }
-                None => {
-                    wrong += 1;
-                    println!("  MISSING {path}");
-                }
-            }
-        }
-        for path in after.keys() {
-            if !before.contains_key(path) {
-                println!("  EXTRA {path}");
-                wrong += 1;
-            }
-        }
-        if wrong > 0 {
-            return Err(
-                format!("the restored tree does not match the source ({wrong} entries)").into(),
-            );
-        }
-        println!(
-            "MATCH: {} entries restored, {} files the source changed after the manifest",
-            after.len(),
-            churned
-        );
-    }
+    compare(&options.root, &into, wrote_at)?;
 
     // Re-restore: everything should be recognised as already correct.
     let again = std::time::Instant::now();
@@ -140,19 +52,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let _ = std::fs::remove_dir_all(&into);
-    if purge {
-        let hub = Hub::new(&cfg)?;
+    if options.purge {
+        options.purge_bucket(&cfg)?;
+    }
+    Ok(())
+}
+
+/// What the run was asked to do.
+struct Options {
+    root: PathBuf,
+    prefix: String,
+    purge: bool,
+}
+
+impl Options {
+    fn from_args() -> Self {
+        let mut args = std::env::args().skip(1);
+        let root = PathBuf::from(args.next().expect("usage: live <root> <prefix> [purge]"));
+        let prefix = args
+            .next()
+            .unwrap_or_else(|| "aixodia-selftest/live".to_string());
+        let purge = args.next().as_deref() == Some("purge");
+        Self {
+            root,
+            prefix,
+            purge,
+        }
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            token: std::env::var("HF_TOKEN").expect("HF_TOKEN"),
+            bucket: "kyomu53n/Bucket".into(),
+            prefix: self.prefix.clone(),
+            root: self.root.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Deletes everything the run wrote under its prefix.
+    fn purge_bucket(&self, cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
+        let hub = Hub::new(cfg)?;
         let mut keys: Vec<String> = Vec::new();
         for prefix in [
-            format!("{prefix}/manifests"),
-            format!("{prefix}/objects"),
-            prefix.clone(),
+            format!("{}/manifests", self.prefix),
+            format!("{}/objects", self.prefix),
+            self.prefix.clone(),
         ] {
             keys.extend(hub.list_files(&prefix)?.into_iter().map(|f| f.path));
         }
         println!("purging {} objects", keys.len());
         hub.delete_keys(&keys)?;
+        Ok(())
     }
+}
+
+/// A backup, then the same backup again: the second one must send nothing.
+fn backup_twice(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    let report = aixodia_backup::backup(cfg, &Reporter::new("live-backup"))?;
+    println!(
+        "backup {}: {} files, {} dirs, {} links, {} bytes, uploaded {}, reused {} files / {} objects, {} skipped, replaced {} manifest(s), {} ms",
+        report.name,
+        report.files,
+        report.dirs,
+        report.symlinks,
+        report.bytes,
+        report.uploaded_bytes,
+        report.files_reused,
+        report.objects_reused,
+        report.skipped.len(),
+        report.deleted_manifests,
+        report.duration_ms
+    );
+    for line in &report.skipped {
+        println!("  skipped: {line}");
+    }
+    let again = aixodia_backup::backup(cfg, &Reporter::new("live-backup-2"))?;
+    println!(
+        "backup {} (incremental): uploaded {}, reused {} files / {} objects, {} ms",
+        again.name,
+        again.uploaded_bytes,
+        again.files_reused,
+        again.objects_reused,
+        again.duration_ms
+    );
+    Ok(())
+}
+
+/// Compares the restored tree with the source, and fails on any entry that
+/// differs for a reason other than the source having moved on.
+fn compare(root: &Path, into: &Path, wrote_at: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let before = fingerprint(root)?;
+    let after = fingerprint(into)?;
+    if before == after {
+        println!("MATCH: {} entries identical", before.len());
+        return Ok(());
+    }
+    // The source is a live machine: the engine writes its own log while this
+    // runs, so a file the manifest read at second N legitimately differs from
+    // the same file at second N+6. What must never happen is a restored file
+    // that does not match what the manifest recorded, or an entry the manifest
+    // named and the restore did not write.
+    let mut churned = 0usize;
+    let mut wrong = 0usize;
+    for (path, hash) in &before {
+        match after.get(path) {
+            Some(got) if got == hash => {}
+            Some(got) => {
+                if touched_after(&root.join(path), wrote_at) {
+                    churned += 1;
+                    println!("  CHURN {path}: source moved on after the manifest");
+                } else {
+                    wrong += 1;
+                    println!("  DIFF {path}: wanted {hash}, got {got}");
+                }
+            }
+            None => {
+                wrong += 1;
+                println!("  MISSING {path}");
+            }
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            println!("  EXTRA {path}");
+            wrong += 1;
+        }
+    }
+    if wrong > 0 {
+        return Err(
+            format!("the restored tree does not match the source ({wrong} entries)").into(),
+        );
+    }
+    println!(
+        "MATCH: {} entries restored, {} files the source changed after the manifest",
+        after.len(),
+        churned
+    );
     Ok(())
 }
 

@@ -123,6 +123,26 @@ impl Drop for Pool {
     }
 }
 
+/// The pixels a buffer is pasted into, and how big that surface is.
+///
+/// The three used to travel as three separate arguments at every blit, with the
+/// two sizes named `frame_width`/`frame_height` to keep them apart.
+pub struct Target<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<'a> Target<'a> {
+    pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
+        Self {
+            pixels,
+            width,
+            height,
+        }
+    }
+}
+
 /// A rectangle of client pixels: where in the pool, and how it is laid out.
 #[derive(Debug, Clone, Copy)]
 pub struct Buffer {
@@ -171,9 +191,7 @@ impl Buffer {
         &self,
         pool: &Pool,
         source: Option<(u32, u32, u32, u32)>,
-        frame: &mut [u32],
-        frame_width: u32,
-        frame_height: u32,
+        target: &mut Target,
         x: i32,
         y: i32,
     ) -> Option<(i32, i32, i32, i32)> {
@@ -188,12 +206,12 @@ impl Buffer {
         let mut touched: Option<(i32, i32, i32, i32)> = None;
         for row in 0..sh {
             let destination_y = y + (sy + row) as i32;
-            if destination_y < 0 || destination_y >= frame_height as i32 {
+            if destination_y < 0 || destination_y >= target.height as i32 {
                 continue;
             }
             for column in 0..sw {
                 let destination_x = x + (sx + column) as i32;
-                if destination_x < 0 || destination_x >= frame_width as i32 {
+                if destination_x < 0 || destination_x >= target.width as i32 {
                     continue;
                 }
                 let pixel =
@@ -215,7 +233,8 @@ impl Buffer {
                 } else {
                     value
                 };
-                frame[destination_y as usize * frame_width as usize + destination_x as usize] =
+                target.pixels
+                    [destination_y as usize * target.width as usize + destination_x as usize] =
                     argb;
                 touched = Some(match touched {
                     None => (destination_x, destination_y, 1, 1),
@@ -285,7 +304,7 @@ mod tests {
         };
         let mut frame = vec![0u32; 4 * 4];
         let touched = buffer
-            .blit(&pool, None, &mut frame, 4, 4, 1, 1)
+            .blit(&pool, None, &mut Target::new(&mut frame, 4, 4), 1, 1)
             .expect("a 2x2 buffer has pixels");
         assert_eq!(touched, (1, 1, 2, 2));
         assert_eq!(frame[5], 0xff11_2233);
@@ -307,7 +326,9 @@ mod tests {
             format: ARGB8888,
         };
         let mut frame = vec![0u32; 2 * 2];
-        let touched = buffer.blit(&pool, None, &mut frame, 2, 2, -1, -1).unwrap();
+        let touched = buffer
+            .blit(&pool, None, &mut Target::new(&mut frame, 2, 2), -1, -1)
+            .unwrap();
         assert_eq!(touched, (0, 0, 1, 1));
         assert_eq!(frame[0], 0xff00_00ff);
         assert_eq!(frame[3], 0, "the corner outside the screen is untouched");
@@ -326,7 +347,13 @@ mod tests {
         };
         let mut frame = vec![0u32; 3 * 2];
         let touched = buffer
-            .blit(&pool, Some((1, 1, 2, 1)), &mut frame, 3, 2, 0, 0)
+            .blit(
+                &pool,
+                Some((1, 1, 2, 1)),
+                &mut Target::new(&mut frame, 3, 2),
+                0,
+                0,
+            )
             .unwrap();
         assert_eq!(touched, (1, 1, 2, 1));
         assert_eq!(frame[4], 5, "the pixel at (1, 1)");
@@ -346,7 +373,9 @@ mod tests {
             format: XRGB8888,
         };
         let mut frame = vec![0u32; 1];
-        buffer.blit(&pool, None, &mut frame, 1, 1, 0, 0).unwrap();
+        buffer
+            .blit(&pool, None, &mut Target::new(&mut frame, 1, 1), 0, 0)
+            .unwrap();
         assert_eq!(frame[0], 0xff12_3456);
     }
 }

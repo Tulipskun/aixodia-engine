@@ -397,6 +397,22 @@ impl Downloader for S3Downloader {
         want_bytes: u64,
         path: &Path,
     ) -> Result<u64> {
+        let mut response = self.signed_get(key, range, want_bytes)?;
+        let offset = range.map_or(0, |(first, _)| first);
+        write_body(&mut response, key, path, offset)
+    }
+}
+
+impl S3Downloader {
+    /// Signs and sends the GET, and turns a refusal into the error the restore
+    /// reports. A range the bucket ignored is refused here rather than written
+    /// over the wrong bytes.
+    fn signed_get(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+        want_bytes: u64,
+    ) -> Result<reqwest::blocking::Response> {
         let object = format!("/{}/{}", path_encode(&self.bucket), path_encode(key));
         let host = url::host(&self.endpoint);
         let now = httpdate_now();
@@ -408,12 +424,13 @@ impl Downloader for S3Downloader {
         } else {
             Vec::new()
         };
+        let empty = hex::encode(Sha256::digest([]));
         let signed = sign(&Signing {
             method: "GET",
             path: &object,
             query: "",
             host: &host,
-            payload: &hex::encode(Sha256::digest([])),
+            payload: &empty,
             at: &now,
             region: &self.region,
             access: &self.access,
@@ -426,7 +443,7 @@ impl Downloader for S3Downloader {
             .get(&url)
             .header(HOST, &host)
             .header("x-amz-date", &signed.date)
-            .header("x-amz-content-sha256", hex::encode(Sha256::digest([])))
+            .header("x-amz-content-sha256", &empty)
             .header(AUTHORIZATION, &signed.authorization)
             .header("accept-encoding", "identity")
             .timeout(Duration::from_secs(crate::hub::object_timeout_secs(
@@ -436,7 +453,7 @@ impl Downloader for S3Downloader {
         if let Some((first, last)) = range {
             request = request.header(RANGE, format!("bytes={first}-{last}"));
         }
-        let mut response = request.send()?;
+        let response = request.send()?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(Error::Hub {
@@ -467,43 +484,47 @@ impl Downloader for S3Downloader {
                 message: format!("{key}: the bucket ignored a range request at byte {offset}"),
             });
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|source| Error::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
-        use std::io::Seek;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .map_err(|source| Error::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
-        let mut written = 0u64;
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let read = match response.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(err) => {
-                    return Err(Error::Io {
-                        path: path.display().to_string(),
-                        source: err,
-                    })
-                }
-            };
-            file.write_all(&buffer[..read])
-                .map_err(|source| Error::Io {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-            written += read as u64;
-        }
-        Ok(written)
+        Ok(response)
     }
+}
+
+/// Copies the response body into `path` at `offset`, and reports how many bytes
+/// arrived.
+///
+/// The file is opened without `truncate`: a range lands at its own offset in a
+/// sibling that several workers are filling at once.
+fn write_body(
+    response: &mut reqwest::blocking::Response,
+    key: &str,
+    path: &Path,
+    offset: u64,
+) -> Result<u64> {
+    let io_error = |source: std::io::Error| Error::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_error)?;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(offset))
+        .map_err(io_error)?;
+    let mut written = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match response.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) => return Err(io_error(err)),
+        };
+        file.write_all(&buffer[..read]).map_err(io_error)?;
+        written += read as u64;
+    }
+    let _ = key;
+    Ok(written)
 }
 
 #[derive(Clone, Copy)]

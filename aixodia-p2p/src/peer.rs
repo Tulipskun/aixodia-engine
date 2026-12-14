@@ -11,9 +11,12 @@ use bytes::BytesMut;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
+/// The connection trait a [`Peer`] is built over. Public because `answer`
+/// returns `Peer<impl PeerConnection>`, and a caller that cannot name the bound
+/// cannot hold the peer in a struct of its own.
+pub use webrtc::peer_connection::PeerConnection;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer,
+    PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceServer,
 };
 
 pub use webrtc::data_channel::{

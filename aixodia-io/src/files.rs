@@ -283,15 +283,14 @@ fn percent_encode(value: &str) -> String {
         .collect()
 }
 
+/// `POST /api/files/upload` — write one file, atomically.
+///
+/// The body is spooled to a temporary name in the same directory and published
+/// only once every byte is on disk, so a reader never sees a half-written file
+/// and a failed upload leaves nothing behind.
 async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body) -> Response {
-    if query.name.is_empty()
-        || query.name == "."
-        || query.name == ".."
-        || query.name.contains('/')
-        || query.name.contains('\\')
-        || query.name.contains('\0')
-    {
-        return bad_path("name must be one filename, without path separators");
+    if let Err(response) = one_filename(&query.name) {
+        return *response;
     }
     let parent = match canonical_directory(&query.path) {
         Ok(parent) => parent,
@@ -325,33 +324,10 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
     };
     let temp = PendingUpload(temp);
     let mut file = tokio::fs::File::from_std(file);
-    let mut written = 0u64;
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(err) => {
-                return write_error(StatusCode::BAD_GATEWAY, "upload_error", &err.to_string());
-            }
-        };
-        written = match written.checked_add(chunk.len() as u64) {
-            Some(size) => size,
-            None => {
-                return write_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "too_large",
-                    "file size overflow",
-                );
-            }
-        };
-        if let Err(err) = file.write_all(&chunk).await {
-            return write_error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "filesystem_error",
-                &err.to_string(),
-            );
-        }
-    }
+    let written = match spool(body, &mut file).await {
+        Ok(written) => written,
+        Err(response) => return *response,
+    };
     if let Err(err) = file.flush().await {
         return write_error(
             StatusCode::INSUFFICIENT_STORAGE,
@@ -360,18 +336,8 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
         );
     }
     drop(file);
-    let publish = if query.overwrite {
-        std::fs::rename(&temp.0, &destination)
-    } else {
-        std::fs::hard_link(&temp.0, &destination)
-    };
-    if let Err(err) = publish {
-        let status = if err.kind() == std::io::ErrorKind::AlreadyExists {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::INSUFFICIENT_STORAGE
-        };
-        return write_error(status, "filesystem_error", &err.to_string());
+    if let Err(response) = publish(&temp.0, &destination, query.overwrite) {
+        return *response;
     }
     let mime = headers
         .get(header::CONTENT_TYPE)
@@ -386,6 +352,85 @@ async fn upload(Query(query): Query<UploadQuery>, headers: HeaderMap, body: Body
             "content_type": mime
         }),
     )
+}
+
+/// The name must be one filename: no separators, no dot entries, no NUL.
+fn one_filename(name: &str) -> Result<(), Box<Response>> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return Err(Box::new(bad_path(
+            "name must be one filename, without path separators",
+        )));
+    }
+    Ok(())
+}
+
+/// Writes the request body to `file`, returning how many bytes it wrote.
+///
+/// The count is checked as it grows: a `u64` that wrapped would report a small
+/// file for a large one.
+async fn spool(body: Body, file: &mut tokio::fs::File) -> Result<u64, Box<Response>> {
+    let mut written = 0u64;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                return Err(Box::new(write_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upload_error",
+                    &err.to_string(),
+                )));
+            }
+        };
+        written = match written.checked_add(chunk.len() as u64) {
+            Some(size) => size,
+            None => {
+                return Err(Box::new(write_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    "file size overflow",
+                )));
+            }
+        };
+        if let Err(err) = file.write_all(&chunk).await {
+            return Err(Box::new(write_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "filesystem_error",
+                &err.to_string(),
+            )));
+        }
+    }
+    Ok(written)
+}
+
+/// Puts the finished temporary file in place: a rename when it may replace what
+/// is there, and a hard link when it may not, because a link fails rather than
+/// overwriting a file that appeared while the body was arriving.
+fn publish(
+    temp: &std::path::Path,
+    destination: &std::path::Path,
+    overwrite: bool,
+) -> Result<(), Box<Response>> {
+    let published = if overwrite {
+        std::fs::rename(temp, destination)
+    } else {
+        std::fs::hard_link(temp, destination)
+    };
+    match published {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let status = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INSUFFICIENT_STORAGE
+            };
+            Err(Box::new(write_error(
+                status,
+                "filesystem_error",
+                &err.to_string(),
+            )))
+        }
+    }
 }
 
 async fn mkdir(Json(request): Json<CreateDirectory>) -> Response {

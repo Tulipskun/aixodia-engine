@@ -52,9 +52,13 @@
 - **Split a function by phase, not by line count.** If admission, wiring and
   carrying are three jobs, they are three functions; ~100 lines is the point at
   which to look, not to obey.
-- **Enforced, not suggested:** crates that hold session or transport state carry
-  `#![deny(clippy::type_complexity, clippy::too_many_arguments)]`, and CI runs
-  clippy on them with those denials.
+- **Enforced, not suggested, and enforced for everyone:** the three lints live in
+  `[workspace.lints.clippy]` in the root `Cargo.toml` — `type_complexity`,
+  `too_many_arguments` and `too_many_lines` are all `deny`, and every member
+  crate opts in with `[lints] workspace = true`. The whole workspace is clear of
+  them, so a build that trips one is a build that introduced it. The answer is a
+  split by phase; an `#[allow]` is a decision to record in this file, not a
+  reflex.
 
 ## 7. Mandatory Delivery Workflow & Single-Turn Override Rule
 - **Default post-task pipeline:** Upon completing and verifying any code change, you MUST automatically execute the repository's full standard delivery flow in sequence: **Commit -> Push -> Deploy -> Release** (using the exact commit message conventions, branches, and deployment/release commands established in this project). Do not stop early or wait for permission unless a step fails.

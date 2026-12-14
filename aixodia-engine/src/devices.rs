@@ -324,112 +324,142 @@ async fn device_action(
             "Invalid device name",
         );
     }
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            return device_error(
-                StatusCode::BAD_REQUEST,
-                "INVALID_REQUEST",
-                "Body must be JSON with a `tool` string",
-            )
-        }
-    };
-    let tool = match parsed.get("tool").and_then(Value::as_str) {
-        Some(tool) if !tool.is_empty() => tool.to_string(),
-        _ => {
-            return device_error(
-                StatusCode::BAD_REQUEST,
-                "INVALID_REQUEST",
-                "`tool` is required",
-            )
-        }
-    };
-    if !DEVICE_TOOLS.contains(&tool.as_str()) {
-        return device_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_TOOL",
-            "Tool is not allowed",
-        );
-    }
-    let arguments = parsed
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let arguments_obj = match &arguments {
-        Value::Object(map) => map.clone(),
-        Value::Null => serde_json::Map::new(),
-        _ => {
-            return device_error(
-                StatusCode::BAD_REQUEST,
-                "INVALID_ARGUMENTS",
-                "Arguments must be an object",
-            )
-        }
-    };
-    let (mcp_tool, mcp_args) = if PASSTHROUGH_TOOLS.contains(&tool.as_str()) {
-        (tool.clone(), Value::Object(arguments_obj))
-    } else {
-        let mut action = serde_json::Map::new();
-        action.insert("name".into(), json!(tool));
-        for (key, value) in arguments_obj {
-            action.insert(key, value);
-        }
-        (
-            "act_and_observe".to_string(),
-            json!({ "action": Value::Object(action), "settle_ms": 500, "include_image": true }),
-        )
+    let action = match Action::parse(&body) {
+        Ok(action) => action,
+        Err(refusal) => return refusal.response(),
     };
     let payload = json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": { "name": mcp_tool, "arguments": mcp_args },
+        "params": { "name": action.mcp_tool, "arguments": action.arguments },
     });
     match devices.mcp(&id, payload, Duration::from_secs(20)).await {
-        Ok(result) => {
-            let content = result
-                .get("content")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let image = content.iter().find(|item| {
-                item.get("type").and_then(Value::as_str) == Some("image")
-                    && item.get("data").and_then(Value::as_str).is_some()
-            });
-            let screenshot = image.map(|item| {
-                json!({
-                    "mimeType": item.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
-                    "data": item.get("data").and_then(Value::as_str).unwrap_or(""),
-                })
-            });
-            let text = content
-                .iter()
-                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|item| item.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let is_error = result
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let status = if is_error {
-                StatusCode::BAD_GATEWAY
-            } else {
-                StatusCode::OK
-            };
-            (
-                status,
-                Json(json!({
-                    "ok": !is_error,
-                    "device": id,
-                    "tool": tool,
-                    "text": text,
-                    "screenshot": screenshot,
-                    "at": now_iso(),
-                })),
-            )
-                .into_response()
-        }
+        Ok(result) => action_report(&result, &id, &action.tool),
         Err(err) => device_error(StatusCode::BAD_GATEWAY, err.code, err.message),
     }
+}
+
+/// One action, already checked against the tools this engine allows and
+/// translated into the call the phone's MCP server will receive.
+struct Action {
+    /// The tool the phone named, echoed back in the reply.
+    tool: String,
+    mcp_tool: String,
+    arguments: Value,
+}
+
+/// A request that never reached the device: what to tell the phone, and why.
+///
+/// Kept as the code-and-message pair rather than a finished `Response`: every
+/// refusal is a `400`, and the response is built once, where it is returned.
+struct Refusal {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl Refusal {
+    fn response(self) -> Response {
+        device_error(StatusCode::BAD_REQUEST, self.code, self.message)
+    }
+}
+
+/// A refusal with a fixed code and message.
+fn refusal(code: &'static str, message: &'static str) -> Refusal {
+    Refusal { code, message }
+}
+
+impl Action {
+    /// Everything that can be refused without talking to the device: the
+    /// shape of the body, the tool name, and the arguments.
+    fn parse(body: &[u8]) -> Result<Self, Refusal> {
+        let parsed: Value = serde_json::from_slice(body)
+            .map_err(|_| refusal("INVALID_REQUEST", "Body must be JSON with a `tool` string"))?;
+        let tool = match parsed.get("tool").and_then(Value::as_str) {
+            Some(tool) if !tool.is_empty() => tool.to_string(),
+            _ => return Err(refusal("INVALID_REQUEST", "`tool` is required")),
+        };
+        if !DEVICE_TOOLS.contains(&tool.as_str()) {
+            return Err(refusal("INVALID_TOOL", "Tool is not allowed"));
+        }
+        let arguments = parsed
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let arguments = match arguments {
+            Value::Object(map) => map,
+            Value::Null => serde_json::Map::new(),
+            _ => return Err(refusal("INVALID_ARGUMENTS", "Arguments must be an object")),
+        };
+        let (mcp_tool, arguments) = translate(&tool, arguments);
+        Ok(Self {
+            tool,
+            mcp_tool,
+            arguments,
+        })
+    }
+}
+
+/// The phone's MCP surface has two shapes: tools that are passed straight
+/// through, and everything else, which is one `act_and_observe` call with the
+/// tool's name and its own arguments folded into the action.
+fn translate(tool: &str, arguments: serde_json::Map<String, Value>) -> (String, Value) {
+    if PASSTHROUGH_TOOLS.contains(&tool) {
+        return (tool.to_string(), Value::Object(arguments));
+    }
+    let mut action = serde_json::Map::new();
+    action.insert("name".into(), json!(tool));
+    for (key, value) in arguments {
+        action.insert(key, value);
+    }
+    (
+        "act_and_observe".to_string(),
+        json!({ "action": Value::Object(action), "settle_ms": 500, "include_image": true }),
+    )
+}
+
+/// What the device answered: the text it produced, and the screen it saw.
+fn action_report(result: &Value, id: &str, tool: &str) -> Response {
+    let content = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let image = content.iter().find(|item| {
+        item.get("type").and_then(Value::as_str) == Some("image")
+            && item.get("data").and_then(Value::as_str).is_some()
+    });
+    let screenshot = image.map(|item| {
+        json!({
+            "mimeType": item.get("mimeType").and_then(Value::as_str).unwrap_or("image/png"),
+            "data": item.get("data").and_then(Value::as_str).unwrap_or(""),
+        })
+    });
+    let text = content
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status = if is_error {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "ok": !is_error,
+            "device": id,
+            "tool": tool,
+            "text": text,
+            "screenshot": screenshot,
+            "at": now_iso(),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

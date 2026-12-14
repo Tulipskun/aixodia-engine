@@ -60,6 +60,67 @@ const APP_GAP: i32 = 20;
 const APP_LABEL: i32 = 14;
 const APP_TOP: i32 = 76;
 
+/// The pixels a draw call writes into, and how wide one row of them is.
+///
+/// Every helper below used to take `frame` and `width` as two separate
+/// arguments at two dozen call sites, in that order, at every one of them.
+/// Naming the pair once means a draw call cannot pass the wrong width, and a
+/// rectangle can be named too, instead of being four loose numbers in a row.
+pub struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    width: u32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u32], width: u32) -> Self {
+        Self { pixels, width }
+    }
+
+    /// How many pixels one row holds.
+    fn row(&self) -> usize {
+        self.width.max(1) as usize
+    }
+
+    /// How many rows there are, as the pixels themselves report.
+    fn rows(&self) -> i32 {
+        (self.pixels.len() / self.row()) as i32
+    }
+
+    fn fill(&mut self, colour: u32) {
+        self.pixels.fill(colour);
+    }
+
+    /// One row of pixels, clipped to what the canvas holds.
+    fn row_mut(&mut self, y: i32, x0: i32, x1: i32) -> Option<&mut [u32]> {
+        if y < 0 || y >= self.rows() {
+            return None;
+        }
+        let row = self.row();
+        let x0 = x0.max(0) as usize;
+        let x1 = (x1.max(0) as usize).min(row);
+        if x1 <= x0 {
+            return None;
+        }
+        let start = y as usize * row + x0;
+        self.pixels.get_mut(start..start + (x1 - x0))
+    }
+}
+
+/// A rectangle in canvas coordinates: where it starts, and how big it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Area {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Area {
+    fn at(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
 /// Where a tile's top left corner sits, for a desktop of this size.
 pub fn tile_at(index: usize, _width: u32, _height: u32) -> (i32, i32) {
     let left = MARGIN + 8;
@@ -89,10 +150,10 @@ pub fn contains(x: f64, y: f64, width: u32, height: u32) -> bool {
 
 /// Draws the desktop: the background, its heading, the app tiles and a hint.
 pub fn draw(frame: &mut [u32], width: u32, height: u32) {
-    frame.fill(BACKGROUND);
+    let mut canvas = Canvas::new(frame, width);
+    canvas.fill(BACKGROUND);
     text(
-        frame,
-        width,
+        &mut canvas,
         MARGIN + 8,
         MARGIN + 8,
         "AXODIA",
@@ -101,23 +162,23 @@ pub fn draw(frame: &mut [u32], width: u32, height: u32) {
     );
     for (index, app) in APPS.iter().enumerate() {
         let (left, top) = tile_at(index, width, height);
-        rounded_rect(frame, width, left, top, APP_TILE, APP_TILE, RADIUS, EDGE);
         rounded_rect(
-            frame,
-            width,
-            left + 1,
-            top + 1,
-            APP_TILE - 2,
-            APP_TILE - 2,
+            &mut canvas,
+            Area::at(left, top, APP_TILE, APP_TILE),
+            RADIUS,
+            EDGE,
+        );
+        rounded_rect(
+            &mut canvas,
+            Area::at(left + 1, top + 1, APP_TILE - 2, APP_TILE - 2),
             RADIUS - 1,
             FACE,
         );
-        glyph(frame, width, left, top);
+        glyph(&mut canvas, left, top);
         let label = app.name();
         let text_width = text_width(label, 1);
         text(
-            frame,
-            width,
+            &mut canvas,
             left + (APP_TILE - text_width) / 2,
             top + APP_TILE + 10,
             label,
@@ -128,8 +189,7 @@ pub fn draw(frame: &mut [u32], width: u32, height: u32) {
     let hint = "CLICK A TILE TO OPEN AN APP";
     let hint_width = text_width(hint, 1);
     text(
-        frame,
-        width,
+        &mut canvas,
         (width as i32 - hint_width) / 2,
         height as i32 - MARGIN - 14,
         hint,
@@ -139,7 +199,7 @@ pub fn draw(frame: &mut [u32], width: u32, height: u32) {
 }
 
 /// An app window: a frame with a bar across its top, three dots on the bar.
-fn glyph(frame: &mut [u32], width: u32, left: i32, top: i32) {
+fn glyph(canvas: &mut Canvas, left: i32, top: i32) {
     let w = 32;
     let h = 28;
     let x = left + (APP_TILE - w) / 2;
@@ -147,45 +207,31 @@ fn glyph(frame: &mut [u32], width: u32, left: i32, top: i32) {
     let dot = 2;
     // The window's frame, two pixels of it.
     for t in 0..2 {
-        rect(frame, width, x + t, y + t, w - 2 * t, h - 2 * t, GLYPH);
+        rect(canvas, Area::at(x + t, y + t, w - 2 * t, h - 2 * t), GLYPH);
     }
     // The bar's lower edge, so the frame reads as a window and not a rectangle.
-    rect(frame, width, x + 2, y + 9, w - 4, 2, GLYPH);
+    rect(canvas, Area::at(x + 2, y + 9, w - 4, 2), GLYPH);
     // Three dots on the bar.
     for i in 0..3 {
-        rect(frame, width, x + 5 + i * 6, y + 3, dot, dot, GLYPH);
+        rect(canvas, Area::at(x + 5 + i * 6, y + 3, dot, dot), GLYPH);
     }
 }
 
-fn rect(frame: &mut [u32], width: u32, x: i32, y: i32, w: i32, h: i32, colour: u32) {
-    if w <= 0 || h <= 0 {
+fn rect(canvas: &mut Canvas, area: Area, colour: u32) {
+    if area.w <= 0 || area.h <= 0 {
         return;
     }
-    let (width, height) = (width as i32, frame.len() as i32 / width.max(1) as i32);
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(width);
-    let y1 = (y + h).min(height);
-    for row in y0..y1 {
-        let start = (row * width + x0) as usize;
-        let end = (row * width + x1) as usize;
-        if let Some(slice) = frame.get_mut(start..end) {
+    let x1 = area.x + area.w;
+    for row in area.y..area.y + area.h {
+        if let Some(slice) = canvas.row_mut(row, area.x, x1) {
             slice.fill(colour);
         }
     }
 }
 
 /// A filled rectangle with its corners taken off, one row at a time.
-fn rounded_rect(
-    frame: &mut [u32],
-    width: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: i32,
-    colour: u32,
-) {
+fn rounded_rect(canvas: &mut Canvas, area: Area, radius: i32, colour: u32) {
+    let (x, y, w, h) = (area.x, area.y, area.w, area.h);
     if w <= 0 || h <= 0 {
         return;
     }
@@ -199,7 +245,11 @@ fn rounded_rect(
         } else {
             0
         };
-        rect(frame, width, x + inset, y + row, w - 2 * inset, 1, colour);
+        rect(
+            canvas,
+            Area::at(x + inset, y + row, w - 2 * inset, 1),
+            colour,
+        );
     }
 }
 
@@ -294,13 +344,19 @@ pub fn draw_bar(frame: &mut [u32], width: u32, height: u32, titles: &[&str], fro
     if height as i32 <= TASKBAR {
         return;
     }
+    let mut canvas = Canvas::new(frame, width);
     let top = height as i32 - TASKBAR;
-    rect(frame, width, 0, top, width as i32, TASKBAR, BAR);
-    rect(frame, width, 0, top, width as i32, 1, BAR_EDGE);
+    rect(&mut canvas, Area::at(0, top, width as i32, TASKBAR), BAR);
+    rect(&mut canvas, Area::at(0, top, width as i32, 1), BAR_EDGE);
     for (index, app) in APPS.iter().enumerate() {
         let (left, btp, w, h) = bar_button(index, height);
-        rounded_rect(frame, width, left, btp, w, h, 6, BUTTON_EDGE);
-        rounded_rect(frame, width, left + 1, btp + 1, w - 2, h - 2, 5, BUTTON);
+        rounded_rect(&mut canvas, Area::at(left, btp, w, h), 6, BUTTON_EDGE);
+        rounded_rect(
+            &mut canvas,
+            Area::at(left + 1, btp + 1, w - 2, h - 2),
+            5,
+            BUTTON,
+        );
         let glyph_width = text_width(app.name(), 1);
         // The app's initial, because a 22-pixel button holds one letter and not
         // eight: the name is under the tile on the desktop.
@@ -308,8 +364,7 @@ pub fn draw_bar(frame: &mut [u32], width: u32, height: u32, titles: &[&str], fro
         let initial = app.name().chars().next().unwrap_or('?').to_string();
         let initial_width = text_width(&initial, 1);
         text(
-            frame,
-            width,
+            &mut canvas,
             left + (w - initial_width) / 2,
             btp + (h - GLYPH_HEIGHT) / 2,
             &initial,
@@ -324,12 +379,16 @@ pub fn draw_bar(frame: &mut [u32], width: u32, height: u32, titles: &[&str], fro
         } else {
             BUTTON
         };
-        rounded_rect(frame, width, left, btp, w, h, 6, BUTTON_EDGE);
-        rounded_rect(frame, width, left + 1, btp + 1, w - 2, h - 2, 5, face);
+        rounded_rect(&mut canvas, Area::at(left, btp, w, h), 6, BUTTON_EDGE);
+        rounded_rect(
+            &mut canvas,
+            Area::at(left + 1, btp + 1, w - 2, h - 2),
+            5,
+            face,
+        );
         let label = short_title(title, w - 16);
         text(
-            frame,
-            width,
+            &mut canvas,
             left + 8,
             btp + (h - GLYPH_HEIGHT) / 2,
             &label,
@@ -457,30 +516,22 @@ pub fn menu_at(menu: Rect, x: f64, y: f64, items: usize) -> Option<usize> {
 /// Draws the menu over whatever is there.
 pub fn draw_menu(frame: &mut [u32], width: u32, height: u32, menu: Rect, labels: &[String]) {
     let _ = height;
+    let mut canvas = Canvas::new(frame, width);
     rounded_rect(
-        frame,
-        width,
-        menu.x,
-        menu.y,
-        menu.width,
-        menu.height,
+        &mut canvas,
+        Area::at(menu.x, menu.y, menu.width, menu.height),
         8,
         MENU_EDGE,
     );
     rounded_rect(
-        frame,
-        width,
-        menu.x + 1,
-        menu.y + 1,
-        menu.width - 2,
-        menu.height - 2,
+        &mut canvas,
+        Area::at(menu.x + 1, menu.y + 1, menu.width - 2, menu.height - 2),
         7,
         MENU_FACE,
     );
     for (index, label) in labels.iter().enumerate() {
         text(
-            frame,
-            width,
+            &mut canvas,
             menu.x + 12,
             menu.y + MENU_PAD + index as i32 * MENU_ITEM + (MENU_ITEM - GLYPH_HEIGHT) / 2,
             label,
@@ -495,13 +546,15 @@ pub fn menu_highlight(frame: &mut [u32], width: u32, menu: Rect, row: usize) {
     if row as i32 >= (menu.height - MENU_PAD * 2) / MENU_ITEM {
         return;
     }
+    let mut canvas = Canvas::new(frame, width);
     rounded_rect(
-        frame,
-        width,
-        menu.x + 3,
-        menu.y + MENU_PAD + row as i32 * MENU_ITEM,
-        menu.width - 6,
-        MENU_ITEM,
+        &mut canvas,
+        Area::at(
+            menu.x + 3,
+            menu.y + MENU_PAD + row as i32 * MENU_ITEM,
+            menu.width - 6,
+            MENU_ITEM,
+        ),
         5,
         MENU_HOT,
     );
@@ -571,7 +624,7 @@ pub fn text_width(text: &str, scale: i32) -> i32 {
 }
 
 /// Draws a string of capitals and digits, one glyph at a time.
-fn text(frame: &mut [u32], width: u32, x: i32, y: i32, what: &str, scale: i32, colour: u32) {
+fn text(canvas: &mut Canvas, x: i32, y: i32, what: &str, scale: i32, colour: u32) {
     let mut pen = x;
     for character in what.chars() {
         let columns = columns(character);
@@ -581,12 +634,8 @@ fn text(frame: &mut [u32], width: u32, x: i32, y: i32, what: &str, scale: i32, c
                     continue;
                 }
                 rect(
-                    frame,
-                    width,
-                    pen + index as i32 * scale,
-                    y + row * scale,
-                    scale,
-                    scale,
+                    canvas,
+                    Area::at(pen + index as i32 * scale, y + row * scale, scale, scale),
                     colour,
                 );
             }
