@@ -66,13 +66,6 @@ pub fn shared(width: u32, height: u32) -> Result<Arc<Pane>, ScreenError> {
     }
     let pane = Arc::new(Pane::open(width, height)?);
     *guard = Some(Arc::clone(&pane));
-    // Open a browser on a fresh pane unless auto-launch was turned off.
-    let program = std::env::var("AIXODIA_PANE_APP").unwrap_or_default();
-    match program.trim() {
-        "" | "browser" => crate::launch::launch_browser(pane.dir(), SOCKET),
-        "none" => {}
-        app => tracing::warn!("desktop: unsupported pane app {app:?}"),
-    }
     let (asked, requests) = std::sync::mpsc::channel();
     {
         let mut compositor = pane.compositor.lock().unwrap_or_else(|e| e.into_inner());
