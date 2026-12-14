@@ -10,28 +10,25 @@
 //!   answer, and replacing a process for nothing costs every connection to it.
 //! * It answers before anything is installed. An install is an `execve`: the
 //!   process stops being the one that accepted the request, so a response
-//!   written after the swap would never be sent. The body therefore says
-//!   `pending`, and the engine swaps when it is idle — seconds later if nothing
-//!   is running, or at the end of a chat that is.
-
-use std::sync::Arc;
+//!   written after the swap would never be sent. The body says the install has
+//!   begun; the swap itself is the next thing the engine does, not something it
+//!   waits for.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
 
 use aixodia_selfupdate as selfupdate;
 
 /// What an up-to-date engine answers.
 pub fn current(published: &str) -> Value {
-    json!({"ok": true, "update": false, "pending": false, "published": published})
+    json!({"ok": true, "update": false, "published": published})
 }
 
-/// What an engine that queued an install answers.
-pub fn queued(published: &str) -> Value {
-    json!({"ok": true, "update": true, "pending": true, "published": published})
+/// What an engine that has started installing answers.
+pub fn installing(published: &str) -> Value {
+    json!({"ok": true, "update": true, "published": published})
 }
 
 /// The failure body: the release page could not be read, so nothing is known
@@ -46,17 +43,21 @@ pub fn failure(reason: &str) -> Value {
 /// architecture, not the build — so the timestamp of the published asset is
 /// the version a reader can compare: it is the same value the state file
 /// records, which is what `aixodia update` compares too.
-async fn handler(notify: Arc<Notify>) -> Response {
+async fn handler() -> Response {
     match selfupdate::need_update().await {
         Ok((false, release)) => {
             (StatusCode::OK, Json(current(&release.updated_at))).into_response()
         }
         Ok((true, release)) => {
-            selfupdate::mark_pending();
-            // The engine's own loop wakes on this instead of waiting out its
-            // half-minute tick, so a button press swaps as soon as it is idle.
-            notify.notify_one();
-            (StatusCode::OK, Json(queued(&release.updated_at))).into_response()
+            // The answer is written first and the install runs behind it: the
+            // swap replaces the process that owns this response.
+            let body = installing(&release.updated_at);
+            tokio::spawn(async {
+                if let Err(err) = selfupdate::apply(release, &selfupdate::target_path()).await {
+                    tracing::warn!(%err, "selfupdate:");
+                }
+            });
+            (StatusCode::OK, Json(body)).into_response()
         }
         Err(err) => {
             tracing::warn!(%err, "update: the release page did not answer");
@@ -65,16 +66,10 @@ async fn handler(notify: Arc<Notify>) -> Response {
     }
 }
 
-/// The route, carrying the wake-up the engine's install loop waits on.
-pub fn router(notify: Arc<Notify>) -> axum::Router {
+/// The route.
+pub fn router() -> axum::Router {
     use axum::routing::post;
-    axum::Router::new().route(
-        "/api/update",
-        post(move || {
-            let notify = notify.clone();
-            async move { handler(notify).await }
-        }),
-    )
+    axum::Router::new().route("/api/update", post(handler))
 }
 
 #[cfg(test)]
@@ -86,17 +81,15 @@ mod tests {
         let body = current("2026-11-24T00:22:31Z");
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["update"], json!(false));
-        assert_eq!(body["pending"], json!(false));
         assert_eq!(body["published"], json!("2026-11-24T00:22:31Z"));
     }
 
     #[test]
-    fn an_engine_with_a_newer_build_on_the_shelf_queues_it() {
-        let body = queued("2026-11-24T01:00:00Z");
+    fn an_engine_with_a_newer_build_on_the_shelf_starts_installing() {
+        let body = installing("2026-11-24T01:00:00Z");
         assert_eq!(body["update"], json!(true));
-        // The swap happens after this answer: the process that sends it is the
-        // one the exec replaces.
-        assert_eq!(body["pending"], json!(true));
+        // Nothing is promised for later: the install is already running.
+        assert_eq!(body["pending"], Value::Null);
     }
 
     #[test]

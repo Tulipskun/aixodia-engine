@@ -361,13 +361,11 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     }));
     terminal.resume();
 
-    let update_wake = Arc::new(tokio::sync::Notify::new());
-
     let api = gateway
         .router()
         .merge(screen::router(screen.clone()))
         .merge(terminal.router())
-        .merge(update_api::router(update_wake.clone()))
+        .merge(update_api::router())
         .merge(devices::Devices::new(store.clone()).await?.router());
     let room = aixodia_relay::router(aixodia_relay::Config {
         api: api.clone(),
@@ -396,23 +394,10 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
 
     aixodia_io::auto_backup::spawn(gateway.clone(), cancel.clone());
 
-    // No chat means no chat in flight. An update is safe as soon as no terminal
-    // or screen stream is being driven; those streams are short-lived and the
-    // shell holder survives an exec on its own.
-    let idle = || true;
-    let _update = selfupdate::notify_update(idle);
-    let update_loop_wake = update_wake.clone();
-    let _update_loop = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                _ = update_loop_wake.notified() => {}
-            }
-            if selfupdate::is_pending() && idle() {
-                selfupdate::apply_pending().await;
-            }
-        }
-    });
+    // Nothing to wait for: an update is installed when it is asked for. The
+    // shell holder is a process of its own and survives the swap, so a terminal
+    // or screen stream is not a reason to hold a deploy back.
+    let _update = selfupdate::notify_update();
 
     *routes.write().await = Some(mux);
     tracing::info!("routes installed");

@@ -18,13 +18,11 @@
 //! Nothing checks the release page on its own. An engine installs a new build
 //! when an operator asks for one, because the swap replaces the running process
 //! and anything talking to it at that moment — a terminal asking for its
-//! ticket, a chat mid-turn — sees the engine disappear. The signal is the only
-//! trigger.
+//! ticket — sees the engine disappear. The signal is the only trigger.
 //!
-//! Every install is gated on the engine being idle: a chat in flight never gets
-//! its process replaced underneath it. A request that arrives mid-chat is
-//! queued with [`mark_pending`] and applied as soon as the engine goes idle, so
-//! one `aixodia update` is enough.
+//! Nothing is queued: a request installs straight away, because there is no
+//! turn in flight to protect. What the swap interrupts is a stream, and a
+//! stream is reopened by the phone in a second.
 //!
 //! On Linux the running bytes are always read from `/proc/self/exe`, which
 //! stays bound to the inode that was loaded even after `install.sh` renames a
@@ -252,63 +250,6 @@ type ApplyFn = Arc<dyn Fn(Release, String) -> ApplyFuture + Send + Sync>;
 
 static NEED_FN: RwLock<Option<NeedFn>> = RwLock::new(None);
 static APPLY_FN: RwLock<Option<ApplyFn>> = RwLock::new(None);
-
-/// Set when an update was requested while a chat was still running.
-///
-/// The signal handler cannot wait for the chat to finish, and the operator must
-/// not have to send the signal a second time, so the request is remembered here
-/// and [`take_pending`] hands it back once the engine reports idle. This is what
-/// makes one `aixodia update` enough even during a long turn.
-static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Records that an update is wanted but could not be applied yet.
-pub fn mark_pending() {
-    PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Returns true once if an update is queued, clearing the flag.
-pub fn take_pending() -> bool {
-    PENDING.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
-
-/// True while an update is queued, without consuming it.
-pub fn is_pending() -> bool {
-    PENDING.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Applies an update that was queued while a chat was in flight.
-///
-/// The caller decides when to ask: this is not a poll of the release page, it
-/// only spends a request that was already made. It returns false when nothing
-/// was queued, so a caller can call it cheaply on every idle transition.
-pub async fn apply_pending() -> bool {
-    if !take_pending() {
-        return false;
-    }
-    match need_update().await {
-        Ok((true, release)) => {
-            tracing::info!(published = %release.updated_at, "selfupdate: installing the queued build");
-            match apply(release, &target_path()).await {
-                Ok(()) => true,
-                Err(err) => {
-                    // Put the request back so a later idle moment retries it.
-                    mark_pending();
-                    tracing::warn!(%err, "selfupdate:");
-                    false
-                }
-            }
-        }
-        Ok((false, _)) => {
-            tracing::info!("selfupdate: the queued update is already installed");
-            false
-        }
-        Err(err) => {
-            mark_pending();
-            tracing::warn!(%err, "selfupdate:");
-            false
-        }
-    }
-}
 
 fn default_need() -> NeedFn {
     Arc::new(|| Box::pin(async { need_update().await }))
@@ -616,26 +557,18 @@ pub const UPDATE_SIGNAL: i32 = libc::SIGUSR1;
 pub const UPDATE_SIGNAL: i32 = 0;
 
 /// Makes `kill -USR1 <pid>` mean "install the published build and continue as
-/// it". `idle` reports whether a chat is in flight; when it is, the request is
-/// queued with [`mark_pending`] and applied as soon as the engine goes idle, so
-/// the operator never has to send the signal twice.
+/// it".
+///
+/// The install starts when the signal arrives: there is nothing to wait for.
+/// A terminal or screen stream is not a reason to hold an update back — the
+/// shell holder is its own process and survives the swap — so a request is
+/// never remembered for later. The operator sends the signal once.
 ///
 /// The returned guard stops the handler when dropped.
 #[cfg(unix)]
-pub fn notify_update<F>(idle: F) -> UpdateSignalGuard
-where
-    F: Fn() -> bool + Send + Sync + 'static,
-{
-    let idle = Arc::new(idle);
+pub fn notify_update() -> UpdateSignalGuard {
     let handler = Arc::new(move || {
         tracing::info!("selfupdate: update requested on signal");
-        if !idle() {
-            mark_pending();
-            tracing::info!(
-                "selfupdate: a chat is in flight; queued and applying as soon as it ends"
-            );
-            return;
-        }
         let (need, apply) = halves();
         let release = match block_on(need()) {
             Ok((true, release)) => release,
@@ -666,10 +599,7 @@ where
 }
 
 #[cfg(not(unix))]
-pub fn notify_update<F>(_idle: F) -> UpdateSignalGuard
-where
-    F: Fn() -> bool + Send + Sync + 'static,
-{
+pub fn notify_update() -> UpdateSignalGuard {
     UpdateSignalGuard::arm()
 }
 
@@ -1108,7 +1038,7 @@ mod tests {
             }));
         });
 
-        let _guard = notify_update(|| true);
+        let _guard = notify_update();
         UpdateSignalGuard::raise().unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -1128,69 +1058,6 @@ mod tests {
             *need = None;
             *apply = None;
         });
-    }
-
-    /// A chat in flight must not be cut short by a deploy: the request is noted
-    /// and left for the next tick, so nothing is installed while the turn runs.
-    #[test]
-    fn update_signal_queues_while_busy_and_never_applies_immediately() {
-        let _serial = serial();
-        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = applied.clone();
-
-        with_halves(|need, apply| {
-            *need = Some(Arc::new(|| {
-                Box::pin(async {
-                    Ok((
-                        true,
-                        Release {
-                            updated_at: "2026-10-21T00:00:00Z".to_string(),
-                            ..Release::default()
-                        },
-                    ))
-                })
-            }));
-            *apply = Some(Arc::new(move |_release, _target| {
-                let seen = seen.clone();
-                Box::pin(async move {
-                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                })
-            }));
-        });
-
-        // Clear any request left behind by an earlier test before starting.
-        take_pending();
-
-        let _guard = notify_update(|| false);
-        UpdateSignalGuard::raise().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            !applied.load(std::sync::atomic::Ordering::SeqCst),
-            "a busy engine must not apply an update immediately"
-        );
-        assert!(
-            is_pending(),
-            "the request must be remembered so it applies after the chat ends"
-        );
-
-        with_halves(|need, apply| {
-            *need = None;
-            *apply = None;
-        });
-        take_pending();
-    }
-
-    /// A queued request is consumed exactly once, so the loop applies it once.
-    #[test]
-    fn pending_request_is_taken_once() {
-        let _serial = serial();
-        take_pending();
-        assert!(!take_pending(), "nothing queued means nothing taken");
-        mark_pending();
-        assert!(is_pending());
-        assert!(take_pending(), "the first take sees the request");
-        assert!(!take_pending(), "the second take must not repeat it");
     }
 
     /// Nothing published means nothing to do: the signal must not fall through
@@ -1214,7 +1081,7 @@ mod tests {
             }));
         });
 
-        let _guard = notify_update(|| true);
+        let _guard = notify_update();
         UpdateSignalGuard::raise().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(
