@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use aixodia_db::{Error, KeyValue, Result, StateStore};
+use aixodia_state::{Error, KeyValue, Result, StateStore};
 use rusqlite::Connection;
 
 /// The file the engine keeps its own state in, inside its state directory.
@@ -121,7 +121,7 @@ impl Store {
 }
 
 fn sql_error(err: rusqlite::Error) -> Error {
-    Error::Api {
+    Error::Store {
         operation: "local state".to_string(),
         message: err.to_string(),
     }

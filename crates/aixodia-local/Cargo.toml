@@ -9,7 +9,6 @@ repository.workspace = true
 
 [dependencies]
 aixodia-state = { path = "../aixodia-state" }
-aixodia-db = { path = "../aixodia-db" }
 anyhow.workspace = true
 async-trait.workspace = true
 rusqlite.workspace = true

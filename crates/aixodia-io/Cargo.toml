@@ -12,7 +12,6 @@ aixodia-state = { path = "../aixodia-state" }
 aixodia-net = { path = "../aixodia-net" }
 aixodia-auth = { path = "../aixodia-auth" }
 aixodia-backup = { path = "../aixodia-backup" }
-aixodia-db = { path = "../aixodia-db" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

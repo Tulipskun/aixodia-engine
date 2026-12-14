@@ -11,6 +11,10 @@
 //! single-engine host (and every update that replaces a running image) keeps
 //! the paths it already had.
 
+mod store;
+
+pub use store::{Error, KeyValue, Result, StateStore};
+
 use std::path::{Path, PathBuf};
 
 /// The state directory of this process.

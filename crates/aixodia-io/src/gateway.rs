@@ -31,17 +31,16 @@ pub trait StateStore: Send + Sync {
     async fn put_state(&self, key: &str, value: &str) -> anyhow::Result<()>;
 }
 
-/// Anything that is a `system_state` store in the data layer is one here too.
-/// The engine's local SQLite store and the old D1 client both answer this
-/// shape, so the gateway never has to know which one it was given.
+/// Anything that is a `system_state` store in the data layer is one here too,
+/// so the gateway never has to know where a value is kept.
 #[async_trait::async_trait]
-impl<T: aixodia_db::StateStore + ?Sized> StateStore for T {
+impl<T: aixodia_state::StateStore + ?Sized> StateStore for T {
     async fn get_state(&self, key: &str) -> anyhow::Result<Option<String>> {
-        Ok(aixodia_db::StateStore::get_state(self, key).await?)
+        Ok(aixodia_state::StateStore::get_state(self, key).await?)
     }
 
     async fn put_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        aixodia_db::StateStore::put_state(self, key, value).await?;
+        aixodia_state::StateStore::put_state(self, key, value).await?;
         Ok(())
     }
 }

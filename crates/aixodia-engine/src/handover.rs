@@ -1,9 +1,9 @@
 //! The handover note a process leaves for the one that replaces it.
 //!
 //! The chat-specific `unfinished` field was deleted with the chat system. What
-//! remains is the process identity and published endpoint, written to D1's
-//! `system_state` when the tunnel comes up so an operator can see which engine
-//! answered last.
+//! remains is the process identity and published endpoint, written to the
+//! engine's own `system_state` when the tunnel comes up so an operator can see
+//! which engine answered last.
 
 use std::sync::{Arc, RwLock};
 
@@ -24,13 +24,13 @@ pub struct Handover {
     pub at: i64,
 }
 
-static PUT_HANDOVER_STATE: RwLock<Option<Arc<dyn aixodia_db::StateStore>>> = RwLock::new(None);
+static PUT_HANDOVER_STATE: RwLock<Option<Arc<dyn aixodia_state::StateStore>>> = RwLock::new(None);
 
-pub fn set_put_handover_state(sink: Option<Arc<dyn aixodia_db::StateStore>>) {
+pub fn set_put_handover_state(sink: Option<Arc<dyn aixodia_state::StateStore>>) {
     *PUT_HANDOVER_STATE.write().unwrap() = sink;
 }
 
-fn put_handover_state() -> Option<Arc<dyn aixodia_db::StateStore>> {
+fn put_handover_state() -> Option<Arc<dyn aixodia_state::StateStore>> {
     PUT_HANDOVER_STATE.read().unwrap().clone()
 }
 
@@ -64,7 +64,7 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
-    use aixodia_db::StateStore;
+    use aixodia_state::StateStore;
 
     fn serial() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -79,11 +79,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl StateStore for StoredSink {
-        async fn get_state(&self, _key: &str) -> aixodia_db::Result<Option<String>> {
+        async fn get_state(&self, _key: &str) -> aixodia_state::Result<Option<String>> {
             Ok(None)
         }
 
-        async fn put_state(&self, key: &str, value: &str) -> aixodia_db::Result<()> {
+        async fn put_state(&self, key: &str, value: &str) -> aixodia_state::Result<()> {
             assert_eq!(key, HANDOVER_STATE_KEY);
             *self.stored.lock().unwrap() = value.to_string();
             Ok(())
