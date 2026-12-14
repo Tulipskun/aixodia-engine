@@ -16,6 +16,16 @@ use crate::WebSocketOut;
 
 pub(crate) type DataChannel = Arc<dyn peer::DataChannelHandle>;
 
+/// What a dial reports through: the socket it answers on, the events it sends
+/// the pool when it gives up, and the stamp the pool polls to learn that ICE
+/// connected. Grouped because all three are outputs, and a signature of eight
+/// arguments stopped saying which was which.
+struct Report<'a> {
+    ws: WebSocketOut,
+    events: &'a mpsc::Sender<Event>,
+    ice_connected_at: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
 /// How long a never-proved attempt may dial. The sprayed set is fixed
 /// per attempt and a correct pair validates about a second after it
 /// registers, so a dial still checking after this has missed its window
@@ -290,14 +300,16 @@ pub(crate) fn start(
     let ice_connected_run = ice_connected_at.clone();
     tokio::spawn(async move {
         let result = run(
+            Report {
+                ws,
+                events: &events,
+                ice_connected_at: ice_connected_run,
+            },
             ch,
             attempt,
             sdp,
-            ws,
-            &events,
             remote,
             &cancel,
-            ice_connected_run,
         )
         .await;
         if !cancel.is_cancelled() {
@@ -323,14 +335,12 @@ pub(crate) fn start(
 }
 
 async fn run(
+    report: Report<'_>,
     ch: Channel,
     attempt: u32,
     sdp: String,
-    ws: WebSocketOut,
-    events: &mpsc::Sender<Event>,
     mut remote: mpsc::Receiver<RTCIceCandidateInit>,
     cancel: &CancellationToken,
-    ice_connected_at: Arc<std::sync::Mutex<Option<Instant>>>,
 ) -> Result<()> {
     let answer = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
@@ -339,7 +349,7 @@ async fn run(
     let mut peer = match answer {
         Ok(peer) => peer,
         Err(err) => {
-            let _ = events.send(Event::Closed(attempt)).await;
+            let _ = report.events.send(Event::Closed(attempt)).await;
             return Err(err);
         }
     };
@@ -353,7 +363,10 @@ async fn run(
             attempt,
             "room attempt: offer accepted"
         );
-        ws.control(Control::Answer { ch, attempt, sdp }).await?;
+        report
+            .ws
+            .control(Control::Answer { ch, attempt, sdp })
+            .await?;
         let mut pump = tokio::task::JoinSet::new();
         // Spray guesses queue here and register in small batches between
         // other signaling work. Adding them all inline blocked this loop
@@ -396,7 +409,7 @@ async fn run(
                         candidate = %candidate.candidate,
                         "room attempt: local candidate"
                     );
-                    ws.control(Control::Ice { ch, attempt, candidate }).await?;
+                    report.ws.control(Control::Ice { ch, attempt, candidate }).await?;
                 }
                 Some(dc) = channels.recv() => {
                     if !pump.is_empty() || dc.label().await? != ch.label() || !dc.ordered().await?
@@ -406,7 +419,7 @@ async fn run(
                     tracing::debug!(
                         channel = ch.label(),
                         attempt,
-                        since_ice_ms = ice_connected_at
+                        since_ice_ms = report.ice_connected_at
                             .lock()
                             .ok()
                             .and_then(|slot| *slot)
@@ -414,7 +427,7 @@ async fn run(
                             .unwrap_or(0),
                         "room attempt: data channel open"
                     );
-                    pump.spawn(read(dc, attempt, events.clone()));
+                    pump.spawn(read(dc, attempt, report.events.clone()));
                 }
                 Some(result) = pump.join_next() => return result?,
                 // 'Disconnected' is transient by spec: the pair usually
@@ -435,7 +448,7 @@ async fn run(
                     tracing::debug!(
                         channel = ch.label(),
                         attempt,
-                        since_ice_ms = ice_connected_at
+                        since_ice_ms = report.ice_connected_at
                             .lock()
                             .ok()
                             .and_then(|slot| *slot)
@@ -445,7 +458,7 @@ async fn run(
                         "room attempt: connection state"
                     );
                     if state == peer::RTCPeerConnectionState::Connected {
-                        if let Ok(mut slot) = ice_connected_at.lock() {
+                        if let Ok(mut slot) = report.ice_connected_at.lock() {
                             if slot.is_none() {
                                 *slot = Some(Instant::now());
                             }
@@ -470,13 +483,13 @@ async fn run(
     // Notify the link before waiting for peer teardown. The WebSocket can
     // start replay immediately, even if the RTC driver is stuck.
     if !cancel.is_cancelled() {
-        let _ = events.send(Event::Closed(attempt)).await;
+        let _ = report.events.send(Event::Closed(attempt)).await;
     }
     if let Err(err) = &result {
         tracing::debug!(
             channel = ch.label(),
             attempt,
-            since_ice_ms = ice_connected_at
+            since_ice_ms = report.ice_connected_at
                 .lock()
                 .ok()
                 .and_then(|slot| *slot)
