@@ -1,3 +1,8 @@
 __pycache__/
 *.pyc
 target/
+
+# Working directories an agent or a person uses while debugging. They are not
+# part of the build and nothing reads them.
+tmp/
+.DS_Store
