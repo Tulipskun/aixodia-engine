@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/aixodia-auth",
-    "crates/aixodia-net",
-    "crates/aixodia-state",
-    "crates/aixodia-local",
-    "crates/aixodia-io",
-    "crates/aixodia-wsock",
-    "crates/aixodia-p2p",
-    "crates/aixodia-terminal",
-    "crates/aixodia-screen",
-    "crates/aixodia-wayland",
-    "crates/aixodia-relay",
-    "crates/aixodia-mobile",
-    "crates/aixodia-selfupdate",
-    "crates/aixodia-backup",
-    "crates/aixodia-engine",
+    "aixodia-auth",
+    "aixodia-net",
+    "aixodia-state",
+    "aixodia-local",
+    "aixodia-io",
+    "aixodia-wsock",
+    "aixodia-p2p",
+    "aixodia-terminal",
+    "aixodia-screen",
+    "aixodia-wayland",
+    "aixodia-relay",
+    "aixodia-mobile",
+    "aixodia-selfupdate",
+    "aixodia-backup",
+    "aixodia-engine",
 ]
 
 [workspace.package]
