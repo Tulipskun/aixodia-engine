@@ -11,7 +11,7 @@ members = [
     "aixodia-terminal",
     "aixodia-screen",
     "aixodia-wayland",
-    "aixodia-relay",
+    "aixodia-room",
     "aixodia-mobile",
     "aixodia-selfupdate",
     "aixodia-backup",

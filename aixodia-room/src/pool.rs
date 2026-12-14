@@ -21,6 +21,7 @@ use anyhow::Result;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+use crate::hub::Channels;
 use crate::link::Event;
 use crate::rtc::{self, Attempt};
 use crate::wire::{Channel, Control, Packet, WINDOW};
@@ -186,13 +187,9 @@ pub(crate) struct Pool {
 
 impl Pool {
     /// Build the pool and its task. `links` are the room's four channel
-    /// queues: a packet that arrives on a transport is routed by its own
-    /// header, not by the path that carried it.
-    pub fn spawn(
-        ws: WebSocketOut,
-        links: [mpsc::Sender<Event>; 4],
-        shutdown: CancellationToken,
-    ) -> Arc<Self> {
+    /// queues, one per channel: a packet that arrives on a transport is
+    /// routed by its own header, not by the path that carried it.
+    pub fn spawn(ws: WebSocketOut, links: Channels, shutdown: CancellationToken) -> Arc<Self> {
         let (inbox, rx) = mpsc::channel(4 * WINDOW);
         let (events, mut from_rtc) = mpsc::channel(4 * WINDOW);
         let pool = Arc::new(Self {
@@ -255,7 +252,7 @@ async fn drive(
     pool: Arc<Pool>,
     mut inbox: mpsc::Receiver<Msg>,
     ws: WebSocketOut,
-    links: [mpsc::Sender<Event>; 4],
+    links: Channels,
     events: mpsc::Sender<Event>,
     shutdown: CancellationToken,
 ) {
@@ -347,19 +344,14 @@ async fn drive(
             // Packets already handed to a path that just died may be gone.
             // Each link replays its journal over the WebSocket, where the
             // peer drops what it already saw by sequence number.
-            for link in &links {
+            for link in links.all() {
                 let _ = link.try_send(Event::PathLost);
             }
         }
     }
 }
 
-async fn dispatch(
-    state: &mut State,
-    event: Event,
-    ws: &WebSocketOut,
-    links: &[mpsc::Sender<Event>; 4],
-) -> bool {
+async fn dispatch(state: &mut State, event: Event, ws: &WebSocketOut, links: &Channels) -> bool {
     match event {
         Event::Open(attempt, dc) => {
             let Some(slot) = state

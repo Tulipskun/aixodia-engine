@@ -367,18 +367,13 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         .merge(terminal.router())
         .merge(update_api::router())
         .merge(devices::Devices::new(store.clone()).await?.router());
-    let room = aixodia_relay::router(aixodia_relay::Config {
-        api: api.clone(),
-        term: terminal.clone(),
+    let room = aixodia_room::router(aixodia_room::Config::new(
+        api.clone(),
+        terminal.clone(),
         screen,
-        shutdown: cancel.clone(),
-        session_token: auth.session_tokens(),
-        direct: tokio::sync::OnceCell::new(),
-        direct_routes: Arc::new(std::sync::Mutex::new(None)),
-        direct_recv_started: std::sync::atomic::AtomicBool::new(false),
-        direct_session_gen: std::sync::atomic::AtomicU64::new(0),
-        direct_kick: Arc::new(std::sync::Mutex::new(None)),
-    });
+        cancel.clone(),
+        auth.session_tokens(),
+    ));
 
     let mux = api
         .merge(room)

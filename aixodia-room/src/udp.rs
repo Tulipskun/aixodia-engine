@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::hub::Routes;
 use crate::link::Event;
 use crate::wire::Packet;
 
@@ -384,11 +385,7 @@ impl DirectUdp {
     /// into their channel links. Routes come from the live-session
     /// slot (set/cleared by serve()); with no live session, DATA is
     /// dropped but HELLO/PING still get answers.
-    pub(crate) fn spawn_recv(
-        self,
-        routes: Arc<Mutex<Option<(u64, [mpsc::Sender<Event>; 4])>>>,
-        shutdown: tokio_util::sync::CancellationToken,
-    ) {
+    pub(crate) fn spawn_recv(self, routes: Routes, shutdown: tokio_util::sync::CancellationToken) {
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             loop {
@@ -429,7 +426,7 @@ impl DirectUdp {
                                 Ok((channel, seq, packet)) => {
                                     let sender = routes.lock().ok().and_then(|slot| {
                                         slot.as_ref()
-                                            .map(|(_, chans)| chans[channel as usize].clone())
+                                            .map(|active| active.channels[channel as usize].clone())
                                     });
                                     if let Some(sender) = sender {
                                         let _ = sender.send(Event::Packet(seq, packet)).await;

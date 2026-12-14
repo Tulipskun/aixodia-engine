@@ -83,7 +83,7 @@ dependencies = [
  "aixodia-io",
  "aixodia-local",
  "aixodia-net",
- "aixodia-relay",
+ "aixodia-room",
  "aixodia-screen",
  "aixodia-selfupdate",
  "aixodia-state",
@@ -192,7 +192,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "aixodia-relay"
+name = "aixodia-room"
 version = "0.1.0"
 dependencies = [
  "aixodia-p2p",

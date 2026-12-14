@@ -1,5 +1,5 @@
 [package]
-name = "aixodia-relay"
+name = "aixodia-room"
 description = "The phone's shared WebSocket and DataChannel session"
 version.workspace = true
 edition.workspace = true

@@ -39,7 +39,24 @@
 - **No over-testing:** Write concise tests covering core business logic and realistic edge cases. Do not test third-party libraries, framework internals, or trivial getters/setters.
 - **Verify once, then proceed:** Once targeted tests and type/lint checks pass cleanly, stop testing and move directly to the delivery workflow.
 
-## 6. Mandatory Delivery Workflow & Single-Turn Override Rule
+## 6. Structure: One Owner Per Piece of Mutable State
+- **A `pub` field only this crate reads is private state.** Do not put it on the
+  config the caller passes in. The crate builds it — the caller cannot know what
+  belongs in it and can only get it wrong.
+- **The caller passes what it knows.** `Config::new(api, term, screen, shutdown,
+  token)` — never a caller constructing sentinels like `OnceCell::new()` or
+  `AtomicBool::new(false)` to fill a struct.
+- **Name every shape.** `Mutex<Option<(u64, [Sender; 4])>>` and `[T; 4]` in a
+  signature become `Active { generation, channels }` and `Channels`. An index
+  into an array needs a name so it is not mistaken for an arbitrary slot.
+- **Split a function by phase, not by line count.** If admission, wiring and
+  carrying are three jobs, they are three functions; ~100 lines is the point at
+  which to look, not to obey.
+- **Enforced, not suggested:** crates that hold session or transport state carry
+  `#![deny(clippy::type_complexity, clippy::too_many_arguments)]`, and CI runs
+  clippy on them with those denials.
+
+## 7. Mandatory Delivery Workflow & Single-Turn Override Rule
 - **Default post-task pipeline:** Upon completing and verifying any code change, you MUST automatically execute the repository's full standard delivery flow in sequence: **Commit -> Push -> Deploy -> Release** (using the exact commit message conventions, branches, and deployment/release commands established in this project). Do not stop early or wait for permission unless a step fails.
 - **Single-turn override scope (CRITICAL):** Any user instruction to skip, pause, or alter steps in this delivery flow (e.g., "do not commit yet", "commit only", "skip deploy/release") applies **STRICTLY ONCE to the current turn/task only**.
 - **Automatic reset on the next turn:** Never carry over a delivery-flow skip from earlier messages in the conversation history. On the very next user prompt or task, automatically revert to executing the full **Commit -> Push -> Deploy -> Release** pipeline by default, unless the user explicitly repeats the override in their latest message.

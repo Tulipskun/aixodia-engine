@@ -274,7 +274,7 @@ bash aixodia_test.sh   # launcher
 ```
 
 The engine is Rust. Cargo sits at the repository root and each crate is a
-directory at the root: `aixodia-io`, `aixodia-relay`, `aixodia-engine` and the
+directory at the root: `aixodia-io`, `aixodia-room`, `aixodia-engine` and the
 rest. The `aixodia-engine` binary is built by
 `.github/workflows/release.yml` and published to the rolling `engine-latest`
 release, which is what `install.sh` downloads.

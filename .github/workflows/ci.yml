@@ -69,6 +69,14 @@ jobs:
       - name: Clippy
         run: cargo clippy -p aixodia-engine --bin aixodia-engine --no-deps -- -D warnings
 
+      # The room is the crate this policy was written against: named state
+      # instead of tuple soups, and functions short enough to read. Denied on
+      # the crate itself as well, so the two cannot drift apart.
+      - name: Clippy (room structure)
+        run: |
+          cargo clippy -p aixodia-room --all-targets --no-deps -- \
+            -D clippy::type_complexity -D clippy::too_many_arguments
+
       # The pane is a feature so a machine without X can still run the engine.
       # That promise is a property of the binary, so it is checked on the binary.
       - name: The no-screen build needs no X

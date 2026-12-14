@@ -19,6 +19,9 @@ pub(crate) enum Channel {
     Files = 3,
 }
 
+/// How many application channels a session carries.
+pub(crate) const CHANNELS: usize = Channel::ALL.len();
+
 impl Channel {
     pub const ALL: [Self; 4] = [Self::Rpc, Self::Term, Self::Screen, Self::Files];
 

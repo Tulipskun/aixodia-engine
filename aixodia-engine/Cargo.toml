@@ -21,7 +21,7 @@ aixodia-net = { path = "../aixodia-net" }
 aixodia-state = { path = "../aixodia-state" }
 aixodia-local = { path = "../aixodia-local" }
 aixodia-io = { path = "../aixodia-io" }
-aixodia-relay = { path = "../aixodia-relay" }
+aixodia-room = { path = "../aixodia-room" }
 aixodia-selfupdate = { path = "../aixodia-selfupdate" }
 aixodia-screen = { path = "../aixodia-screen" }
 aixodia-terminal = { path = "../aixodia-terminal" }
