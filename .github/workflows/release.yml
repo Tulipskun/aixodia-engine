@@ -150,6 +150,9 @@ jobs:
             dist/aixodia-engine-linux-amd64 dist/aixodia-engine-linux-arm64 \
             --repo "$GITHUB_REPOSITORY" --clobber
           # The installer fetches the plain name on the architecture it runs on,
-          # so the amd64 build is also published under it.
-          cp dist/aixodia-engine-linux-amd64 aixodia-engine
-          gh release upload engine-latest aixodia-engine --repo "$GITHUB_REPOSITORY" --clobber
+          # so the amd64 build is also published under it. Staged inside dist/
+          # rather than at the repository root, where `aixodia-engine` is the
+          # crate's own directory: `cp` into it would have put the binary beside
+          # the sources and handed `gh` a directory to upload.
+          cp dist/aixodia-engine-linux-amd64 dist/aixodia-engine
+          gh release upload engine-latest dist/aixodia-engine --repo "$GITHUB_REPOSITORY" --clobber
