@@ -159,7 +159,6 @@ The engine reads a few optional variables:
 | `AIXODIA_CLOUDFLARED` | `cloudflared` | cloudflared binary used by `aixodia gateway` |
 | `AIXODIA_TUNNEL_WAIT` | `60` | Seconds `aixodia start` waits for a tunnel address |
 | `AIXODIA_LOG` | `info` | `tracing` filter for the engine log |
-| `CF_TOKEN` | — | Optional; only for the P2P/backup paths that use Cloudflare |
 
 A name for the machine is chosen from its hostname on the first start and
 recorded in the state directory, not asked for. `/healthz` reports it as

@@ -479,7 +479,7 @@ fn traced_by_syscall_emulator() -> bool {
 }
 
 /// Replaces this process with the binary at `target`. The pid and arguments
-/// remain stable; CF_TOKEN and standard OS environment are preserved, while
+/// remain stable; standard OS environment is preserved, while
 /// application configuration variables are reloaded from KV/D1 by the new image.
 #[cfg(unix)]
 pub fn exec_in_place(target: &str) -> Result<()> {
@@ -794,7 +794,6 @@ mod tests {
             );
         }
         for key in [
-            "CF_TOKEN",
             "HOME",
             "PATH",
             "LANG",

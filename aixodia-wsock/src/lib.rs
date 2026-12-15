@@ -90,7 +90,7 @@ impl Error {
 }
 
 /// Whether the handshake carries the engine token. An empty configured token
-/// never matches, so an engine started without `CF_TOKEN` cannot end up serving
+/// never matches, so an engine with no token configured cannot end up serving
 /// everyone who knocks.
 /// The header the engine's auth middleware sets once it has accepted the
 /// caller's credential.

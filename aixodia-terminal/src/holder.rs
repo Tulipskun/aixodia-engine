@@ -441,7 +441,6 @@ pub fn connect_or_start(
         .arg(shell)
         .arg(cols.to_string())
         .arg(rows.to_string())
-        .env_remove("CF_TOKEN")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());

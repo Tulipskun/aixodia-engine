@@ -490,7 +490,6 @@ fn tunnel_command(
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .env_remove("CF_TOKEN")
         .kill_on_drop(true);
 
     let expected = match mode {

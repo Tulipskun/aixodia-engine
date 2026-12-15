@@ -76,13 +76,6 @@ fn log_path(c: &Cfg) -> PathBuf {
     c.home.join(&c.log_file_name)
 }
 
-fn env_file(c: &Cfg) -> PathBuf {
-    match std::env::var("AIXODIA_ENV_FILE") {
-        Ok(v) if !v.is_empty() => PathBuf::from(v),
-        _ => c.home.join("cf.env"),
-    }
-}
-
 fn die(msg: &str) -> ! {
     eprintln!("aixodia: {msg}");
     std::process::exit(1);
@@ -90,47 +83,6 @@ fn die(msg: &str) -> ! {
 
 fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
-// --- cf.env (the token file autostart remembers) ----------------------------
-
-/// One variable from the env file, without sourcing it.
-fn read_var(c: &Cfg, name: &str) -> Option<String> {
-    let text = fs::read_to_string(env_file(c)).ok()?;
-    let mut found = None;
-    for raw in text.lines() {
-        let line = raw.trim();
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-        if let Some(v) = line.strip_prefix(&format!("{name}=")) {
-            found = Some(
-                v.trim()
-                    .trim_matches(|ch| ch == '"' || ch == '\'')
-                    .to_string(),
-            );
-        }
-    }
-    found.filter(|v| !v.is_empty())
-}
-
-/// One variable in the env file, with the rest of the file left as it is.
-fn set_var(c: &Cfg, name: &str, value: &str) {
-    let file = env_file(c);
-    let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    if fs::create_dir_all(dir).is_err() {
-        die(&format!("cannot create {}", dir.display()));
-    }
-    let mut kept: Vec<String> = Vec::new();
-    if let Ok(text) = fs::read_to_string(&file) {
-        for raw in text.lines() {
-            let trimmed = raw.trim_start();
-            let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-            if !body.starts_with(&format!("{name}=")) {
-                kept.push(raw.to_string());
-            }
-        }
-    }
-    kept.push(format!("{name}={value}"));
-    write_atomic_600(&file, &format!("{}\n", kept.join("\n")));
 }
 
 fn write_atomic_600(path: &Path, content: &str) {
@@ -152,17 +104,6 @@ fn write_atomic_600(path: &Path, content: &str) {
     if made.is_err() {
         let _ = fs::remove_file(&tmp);
         die(&format!("cannot write {}", path.display()));
-    }
-}
-
-fn load_env(c: &Cfg) {
-    if std::env::var("CF_TOKEN")
-        .map(|v| v.is_empty())
-        .unwrap_or(true)
-    {
-        if let Some(v) = read_var(c, "CF_TOKEN") {
-            std::env::set_var("CF_TOKEN", v);
-        }
     }
 }
 
@@ -398,7 +339,6 @@ fn check_engine_loads(engine: &Path) {
 }
 
 fn require_prerequisites(c: &Cfg) -> PathBuf {
-    load_env(c);
     let engine = engine_path();
     if fs::create_dir_all(&c.home).is_err() {
         die(&format!("cannot create {}", c.home.display()));
@@ -1273,8 +1213,7 @@ fn cmd_logs(c: &Cfg, arg: Option<&str>) -> i32 {
     if !(1..=2000).contains(&limit) {
         die("log limit must be from 1 to 2000");
     }
-    load_env(c);
-    let token = std::env::var("CF_TOKEN").unwrap_or_default();
+    let token = crate::auth::stored_session_token().unwrap_or_default();
     if !token.is_empty() {
         let url = format!(
             "{}/api/logs?limit={limit}",
@@ -1518,7 +1457,7 @@ fn autostart_hook() -> PathBuf {
     PathBuf::from(dir).join("aixodia-autostart.sh")
 }
 
-fn cmd_autostart(c: &Cfg, action: Option<&str>) -> i32 {
+fn cmd_autostart(action: Option<&str>) -> i32 {
     let hook = autostart_hook();
     match action {
         None | Some("") => {
@@ -1527,8 +1466,11 @@ fn cmd_autostart(c: &Cfg, action: Option<&str>) -> i32 {
             } else {
                 println!("aixodia: autostart is off");
             }
-            if env_file(c).exists() {
-                println!("aixodia: token is remembered in {}", env_file(c).display());
+            if crate::auth::stored_session_token().is_some() {
+                println!(
+                    "aixodia: session token is recorded in {}",
+                    state_dir().join(crate::auth::SESSION_TOKEN_FILE).display()
+                );
             }
             if owner_file().exists() {
                 println!("aixodia: owner is recorded in {}", owner_file().display());
@@ -1557,15 +1499,6 @@ fn cmd_autostart(c: &Cfg, action: Option<&str>) -> i32 {
     }
 
     ensure_owner();
-    if let Ok(token) = std::env::var("CF_TOKEN") {
-        if !token.is_empty() {
-            set_var(c, "CF_TOKEN", &token);
-            println!(
-                "aixodia: token saved to {} (mode 600)",
-                env_file(c).display()
-            );
-        }
-    }
     if let Ok(sv_dir) = std::env::var("AIXODIA_SV_DIR") {
         if PathBuf::from(&sv_dir).is_dir() && find_in_path("sv").is_some() {
             install_runit_service(&sv_dir);
@@ -1637,7 +1570,6 @@ fn install_runit_service(sv_dir: &str) {
 /// and write our own pid where `stop`/`status` will look for it.
 pub(crate) fn prepare_serve() {
     let c = cfg();
-    load_env(&c);
     if fs::create_dir_all(&c.home).is_err() {
         die(&format!("cannot create {}", c.home.display()));
     }
@@ -1693,7 +1625,7 @@ pub(crate) fn main() -> i32 {
         Some("logs") => cmd_logs(&c, args.first().map(String::as_str)),
         Some("update") => cmd_update(&c),
         Some("gateway") => cmd_gateway(&c, &args),
-        Some("autostart") => cmd_autostart(&c, args.first().map(String::as_str)),
+        Some("autostart") => cmd_autostart(args.first().map(String::as_str)),
         Some("help" | "-h" | "--help") => {
             print_usage();
             0
