@@ -52,7 +52,7 @@ if [ -z "$PREFIX" ]; then
   fi
 fi
 
-log() { printf '==> %s\n' "$*"; }
+log() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
 # sha256_of <file> — the hex digest, or nothing when no hasher is about.
