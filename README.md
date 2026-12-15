@@ -44,7 +44,7 @@ mounted filesystems are available subject to Linux permissions.
 ## Install / update
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install | bash
 ```
 
 Installs to `/usr/local/bin`: `aixodia-engine` and `aixodia`. Linux x86_64 and
@@ -277,7 +277,7 @@ The engine is Rust. Cargo sits at the repository root and each crate is a
 directory at the root: `aixodia-io`, `aixodia-room`, `aixodia-engine` and the
 rest. The `aixodia-engine` binary is built by
 `.github/workflows/release.yml` and published to the rolling `engine-latest`
-release, which is what `install.sh` downloads.
+release, which is what `install` downloads.
 
 ## Terminal transport
 

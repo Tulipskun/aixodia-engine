@@ -22,6 +22,16 @@ test_path() {
   printf '%s\n' "$path"
 }
 
+# --- the extensionless installer is the same script, byte for byte -----------
+# `install` is the URL the README publishes; `install.sh` stays alongside it so
+# the old spelling keeps working. Two copies that can drift are worse than one
+# spelling nobody can type, so the copies are pinned here instead.
+if cmp -s "$HERE/install" "$HERE/install.sh"; then
+  pass "install and install.sh are identical"
+else
+  fail "install differs from install.sh (sync the copies; the test exists so they cannot drift)"
+fi
+
 # --- fresh install drops the binaries and the tunnel helper in the prefix ----
 prefix=$(mktemp -d)
 fakecurl=$(mktemp -d)

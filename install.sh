@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # aixodia installer — one line:
 #
-#   curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install | bash
 #
 # (run with sudo to install to /usr/local/bin; without sudo it installs to
 #  ~/.local/bin)
