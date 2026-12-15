@@ -9,6 +9,7 @@
 mod auth;
 mod devices;
 mod gateway;
+mod gateway_config;
 mod handover;
 mod host;
 mod http;

@@ -22,12 +22,15 @@
 #![deny(clippy::type_complexity, clippy::too_many_arguments)]
 #![warn(clippy::too_many_lines)]
 
+mod adapters;
 mod hub;
 mod link;
 mod pool;
 mod rtc;
 mod session;
+mod spray;
 mod streams;
+mod stun;
 mod udp;
 mod wire;
 
