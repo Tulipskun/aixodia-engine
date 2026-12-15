@@ -187,8 +187,17 @@ pub fn run(id: &str, shell: &str, cols: u16, rows: u16, dir: Option<&str>) -> Io
             return err;
         }
     }
-    // A socket file left by a holder that has since died would make bind fail.
-    let _ = std::fs::remove_file(&path);
+    // A socket file left by a holder that has since died would make bind
+    // fail — but a *live* holder answers a connect, and unlinking its socket
+    // used to orphan the running shell (unreachable, unlistable). Probe
+    // first: only an unanswered socket file is stale.
+    if path.exists() {
+        if UnixStream::connect(&path).is_ok() {
+            return IoError::new(ErrorKind::AddrInUse, "a holder already runs for this id");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("pid"));
+    }
     let Ok(listener) = UnixListener::bind(&path) else {
         return IoError::last_os_error();
     };
@@ -334,6 +343,9 @@ fn serve(
         }
         let kind = header[0];
         let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        if len > 16 * 1024 * 1024 {
+            break;
+        }
         let mut payload = vec![0u8; len];
         if input.read_exact(&mut payload).is_err() {
             break;
@@ -492,8 +504,10 @@ type IoErrorResult<T> = std::io::Result<T>;
 /// every step is a fixed-size ioctl or fcntl on a bounded range of numbers, and
 /// a descriptor that is not a listening socket is left alone.
 fn close_inheritable_sockets() {
-    // A ceiling well above any descriptor this process can realistically hold.
-    const MAX_FD: i32 = 256;
+    // Ceiling well above realistic descriptor counts. (The old 256 left a
+    // listener on fd >= 256 inheritable into the shell — exactly the
+    // high-fd case a self-update handover listener lands in.)
+    const MAX_FD: i32 = 8192;
     let mut fd: i32 = 0;
     while fd < MAX_FD {
         let mut accepting: libc::c_int = 0;
@@ -538,6 +552,12 @@ pub fn close(id: &str) {
 pub struct Holder {
     stream: UnixStream,
     path: PathBuf,
+    /// Serializes frame writes so header+payload never interleave
+    /// between concurrent input/resize/kick callers.
+    write_lock: Mutex<()>,
+    /// Read-but-unframed bytes: partial headers survive between calls
+    /// instead of desyncing the stream.
+    read_buf: Mutex<Vec<u8>>,
     /// Set by the holder's exit frame, so a shell that ended while the engine
     /// was away is reported as ended rather than as a connection that is quiet.
     finished: AtomicBool,
@@ -553,6 +573,8 @@ impl Holder {
         Self {
             stream,
             path,
+            write_lock: Mutex::new(()),
+            read_buf: Mutex::new(Vec::new()),
             finished: AtomicBool::new(false),
             exit_code: std::sync::atomic::AtomicI32::new(NO_EXIT_CODE),
         }
@@ -582,21 +604,52 @@ impl Holder {
         &self.path
     }
 
+    /// One whole frame under the write lock, poll-out on the non-blocking
+    /// socket: no mode toggling (which raced the reader thread), no interleave.
+    fn write_frame(&self, kind: u8, payload: &[u8]) -> std::io::Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = Vec::with_capacity(5 + payload.len());
+        bytes.push(kind);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        let mut sent = 0usize;
+        while sent < bytes.len() {
+            let mut pfd = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+            if ready < 0 {
+                let err = IoError::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 {
+                continue;
+            }
+            match (&self.stream).write(&bytes[sent..]) {
+                Ok(0) => return Err(IoError::new(ErrorKind::WriteZero, "holder socket closed")),
+                Ok(n) => sent += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     pub fn write_all(&self, data: &[u8]) -> std::io::Result<()> {
-        let _ = self.stream.set_nonblocking(false);
-        let result = frame(&self.stream, KIND_INPUT, data);
-        let _ = self.stream.set_nonblocking(true);
-        result
+        self.write_frame(KIND_INPUT, data)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
         let mut payload = [0u8; 4];
         payload[0..2].copy_from_slice(&cols.to_le_bytes());
         payload[2..4].copy_from_slice(&rows.to_le_bytes());
-        let _ = self.stream.set_nonblocking(false);
-        let result = frame(&self.stream, KIND_RESIZE, &payload);
-        let _ = self.stream.set_nonblocking(true);
-        result
+        self.write_frame(KIND_RESIZE, &payload)
     }
 
     /// Asks the foreground program to paint its screen again, without moving it.
@@ -604,10 +657,7 @@ impl Holder {
     /// A full-screen program owns its grid: a client that reattaches can only
     /// get that grid back by having the program draw it.
     pub fn kick(&self) -> std::io::Result<()> {
-        let _ = self.stream.set_nonblocking(false);
-        let result = frame(&self.stream, KIND_KICK, &[]);
-        let _ = self.stream.set_nonblocking(true);
-        result
+        self.write_frame(KIND_KICK, &[])
     }
 
     /// Waits for the socket to have a frame, so a caller is woken by the byte
@@ -630,22 +680,44 @@ impl Holder {
     }
 
     /// Reads one frame, or reports nothing yet.
+    ///
+    /// Buffered: bytes collect in `read_buf` and a frame is cut only when
+    /// whole, so WouldBlock mid-header/mid-payload no longer desyncs the
+    /// stream, and the socket is never flipped to blocking (which could park
+    /// the reader on a truncated frame).
     pub fn read_frame(&self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
-        let mut header = [0u8; 5];
-        let mut stream = &self.stream;
-        match stream.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(None),
-            Err(err) => return Err(err),
+        const MAX_FRAME: usize = 16 * 1024 * 1024;
+        let mut buf = self.read_buf.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if buf.len() >= 5 {
+                let len = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                if len > MAX_FRAME {
+                    return Err(IoError::new(
+                        ErrorKind::InvalidData,
+                        "holder frame length absurd",
+                    ));
+                }
+                if buf.len() >= 5 + len {
+                    let kind = buf[0];
+                    let payload = buf[5..5 + len].to_vec();
+                    buf.drain(..5 + len);
+                    return Ok(Some((kind, payload)));
+                }
+            }
+            let mut chunk = [0u8; 8192];
+            match (&self.stream).read(&mut chunk) {
+                Ok(0) => {
+                    return Err(IoError::new(
+                        ErrorKind::UnexpectedEof,
+                        "holder socket closed",
+                    ))
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
         }
-        let kind = header[0];
-        let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
-        let mut payload = vec![0u8; len];
-        let _ = self.stream.set_nonblocking(false);
-        let read = stream.read_exact(&mut payload);
-        let _ = self.stream.set_nonblocking(true);
-        read?;
-        Ok(Some((kind, payload)))
     }
 }
 

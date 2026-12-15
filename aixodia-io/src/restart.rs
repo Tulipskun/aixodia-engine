@@ -1,6 +1,6 @@
 //! `POST /restart` asks the machine this engine runs on to restart the session.
 //!
-//! Port of the Go `io/gateway/restart.go`. Nothing goes to D1: the engine runs
+//! Port of the Go `io/gateway/restart.go`. The engine runs
 //! beside the notebook, and the notebook watches for `~/.exit`, backs the
 //! filesystem up to the snapshot repo, and starts the next run itself. Creating
 //! the file is the whole handshake.

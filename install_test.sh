@@ -14,9 +14,9 @@ fail() { echo "FAIL - $1"; fails=$((fails + 1)); }
 test_path() {
   local fakecurl="$1" path cmd source
   path="$(mktemp -d)"
-  for cmd in bash uname id dirname mkdir mktemp chmod mv rm basename; do
-    source="$(command -v "$cmd")"
-    ln -s "$source" "$path/$cmd"
+  for cmd in bash uname id dirname mkdir mktemp chmod mv rm basename sha256sum; do
+    source="$(command -v "$cmd" || true)"
+    [ -n "$source" ] && ln -s "$source" "$path/$cmd"
   done
   ln -s "$fakecurl/curl" "$path/curl"
   printf '%s\n' "$path"
@@ -27,16 +27,21 @@ prefix=$(mktemp -d)
 fakecurl=$(mktemp -d)
 cat > "$fakecurl/curl" <<'FAKE'
 #!/usr/bin/env bash
-# stand-in curl: writes a dummy file and succeeds
-out=""
+# stand-in curl: writes a dummy loadable binary and succeeds; the .sha256
+# sidecar request answers with that binary's real digest.
+out=""; url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -*) shift ;;
-    *) shift ;;
+    *) url="$1"; shift ;;
   esac
 done
-[ -n "$out" ] && printf 'x\n' > "$out"
+BIN=$'#!/bin/sh\nexit 0'
+case "$url" in
+  *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
+  *) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+esac
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
@@ -87,7 +92,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 printf '%s\n' "$url" >> "${RECORD:?}"
-[ -n "$out" ] && printf 'x\n' > "$out"
+BIN=$'#!/bin/sh\nexit 0'
+case "$url" in
+  *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
+  *) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+esac
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
@@ -122,10 +131,11 @@ while [ $# -gt 0 ]; do
     *) url="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || exit 0
+BIN=$'#!/bin/sh\nprintf "%s\\n" "$*" >> "$RECORD"'
 case "$url" in
-  *aixodia-engine-linux-*) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$RECORD"\n' > "$out" ;;
-  *) printf 'x\n' > "$out" ;;
+  *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
+  *aixodia-engine-linux-*) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+  *) [ -n "$out" ] && printf 'x\n' > "$out" ;;
 esac
 FAKE
 chmod +x "$fakecurl/curl"
@@ -151,10 +161,11 @@ while [ $# -gt 0 ]; do
     *) url="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || exit 0
+BIN=$'#!/bin/sh\nif [ "$1" = start ]; then exit 1; fi\nexit 0'
 case "$url" in
-  *aixodia-engine-linux-*) printf '#!/bin/sh\nexit 1\n' > "$out" ;;
-  *) printf 'x\n' > "$out" ;;
+  *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
+  *aixodia-engine-linux-*) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+  *) [ -n "$out" ] && printf 'x\n' > "$out" ;;
 esac
 FAKE
 chmod +x "$fakecurl/curl"
@@ -175,15 +186,19 @@ prefix="$fakehome/.local/bin"
 fakecurl=$(mktemp -d)
 cat > "$fakecurl/curl" <<'FAKE'
 #!/usr/bin/env bash
-out=""
+out=""; url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -*) shift ;;
-    *) shift ;;
+    *) url="$1"; shift ;;
   esac
 done
-[ -n "$out" ] && printf 'x\n' > "$out"
+BIN=$'#!/bin/sh\nexit 0'
+case "$url" in
+  *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
+  *) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+esac
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
@@ -225,7 +240,11 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-[ -n "$out" ] && printf 'x\n' > "$out"
+BIN=$'#!/bin/sh\nexit 0'
+case "$*" in
+  *.sha256*) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
+  *) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+esac
 exit 0
 FAKE
 chmod +x "$fakecurl/curl"
@@ -242,6 +261,41 @@ if grep -q -- "--progress-bar" "$argrec"; then
   fail "a redirected stderr still asked curl for a progress bar"
 else
   pass "a redirected stderr stays quiet"
+fi
+
+# --- a tampered download is refused and removed --------------------------------
+prefix=$(mktemp -d)
+fakecurl=$(mktemp -d)
+cat > "$fakecurl/curl" <<'FAKE'
+#!/usr/bin/env bash
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  *.sha256) printf '0000000000000000000000000000000000000000000000000000000000000000  aixodia\n' ;;
+  *) [ -n "$out" ] && printf '#!/bin/sh\nexit 0\n' > "$out" ;;
+esac
+FAKE
+chmod +x "$fakecurl/curl"
+testbin="$(test_path "$fakecurl")"
+out=$(PATH="$testbin" bash "$HERE/install" -y "$prefix" 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "failed its sha256 check" && [ ! -e "$prefix/aixodia" ]; then
+  pass "a download failing its sha256 check is refused and removed"
+else
+  fail "tampered download (rc=$rc, out=$out, exists=$([ -e "$prefix/aixodia" ] && echo yes || echo no))"
+fi
+
+# --- an unknown option is an error, not a prefix --------------------------------
+out=$(bash "$HERE/install" --bogus 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "unknown option"; then
+  pass "an unknown option fails instead of becoming the prefix"
+else
+  fail "unknown option (rc=$rc, out=$out)"
 fi
 
 echo

@@ -173,6 +173,17 @@ pub struct Client {
 /// far behind is not looking at the screen any more.
 const OUT_LIMIT: usize = 4 << 20;
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Received-but-unconsumed fds are ours alone; close them instead of
+        // leaking one per dropped message. (out_fds are borrowed references
+        // to pool fds the compositor still owns — never close those.)
+        for fd in self.fds.drain(..) {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 impl Client {
     pub fn new(stream: UnixStream) -> io::Result<Self> {
         Ok(Self {
@@ -203,6 +214,15 @@ impl Client {
         }
         self.pending.extend_from_slice(&bytes);
         self.fds.extend(fds);
+        // Inbound is capped where outbound already was (OUT_LIMIT): a client
+        // trickling an endless partial message grew this without bound.
+        const IN_LIMIT: usize = 8 << 20;
+        if self.pending.len() > IN_LIMIT || self.fds.len() > 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "client sent more than the compositor buffers",
+            ));
+        }
         Ok(true)
     }
 

@@ -306,6 +306,7 @@ pub(crate) fn start(
                 ice_connected_at: ice_connected_run,
             },
             ch,
+            key,
             attempt,
             sdp,
             remote,
@@ -338,8 +339,8 @@ pub(crate) fn start(
 /// takes one argument instead of six.
 struct Streams {
     remote: mpsc::Receiver<RTCIceCandidateInit>,
-    local: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
-    channels: mpsc::UnboundedReceiver<DataChannel>,
+    local: mpsc::Receiver<RTCIceCandidateInit>,
+    channels: mpsc::Receiver<DataChannel>,
     disconnected: tokio::sync::watch::Receiver<bool>,
     states: tokio::sync::watch::Receiver<peer::RTCPeerConnectionState>,
 }
@@ -358,6 +359,7 @@ fn since_ice_ms(report: &Report<'_>) -> u128 {
 async fn run(
     report: Report<'_>,
     ch: Channel,
+    key: u32,
     attempt: u32,
     sdp: String,
     remote: mpsc::Receiver<RTCIceCandidateInit>,
@@ -367,7 +369,7 @@ async fn run(
         Ok(Some(peer)) => peer,
         Ok(None) => return Ok(()),
         Err(err) => {
-            let _ = report.events.send(Event::Closed(attempt)).await;
+            let _ = report.events.send(Event::Closed(key)).await;
             return Err(err);
         }
     };
@@ -383,12 +385,12 @@ async fn run(
     };
     let result = tokio::select! {
         _ = cancel.cancelled() => Ok(()),
-        result = exchange(&report, ch, attempt, &mut peer, streams) => result,
+        result = exchange(&report, ch, key, attempt, &mut peer, streams) => result,
     };
     // Notify the link before waiting for peer teardown. The WebSocket can
     // start replay immediately, even if the RTC driver is stuck.
     if !cancel.is_cancelled() {
-        let _ = report.events.send(Event::Closed(attempt)).await;
+        let _ = report.events.send(Event::Closed(key)).await;
     }
     if let Err(err) = &result {
         tracing::debug!(
@@ -436,6 +438,7 @@ async fn negotiate(
 async fn exchange(
     report: &Report<'_>,
     ch: Channel,
+    key: u32,
     attempt: u32,
     peer: &mut peer::Peer<impl peer::PeerConnection>,
     streams: Streams,
@@ -502,7 +505,7 @@ async fn exchange(
                     since_ice_ms = since_ice_ms(report),
                     "room attempt: data channel open"
                 );
-                pump.spawn(read(dc, attempt, report.events.clone()));
+                pump.spawn(read(dc, key, report.events.clone()));
             }
             Some(result) = pump.join_next() => return result?,
             // 'Disconnected' is transient by spec: the pair usually
@@ -547,24 +550,20 @@ async fn exchange(
     }
 }
 
-async fn read(dc: DataChannel, attempt: u32, events: mpsc::Sender<Event>) -> Result<()> {
+async fn read(dc: DataChannel, key: u32, events: mpsc::Sender<Event>) -> Result<()> {
     let mut reported_open = dc.ready_state().await? == RTCDataChannelState::Open;
     if reported_open {
-        events.send(Event::Open(attempt, dc.clone())).await?;
+        events.send(Event::Open(key, dc.clone())).await?;
     }
     while let Some(event) = dc.poll().await {
         match event {
             ChannelEvent::OnOpen if !reported_open => {
                 reported_open = true;
-                events.send(Event::Open(attempt, dc.clone())).await?;
+                events.send(Event::Open(key, dc.clone())).await?;
             }
             ChannelEvent::OnMessage(message) if message.data.len() <= MAX_PAYLOAD + 14 => {
                 events
-                    .send(Event::Direct(
-                        attempt,
-                        message.is_string,
-                        message.data.freeze(),
-                    ))
+                    .send(Event::Direct(key, message.is_string, message.data.freeze()))
                     .await?;
             }
             ChannelEvent::OnMessage(_) | ChannelEvent::OnClose | ChannelEvent::OnError => break,

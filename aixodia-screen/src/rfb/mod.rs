@@ -110,6 +110,14 @@ impl Settings {
     }
 }
 
+/// Releases a viewer slot when its thread ends.
+struct LiveSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Serves `config` on loopback until the process ends.
 ///
 /// Returns the port it is listening on, so the caller can say it in a log rather
@@ -125,9 +133,18 @@ pub fn start(mut config: Config) -> std::io::Result<u16> {
     std::thread::Builder::new()
         .name("aixodia-rfb".to_string())
         .spawn(move || {
+            // Bounded viewers: one thread and one full-frame buffer each,
+            // so an unbounded accept loop was an unbounded thread fork.
+            let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             for connection in listener.incoming() {
                 match connection {
                     Ok(stream) => {
+                        if live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 8 {
+                            live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            tracing::debug!("rfb: refusing a viewer past the limit");
+                            continue;
+                        }
+                        let live = live.clone();
                         let config = config.clone();
                         // One thread per viewer: a second one must not wait
                         // behind the first, and each opens its own display
@@ -135,6 +152,7 @@ pub fn start(mut config: Config) -> std::io::Result<u16> {
                         let _ = std::thread::Builder::new()
                             .name("aixodia-rfb-client".to_string())
                             .spawn(move || {
+                                let _slot = LiveSlot(live);
                                 if let Err(err) = serve(stream, &config) {
                                     // A viewer that hangs up mid-handshake is the
                                     // ordinary way a connection ends.
@@ -157,9 +175,15 @@ pub fn start(mut config: Config) -> std::io::Result<u16> {
 /// One viewer, from its greeting to its close.
 fn serve(mut stream: TcpStream, config: &Config) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
+    // A handshake that never finishes must not hold a thread forever; once
+    // the viewer is speaking protocol it may legitimately idle, so the
+    // deadline covers only the greeting/security/version exchange. (The
+    // accepted stream is dropped to refuse over-limit viewers above.)
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     if !handshake(&mut stream)? {
         return Ok(());
     }
+    stream.set_read_timeout(None)?;
 
     // The pane is whatever this engine shows: an X display somebody else owns,
     // or the compositor this process made. Both doors into the screen ask for it
@@ -315,6 +339,11 @@ impl Viewer {
                 let mut header = [0u8; 3];
                 stream.read_exact(&mut header)?;
                 let count = u16::from_be_bytes([header[1], header[2]]) as usize;
+                if count > 1024 {
+                    // A viewer naming encodings by the thousand is not a
+                    // viewer; no real client offers anywhere near this many.
+                    return Ok(Ask::Close);
+                }
                 let mut offered = Vec::with_capacity(count);
                 let mut body = vec![0u8; count * 4];
                 stream.read_exact(&mut body)?;
@@ -372,10 +401,17 @@ impl Viewer {
             6 => {
                 let mut header = [0u8; 7];
                 stream.read_exact(&mut header)?;
-                let length =
+                // Discard in bounded chunks: the length is peer-controlled
+                // and the payload is never used, so allocating it whole was
+                // a one-message 4 GiB allocation.
+                let mut remaining =
                     u32::from_be_bytes([header[3], header[4], header[5], header[6]]) as usize;
-                let mut text = vec![0u8; length];
-                stream.read_exact(&mut text)?;
+                let mut sink = [0u8; 8192];
+                while remaining > 0 {
+                    let take = remaining.min(sink.len());
+                    stream.read_exact(&mut sink[..take])?;
+                    remaining -= take;
+                }
             }
             _ => return Ok(Ask::Close),
         }

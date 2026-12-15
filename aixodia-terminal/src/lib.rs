@@ -11,7 +11,7 @@ mod pty;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -28,11 +28,10 @@ type Logf = Arc<dyn Fn(String) + Send + Sync>;
 use aixodia_wsock::{MessageReader, MessageWriter, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT};
 
 use modes::{strip_queries, trim_ring, ModeTracker};
-use pty::{process_alive, process_start, Pty};
+use pty::{process_alive, process_start};
 
 const DEFAULT_LIMIT: usize = 16;
 const DEFAULT_PING_EVERY: Duration = Duration::from_secs(30);
-const READ_CHUNK: usize = 32 << 10;
 const MIN_SIZE: u16 = 1;
 /// The grid a shell is opened at before a phone has said what its screen is.
 const DEFAULT_COLS: u16 = 80;
@@ -42,7 +41,6 @@ const MIN_WIRE_COLS: i64 = 10;
 const MIN_WIRE_ROWS: i64 = 2;
 const IDLE_REAP_AFTER: Duration = Duration::from_secs(30 * 60);
 const RING_CAP: usize = 4 << 20;
-const TICKET_TTL: Duration = Duration::from_secs(90);
 const RIS_RESET: &[u8] = b"\x1bc";
 /// How many lines of a plain shell's output a reattaching client is handed.
 ///
@@ -78,80 +76,41 @@ enum Frame {
     Ping,
 }
 
-/// Where a shell actually lives.
-///
-/// A pty is the simple case: the engine holds the master and the shell is its
-/// direct child, which is all a short-lived session needs. A [`Holder`] is the
-/// case that matters for a phone: a separate process owns the pty, so the shell
-/// keeps running when the engine does not, and the engine reconnects to it
-/// instead of starting over.
-enum Shell {
-    Direct(Arc<Pty>),
-    Held(Arc<holder::Holder>),
-}
+/// Where a shell lives: always in a holder process, which owns the pty.
+/// (The direct-pty variant this replaced was unreachable — every session is
+/// started through a holder so it survives an engine restart — and its
+/// reader/write machinery is deleted with it. `pty.rs` itself stays: the
+/// holder daemon uses it inside its own process.)
+struct Shell(Arc<holder::Holder>);
 
 impl Shell {
-    fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Shell::Direct(pty) => pty.read(buf),
-            // A holder reports nothing when it has nothing to say, which is the
-            // same thing `WouldBlock` means to the caller.
-            Shell::Held(_) => Ok(0),
-        }
-    }
-
     fn write(&self, data: &[u8]) -> std::io::Result<()> {
-        match self {
-            Shell::Direct(pty) => pty.write(data),
-            Shell::Held(h) => h.write_all(data),
-        }
+        self.0.write_all(data)
     }
 
     fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
-        match self {
-            Shell::Direct(pty) => pty.resize(cols, rows),
-            Shell::Held(h) => h.resize(cols, rows),
-        }
+        self.0.resize(cols, rows)
     }
 
     fn kick(&self) -> std::io::Result<()> {
-        match self {
-            Shell::Direct(pty) => pty.kick(),
-            // The holder owns the pty, so the signal has to be asked for over
-            // the socket: this is the only way a reattaching phone can make a
-            // full-screen program paint the screen it left.
-            Shell::Held(h) => h.kick(),
-        }
+        // The holder owns the pty, so the signal is asked for over the
+        // socket: this is the only way a reattaching phone can make a
+        // full-screen program paint the screen it left.
+        self.0.kick()
     }
 
     fn dead(&self) -> bool {
-        match self {
-            Shell::Direct(pty) => pty.dead(),
-            Shell::Held(h) => h.finished(),
-        }
+        self.0.finished()
     }
 
     fn exit_code(&self) -> i32 {
-        match self {
-            Shell::Direct(pty) => pty.exit_code(),
-            Shell::Held(h) => h.exit_code(),
-        }
+        self.0.exit_code()
     }
 
     fn close(&self) {
-        match self {
-            Shell::Direct(pty) => pty.close(),
-            // Closing the connection only detaches; the holder ends when its
-            // shell does, which is what makes a restart survivable.
-            Shell::Held(h) => h.close(),
-        }
-    }
-
-    fn raw_fd(&self) -> Option<i32> {
-        match self {
-            Shell::Direct(pty) => Some(pty::raw_fd(&pty.master())),
-            Shell::Held(_) => None,
-        }
+        // Closing the connection only detaches; the holder ends when its
+        // shell does, which is what makes a restart survivable.
+        self.0.close()
     }
 }
 
@@ -245,12 +204,15 @@ impl Info {
 pub struct Server {
     token: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    tickets: Mutex<HashMap<String, Instant>>,
+    tickets: aixodia_wsock::Tickets,
     limit: usize,
     ping_every: Duration,
     idle_after: Duration,
     shell: String,
     logf: Mutex<Option<Logf>>,
+    /// Serializes session creation: two attaches with the same new id
+    /// used to both miss the map, both start holders, and leak one reader.
+    creating: Mutex<()>,
 }
 
 impl Server {
@@ -258,12 +220,13 @@ impl Server {
         Self {
             token: token.into(),
             sessions: Mutex::new(HashMap::new()),
-            tickets: Mutex::new(HashMap::new()),
+            tickets: aixodia_wsock::Tickets::new(),
             limit: DEFAULT_LIMIT,
             ping_every: DEFAULT_PING_EVERY,
             idle_after: IDLE_REAP_AFTER,
             shell: default_shell(),
             logf: Mutex::new(None),
+            creating: Mutex::new(()),
         }
     }
 
@@ -303,7 +266,7 @@ impl Server {
                         continue;
                     }
                 };
-            let p = Arc::new(Shell::Held(Arc::new(held)));
+            let p = Arc::new(Shell(Arc::new(held)));
             match self.adopt(
                 &id,
                 shell.clone(),
@@ -332,40 +295,16 @@ impl Server {
     }
 
     pub fn issue_ticket(&self) -> (String, i64) {
-        let ticket = uuid::Uuid::new_v4().simple().to_string();
-        let expires = Instant::now() + TICKET_TTL;
-        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        tickets.retain(|_, at| *at > now);
-        tickets.insert(ticket.clone(), expires);
-        (ticket, now_unix() + TICKET_TTL.as_secs() as i64)
-    }
-
-    fn consume_ticket(&self, value: &str) -> bool {
-        let value = value.trim();
-        if value.is_empty() {
-            return false;
-        }
-        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-        match tickets.remove(value) {
-            Some(expires) => Instant::now() < expires,
-            None => false,
-        }
+        // One ticket store for terminal and screen (aixodia-wsock), instead
+        // of a second implementation with its own TTL and decoder.
+        self.tickets.issue()
     }
 
     fn ticket_ok(&self, request: &Request) -> bool {
         if aixodia_wsock::bearer_ok(request.headers(), &self.token) {
             return true;
         }
-        let ticket = request
-            .uri()
-            .query()
-            .unwrap_or("")
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("ticket="))
-            .map(percent_decode)
-            .unwrap_or_default();
-        self.consume_ticket(&ticket)
+        self.tickets.consume(&aixodia_wsock::ticket_of(request))
     }
 
     /// Every live session, oldest first.
@@ -433,10 +372,7 @@ impl Server {
         // outlives the engine on purpose, so shutting the socket down is a
         // detach: the shell would keep running with no engine listing it, which
         // is how closed tabs left their shells behind for good.
-        match &*session.pty {
-            Shell::Held(_) => holder::close(id),
-            Shell::Direct(_) => session.pty.close(),
-        }
+        holder::close(id);
     }
 
     fn shell(&self) -> &str {
@@ -485,6 +421,17 @@ impl Server {
                 }
             }
         }
+        let _creating = self.creating.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check under the creation lock: a concurrent attach for this id
+        // may have adopted it while we waited.
+        {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = map.get(id) {
+                if session.alive() {
+                    return Ok((session.clone(), false));
+                }
+            }
+        }
         self.reap(false);
         if self
             .sessions
@@ -512,7 +459,7 @@ impl Server {
         // comes up.
         let held = holder::connect_or_start(id, &shell, cols, rows, Some(&dir))
             .map_err(|err| std::io::Error::new(err.kind(), format!("holder: {err}")))?;
-        let p = Arc::new(Shell::Held(Arc::new(held)));
+        let p = Arc::new(Shell(Arc::new(held)));
         self.adopt(id, shell, dir, cols, rows, p)
             .map(|s| (s, false))
     }
@@ -560,64 +507,7 @@ impl Server {
     }
 
     fn spawn_reader(self: &Arc<Self>, session: Arc<Session>) {
-        if let Shell::Held(held) = &*session.pty {
-            self.spawn_holder_reader(session.clone(), held.clone());
-            return;
-        }
-        let Some(fd) = session.pty.raw_fd() else {
-            return;
-        };
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; READ_CHUNK];
-            loop {
-                if session.cancel.is_cancelled() {
-                    break;
-                }
-                let mut pollfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pollfd, 1, 250) };
-                if ready < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if ready == 0 {
-                    continue;
-                }
-                match session.pty.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = buf[..n].to_vec();
-                        {
-                            let mut tracker =
-                                session.modes.lock().unwrap_or_else(|e| e.into_inner());
-                            tracker.scan(&chunk);
-                            let mut ring = session.ring.lock().unwrap_or_else(|e| e.into_inner());
-                            ring.extend_from_slice(&chunk);
-                            trim_ring(&mut ring, RING_CAP);
-                        }
-                        session.last_act.store(now_unix(), Ordering::SeqCst);
-                        session.send(Frame::Binary(Arc::new(chunk)));
-                    }
-                    Err(err)
-                        if err.kind() == std::io::ErrorKind::WouldBlock
-                            || err.kind() == std::io::ErrorKind::Interrupted =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                }
-            }
-            let code = session.mark_dead();
-            session.send(Frame::Text(
-                json!({"type": "exit", "code": code}).to_string(),
-            ));
-        });
+        self.spawn_holder_reader(session.clone(), session.pty.0.clone());
     }
 
     /// Reads the frames a holder sends: the shell's output, the modes its
@@ -638,9 +528,9 @@ impl Server {
                 match held.wait_readable(250).and_then(|_| held.read_frame()) {
                     Ok(Some((holder::KIND_OUTPUT, chunk))) => {
                         if !chunk.is_empty() {
+                            let mut ring = session.ring.lock().unwrap_or_else(|e| e.into_inner());
                             let mut tracker =
                                 session.modes.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut ring = session.ring.lock().unwrap_or_else(|e| e.into_inner());
                             tracker.scan(&chunk);
                             ring.extend_from_slice(&chunk);
                             trim_ring(&mut ring, RING_CAP);
@@ -761,8 +651,18 @@ impl Server {
             match reader.read_message().await {
                 Ok((OP_BINARY, payload)) => {
                     if !session.dead.load(Ordering::SeqCst) {
-                        if let Err(err) = session.pty.write(&payload) {
-                            self.logf(format!("terminal {id}: {err} bytes dropped"));
+                        // Off the executor: a holder/direct write can block
+                        // (a shell that stops draining parks this worker).
+                        let shell = session.pty.clone();
+                        let data = payload.clone();
+                        match tokio::task::spawn_blocking(move || shell.write(&data)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                self.logf(format!("terminal {id}: {err} bytes dropped"))
+                            }
+                            Err(err) => {
+                                self.logf(format!("terminal {id}: input writer failed: {err}"))
+                            }
                         }
                     }
                 }
@@ -1147,12 +1047,15 @@ fn new_id() -> String {
 }
 
 fn percent_decode(value: &str) -> String {
+    // On bytes, never by slicing the &str at byte offsets: `%` beside a
+    // multibyte character sliced mid-char and panicked (abort in release).
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
                 out.push(byte);
                 i += 3;
                 continue;
@@ -1258,6 +1161,17 @@ async fn close(
 mod tests {
     use super::{reattach_kick, replay_frame};
     use crate::modes::ModeTracker;
+
+    #[test]
+    fn percent_decode_handles_multibyte_text() {
+        assert_eq!(super::percent_decode("%E2%82%AC"), "\u{20ac}");
+        assert_eq!(
+            super::percent_decode("a+b"),
+            "a+b",
+            "plus is literal here, not a space"
+        );
+        let _ = super::percent_decode("%\u{20ac}"); // must not panic
+    }
 
     #[test]
     fn a_plain_shell_reattaches_from_the_ring() {

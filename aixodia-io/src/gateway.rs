@@ -45,12 +45,8 @@ impl<T: aixodia_state::StateStore + ?Sized> StateStore for T {
     }
 }
 
-/// Reads recent log rows, newest first.
-pub type LogReader = Arc<dyn Fn(i64, &str) -> Vec<Value> + Send + Sync>;
-
 /// The state the remaining operator surface needs.
 pub struct Gateway {
-    log_reader: RwLock<Option<LogReader>>,
     started_at: AtomicI64,
     /// The name this machine gave itself, for `/healthz`.
     instance: RwLock<String>,
@@ -60,7 +56,6 @@ pub struct Gateway {
 impl Gateway {
     pub fn new() -> Self {
         Self {
-            log_reader: RwLock::new(None),
             started_at: AtomicI64::new(0),
             instance: RwLock::new(String::new()),
             state: RwLock::new(None),
@@ -77,19 +72,6 @@ impl Gateway {
 
     pub fn set_instance(&self, name: &str) {
         *self.instance.write().unwrap_or_else(|e| e.into_inner()) = name.to_string();
-    }
-
-    pub fn set_log_reader(&self, reader: LogReader) {
-        *self.log_reader.write().unwrap_or_else(|e| e.into_inner()) = Some(reader);
-    }
-
-    pub fn read_logs(&self, limit: i64, level: &str) -> Vec<Value> {
-        self.log_reader
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|reader| reader(limit, level))
-            .unwrap_or_default()
     }
 
     pub fn set_state_store(&self, store: Arc<dyn StateStore>) {
@@ -121,19 +103,21 @@ impl Gateway {
     }
 
     fn register_api(self: &Arc<Self>) -> Router<Arc<Self>> {
-        Router::new()
-            .merge(crate::files::router())
-            .route(
-                "/api/settings",
-                get(crate::api::api_get_settings).put(crate::api::api_put_settings),
-            )
-            .route("/api/logs", get(crate::api::api_logs))
+        Router::new().merge(crate::files::router()).route(
+            "/api/settings",
+            get(crate::api::api_get_settings)
+                .put(crate::api::api_put_settings)
+                // The settings blob is buffered whole into SQLite; cap it
+                // at this route (the files API streams and keeps the
+                // router-wide disabled limit for large uploads).
+                .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        )
     }
 }
 
 async fn healthz(State(g): State<Arc<Gateway>>) -> Response {
-    let metrics = system_metrics().await;
-    let cores = usable_cores().await;
+    let metrics = crate::metrics::system_metrics().await;
+    let cores = crate::metrics::usable_cores().await;
     let started = g.started_at();
     let cpu_percent = metrics.cpu_percent;
     let memory_percent = percent_of(metrics.memory_used, metrics.memory_total);
@@ -189,172 +173,6 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-// ------------------------------------------------------------------ metrics
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct SystemMetrics {
-    pub memory_used: u64,
-    pub memory_total: u64,
-    pub cpu_percent: f64,
-    pub disk_used: u64,
-    pub disk_total: u64,
-    pub io_read_bytes: u64,
-    pub io_write_bytes: u64,
-}
-
-async fn system_metrics() -> SystemMetrics {
-    let (memory_used, memory_total) = allowed_memory().await.unwrap_or((0, 0));
-    let (disk_used, disk_total) = disk_usage().unwrap_or((0, 0));
-    let (read, write) = io_rate().await.unwrap_or((0, 0));
-    SystemMetrics {
-        memory_used,
-        memory_total,
-        cpu_percent: sample_cpu().await.unwrap_or(0.0),
-        disk_used,
-        disk_total,
-        io_read_bytes: read,
-        io_write_bytes: write,
-    }
-}
-
-async fn allowed_memory() -> Option<(u64, u64)> {
-    let memory_max = match tokio::fs::read_to_string("/sys/fs/cgroup/memory.max").await {
-        Ok(text) => Some(text),
-        Err(_) => tokio::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-            .await
-            .ok(),
-    };
-    let total = memory_max
-        .as_deref()
-        .and_then(|text| parse_mem(text))
-        .filter(|value| *value > 0 && *value < (1u64 << 50));
-    let current = match tokio::fs::read_to_string("/sys/fs/cgroup/memory.current").await {
-        Ok(text) => Some(text),
-        Err(_) => tokio::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-            .await
-            .ok(),
-    }
-    .and_then(|text| parse_mem(&text));
-    match (current, total) {
-        (Some(used), Some(total)) => Some((used, total)),
-        _ => {
-            let text = tokio::fs::read_to_string("/proc/meminfo").await.ok()?;
-            Some(memory_bytes(&text)?)
-        }
-    }
-}
-
-fn parse_mem(text: &str) -> Option<u64> {
-    let trimmed = text.trim();
-    if trimmed == "max" {
-        return None;
-    }
-    trimmed.parse().ok()
-}
-
-fn memory_bytes(contents: &str) -> Option<(u64, u64)> {
-    let mut total = None;
-    let mut available = None;
-    for line in contents.lines() {
-        let mut parts = line.split_whitespace();
-        let key = parts.next()?;
-        let value = parts.next()?.parse::<u64>().ok()?;
-        match key {
-            "MemTotal:" => total = Some(value * 1024),
-            "MemAvailable:" => available = Some(value * 1024),
-            _ => {}
-        }
-    }
-    let total = total?;
-    let available = available?;
-    Some((total.saturating_sub(available), total))
-}
-
-fn disk_usage() -> Option<(u64, u64)> {
-    let dir = aixodia_state::state_dir();
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let path = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).ok()?;
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    let total = stat.f_blocks.saturating_mul(stat.f_frsize);
-    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
-    Some((total.saturating_sub(free), total))
-}
-
-#[derive(Default)]
-struct IoRate {
-    read: u64,
-    write: u64,
-}
-
-async fn io_rate() -> Option<(u64, u64)> {
-    let text = tokio::fs::read_to_string("/proc/self/io").await.ok()?;
-    let rate = io_bytes(&text)?;
-    Some((rate.read, rate.write))
-}
-
-fn io_bytes(contents: &str) -> Option<IoRate> {
-    let mut rate = IoRate::default();
-    for line in contents.lines() {
-        let mut parts = line.split_whitespace();
-        match parts.next()? {
-            "rchar:" => rate.read = parts.next()?.parse().ok()?,
-            "wchar:" => rate.write = parts.next()?.parse().ok()?,
-            _ => {}
-        }
-    }
-    Some(rate)
-}
-
-async fn sample_cpu() -> Option<f64> {
-    let usage = cgroup_usage_usec().await?;
-    let cores = usable_cores().await;
-    let window = std::time::Duration::from_millis(180);
-    let start = std::time::Instant::now();
-    tokio::time::sleep(window).await;
-    let end = cgroup_usage_usec().await?;
-    let elapsed = start.elapsed().as_secs_f64();
-    if elapsed <= 0.0 {
-        return Some(0.0);
-    }
-    let delta = end.saturating_sub(usage) as f64 / 1_000_000.0;
-    let capacity = elapsed * cores.max(1.0);
-    Some((delta / capacity * 100.0).clamp(0.0, 100.0))
-}
-
-async fn cgroup_usage_usec() -> Option<u64> {
-    tokio::fs::read_to_string("/sys/fs/cgroup/cpu.stat")
-        .await
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find(|line| line.starts_with("usage_usec"))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|value| value.parse().ok())
-        })
-}
-
-async fn usable_cores() -> f64 {
-    let quota = tokio::fs::read_to_string("/sys/fs/cgroup/cpu.max")
-        .await
-        .ok()
-        .and_then(|text| {
-            let mut parts = text.split_whitespace();
-            let quota = parts.next()?.parse::<f64>().ok()?;
-            let period = parts.next()?.parse::<f64>().ok()?;
-            Some(quota / period)
-        })
-        .filter(|value| *value > 0.0);
-    quota.unwrap_or_else(|| num_cpus() as f64)
-}
-
-fn num_cpus() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-}
-
 // ------------------------------------------------------------------ helpers
 
 pub fn decode_body<T: DeserializeOwned>(body: Bytes) -> anyhow::Result<T> {
@@ -402,7 +220,11 @@ pub async fn require_token(
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    let token = auth.trim_start_matches("Bearer ").trim();
+    // One case-insensitive scheme strip, like the engine's own guard.
+    let token = match auth.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("Bearer ") => auth[7..].trim(),
+        _ => auth,
+    };
     if token.is_empty() {
         None
     } else {
@@ -413,6 +235,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::{io_bytes, memory_bytes, parse_mem};
 
     #[test]
     fn parses_cgroup_memory_values() {

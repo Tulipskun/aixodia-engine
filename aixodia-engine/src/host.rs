@@ -23,7 +23,16 @@ pub fn owner_file() -> std::path::PathBuf {
 /// The owner's GitHub login as the launcher recorded it, or none.
 pub fn owner_login() -> Option<String> {
     let raw = std::fs::read_to_string(owner_file()).ok()?;
-    let owner: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let owner: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                "owner file {} is unreadable ({err}); treating as no owner",
+                owner_file().display()
+            );
+            return None;
+        }
+    };
     let login = owner.get("login")?.as_str()?.trim().to_string();
     (!login.is_empty()).then_some(login)
 }
@@ -54,12 +63,18 @@ pub fn bind_address() -> String {
 /// no reason to make an outbound request, and on a LAN the address the phone
 /// needs is the one the local interface holds.
 pub fn lan_address() -> Option<std::net::IpAddr> {
+    // The route the kernel would use is the LAN address in almost every
+    // layout, and asking costs no subprocess. The per-interface probe (one
+    // `ip` spawn each) is only the fallback for what that misses.
+    if let Some(ip) = default_route_address() {
+        return Some(ip);
+    }
     for name in ["eth0", "enp0s3", "wlan0", "wlp2s0", "ens3", "end0"] {
         if let Some(ip) = interface_address(name) {
             return Some(ip);
         }
     }
-    default_route_address()
+    None
 }
 
 /// The IPv4 address of one interface, if it has one.

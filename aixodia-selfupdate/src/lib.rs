@@ -35,10 +35,14 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+mod signal;
+
+pub use signal::{notify_update, UpdateSignalGuard, UPDATE_SIGNAL};
 
 /// The published release this engine tracks.
 pub const RELEASE_URL: &str =
@@ -231,11 +235,16 @@ pub async fn need_update() -> Result<(bool, Release)> {
 fn release_matches_running(release: &Release) -> bool {
     let published = release.digest.trim().trim_start_matches("sha256:");
     if published.is_empty() {
-        return true;
+        // No digest to compare: fall back to the recorded state only when the
+        // caller already matched timestamps; here, treat as not matching so
+        // need_update goes and looks at real bytes instead of guessing.
+        return false;
     }
     match current_sha256() {
         Ok(running) => running == published,
-        Err(_) => true,
+        // An unreadable running image is not evidence of currency: saying
+        // "already published" on any error suppressed updates forever.
+        Err(_) => false,
     }
 }
 
@@ -259,11 +268,15 @@ fn default_apply() -> ApplyFn {
     Arc::new(|release, target| Box::pin(async move { apply(release, &target).await }))
 }
 
-fn halves() -> (NeedFn, ApplyFn) {
-    let need = NEED_FN.read().unwrap().clone().unwrap_or_else(default_need);
+pub(crate) fn halves() -> (NeedFn, ApplyFn) {
+    let need = NEED_FN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(default_need);
     let apply = APPLY_FN
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(default_apply);
     (need, apply)
@@ -272,8 +285,8 @@ fn halves() -> (NeedFn, ApplyFn) {
 /// Overrides the network and exec halves of an update. Only tests use this.
 #[cfg(test)]
 fn with_halves<R>(f: impl FnOnce(&mut Option<NeedFn>, &mut Option<ApplyFn>) -> R) -> R {
-    let mut need = NEED_FN.write().unwrap();
-    let mut apply = APPLY_FN.write().unwrap();
+    let mut need = NEED_FN.write().unwrap_or_else(|e| e.into_inner());
+    let mut apply = APPLY_FN.write().unwrap_or_else(|e| e.into_inner());
     f(&mut need, &mut apply)
 }
 
@@ -282,24 +295,33 @@ fn with_halves<R>(f: impl FnOnce(&mut Option<NeedFn>, &mut Option<ApplyFn>) -> R
 /// build after a clobber. A payload that does not match them is stale, not a
 /// build to run: swapping it in would install old code and record the new
 /// release as applied, so nothing would ever retry it.
-fn verify_payload(release: &Release, payload: &[u8]) -> Result<()> {
-    if release.size > 0 && payload.len() as i64 != release.size {
+fn verify_digest(release: &Release, got: &str, len: u64) -> Result<()> {
+    if release.size > 0 && len != release.size as u64 {
         return Err(Error::DownloadStatus(format!(
-            "asset is {} bytes but the release lists {} — the download served a stale build",
-            payload.len(),
+            "asset is {len} bytes but the release lists {} — the download served a stale build",
             release.size
         )));
     }
     let Some(expected) = release.digest.strip_prefix("sha256:") else {
+        if release.size > 0 {
+            return Err(Error::DownloadStatus(
+                "release lists no sha256 digest for the asset; refusing an unverified payload"
+                    .into(),
+            ));
+        }
         return Ok(());
     };
-    let got = hex::encode(Sha256::digest(payload));
-    if !expected.eq_ignore_ascii_case(&got) {
+    if !expected.eq_ignore_ascii_case(got) {
         return Err(Error::DownloadStatus(format!(
             "asset hashes to {got} but the release lists {expected} — the download served a stale build"
         )));
     }
     Ok(())
+}
+
+fn verify_payload(release: &Release, payload: &[u8]) -> Result<()> {
+    let got = hex::encode(Sha256::digest(payload));
+    verify_digest(release, &got, payload.len() as u64)
 }
 
 /// Downloads `release` into `target` and swaps it into place, unless the
@@ -319,12 +341,74 @@ pub async fn install(release: &Release, target: &str) -> Result<bool> {
         return Err(Error::DownloadStatus(status.to_string()));
     }
 
-    let payload = response.bytes().await?.to_vec();
-    verify_payload(release, &payload)?;
-    let got = hex::encode(Sha256::digest(&payload));
+    // Stream to a per-process temp file while hashing, capped at the
+    // release's stated size (or a hard ceiling when it states none): the old
+    // whole-body read into RAM ran before any size check could help.
+    use std::io::Write as _;
+    const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+    let cap = if release.size > 0 {
+        release.size as u64
+    } else {
+        MAX_DOWNLOAD
+    };
+    let tmp = format!("{target}.new-{}", std::process::id());
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| Error::Io {
+            operation: format!("write {tmp}"),
+            message: e.to_string(),
+        })?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut response = response;
+    let mut stream_err: Option<Error> = None;
+    loop {
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                downloaded += bytes.len() as u64;
+                if downloaded > cap {
+                    stream_err = Some(Error::DownloadStatus(format!(
+                        "asset exceeds the release size ({cap} bytes); refusing it"
+                    )));
+                    break;
+                }
+                hasher.update(&bytes);
+                if let Err(err) = file.write_all(&bytes) {
+                    stream_err = Some(Error::Io {
+                        operation: format!("write {tmp}"),
+                        message: err.to_string(),
+                    });
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                stream_err = Some(Error::DownloadStatus(err.to_string()));
+                break;
+            }
+        }
+    }
+    drop(file);
+    if let Some(err) = stream_err {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let got = hex::encode(hasher.finalize());
+    if let Err(err) = verify_digest(release, &got, downloaded) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
 
     let current = current_sha256().unwrap_or_default();
     if !current.is_empty() && got == current {
+        let _ = fs::remove_file(&tmp);
         // The published build is already running; remember its timestamp so
         // the next check does not download it again. Without this the engine
         // re-downloads the whole asset every tick and `aixodia update` waits
@@ -333,11 +417,6 @@ pub async fn install(release: &Release, target: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    let tmp = format!("{target}.new");
-    write_executable(&tmp, &payload).map_err(|e| Error::Io {
-        operation: format!("write {tmp}"),
-        message: e.to_string(),
-    })?;
     if let Err(e) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Io {
@@ -351,7 +430,15 @@ pub async fn install(release: &Release, target: &str) -> Result<bool> {
 
 /// Creates `path` with 0755 and writes `payload` into it.
 pub(crate) fn write_executable(path: &str, payload: &[u8]) -> io::Result<()> {
-    fs::write(path, payload)?;
+    // create_new: a symlink planted at the (previously predictable) temp path
+    // is refused instead of followed.
+    use std::io::Write as _;
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(payload)?;
+    drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -375,6 +462,20 @@ pub async fn apply(release: Release, target: &str) -> Result<()> {
 /// The path [`apply`] swaps: the installed binary when it exists, otherwise
 /// the executable this process started from.
 pub fn target_path() -> String {
+    // The running executable first: the installer names it `aixodia` under a
+    // prefix that depends on root, so a hardcoded legacy path happily updated
+    // a stale file while the binary on PATH (the one being run) never moved.
+    if let Ok(exe) = std::env::current_exe() {
+        let named_binary = exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "aixodia" | "aixodia-engine"));
+        if named_binary {
+            if let Some(path) = exe.to_str() {
+                return path.to_string();
+            }
+        }
+    }
     if fs::metadata(TARGET_PATH)
         .map(|meta| meta.is_file())
         .unwrap_or(false)
@@ -480,7 +581,7 @@ fn traced_by_syscall_emulator() -> bool {
 
 /// Replaces this process with the binary at `target`. The pid and arguments
 /// remain stable; standard OS environment is preserved, while
-/// application configuration variables are reloaded from KV/D1 by the new image.
+/// application configuration variables are reloaded from local state by the new image.
 #[cfg(unix)]
 pub fn exec_in_place(target: &str) -> Result<()> {
     use std::os::unix::ffi::OsStringExt;
@@ -505,18 +606,28 @@ pub fn exec_in_place(target: &str) -> Result<()> {
         std::env::set_var(HANDOVER_FD_ENV, handover.to_string());
     }
 
-    let args: Vec<CString> = std::env::args_os()
-        .map(|arg| CString::new(arg.into_vec()).unwrap_or_default())
-        .collect();
-    let env: Vec<CString> = std::env::vars_os()
-        .filter(|(key, _)| !is_application_config_env(key))
-        .map(|(key, value)| {
-            let mut raw = key.into_vec();
-            raw.push(b'=');
-            raw.extend_from_slice(&value.into_vec());
-            CString::new(raw).unwrap_or_default()
-        })
-        .collect();
+    // A NUL in an inherited key/value cannot be represented for execve:
+    // fail loudly instead of silently truncating the variable to empty.
+    let mut args: Vec<CString> = Vec::new();
+    for arg in std::env::args_os() {
+        args.push(CString::new(arg.into_vec()).map_err(|e| Error::Io {
+            operation: "exec args".to_string(),
+            message: e.to_string(),
+        })?);
+    }
+    let mut env: Vec<CString> = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        if is_application_config_env(&key) {
+            continue;
+        }
+        let mut raw = key.into_vec();
+        raw.push(b'=');
+        raw.extend_from_slice(&value.into_vec());
+        env.push(CString::new(raw).map_err(|e| Error::Io {
+            operation: "exec env".to_string(),
+            message: e.to_string(),
+        })?);
+    }
     let target = CString::new(target).map_err(|e| Error::Io {
         operation: "exec".to_string(),
         message: e.to_string(),
@@ -550,217 +661,6 @@ pub fn exec_in_place(_target: &str) -> Result<()> {
 }
 
 /// The signal a launcher sends to ask a running engine to update in place.
-#[cfg(unix)]
-pub const UPDATE_SIGNAL: i32 = libc::SIGUSR1;
-
-#[cfg(not(unix))]
-pub const UPDATE_SIGNAL: i32 = 0;
-
-/// Makes `kill -USR1 <pid>` mean "install the published build and continue as
-/// it".
-///
-/// The install starts when the signal arrives: there is nothing to wait for.
-/// A terminal or screen stream is not a reason to hold an update back — the
-/// shell holder is its own process and survives the swap — so a request is
-/// never remembered for later. The operator sends the signal once.
-///
-/// The returned guard stops the handler when dropped.
-#[cfg(unix)]
-pub fn notify_update() -> UpdateSignalGuard {
-    let handler = Arc::new(move || {
-        tracing::info!("selfupdate: update requested on signal");
-        let (need, apply) = halves();
-        let release = match block_on(need()) {
-            Ok((true, release)) => release,
-            Ok((false, _)) => {
-                tracing::info!("selfupdate: already the published build");
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(%err, "selfupdate:");
-                return;
-            }
-        };
-        tracing::info!(published = %release.updated_at, "selfupdate: installing the build");
-        // On success this does not return: the new binary takes over with
-        // this pid, so the session the caller holds survives.
-        let target = target_path();
-        if let Err(err) = block_on(apply(release, target)) {
-            tracing::warn!(%err, "selfupdate:");
-        } else {
-            // `apply` only returns when the published bytes already match the
-            // running image; a real swap execs and never comes back. Say so,
-            // because the launcher reads this line to end `aixodia update`
-            // without waiting for its timeout.
-            tracing::info!("selfupdate: already the published build");
-        }
-    });
-    UpdateSignalGuard::arm(handler)
-}
-
-#[cfg(not(unix))]
-pub fn notify_update() -> UpdateSignalGuard {
-    UpdateSignalGuard::arm()
-}
-
-/// Stops the [`notify_update`] handler when dropped.
-pub struct UpdateSignalGuard {
-    #[cfg(unix)]
-    handler: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl UpdateSignalGuard {
-    #[cfg(unix)]
-    fn arm(handler: Arc<dyn Fn() + Send + Sync>) -> Self {
-        SIGNAL_HANDLER.get_or_init(|| Mutex::new(Vec::new()));
-        // The pipe is created once, before the signal can arrive, so the
-        // handler never allocates. A second arm reuses it.
-        if SIGNAL_WRITE_FD.load(std::sync::atomic::Ordering::SeqCst) < 0 {
-            let mut fds = [0 as libc::c_int; 2];
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-                SIGNAL_WRITE_FD.store(fds[1], std::sync::atomic::Ordering::SeqCst);
-                spawn_signal_reader(fds[0]);
-            }
-        }
-        // A launcher can leave the update signal blocked in the mask this
-        // process inherited, and a blocked signal is never delivered however
-        // well it is caught: `aixodia update` would wait for an install that
-        // could not start. Unblocking it here is what makes the command work.
-        unsafe {
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, UPDATE_SIGNAL);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            libc::signal(
-                UPDATE_SIGNAL,
-                handle_signal as *const () as libc::sighandler_t,
-            );
-        }
-        SIGNAL_HANDLER
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .push(handler.clone());
-        Self { handler }
-    }
-
-    #[cfg(not(unix))]
-    fn arm() -> Self {
-        Self {}
-    }
-
-    /// Delivers the update signal to this process, the way
-    /// `kill -USR1 <pid>` does.
-    #[cfg(unix)]
-    pub fn raise() -> io::Result<()> {
-        let result = unsafe { libc::kill(libc::getpid(), UPDATE_SIGNAL) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn raise() -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no signal on this platform",
-        ))
-    }
-}
-
-/// The handlers armed for `SIGUSR1`. A process may arm more than one in tests,
-/// so they are a list rather than a single slot.
-#[cfg(unix)]
-type SignalHandlers = Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>;
-
-#[cfg(unix)]
-static SIGNAL_HANDLER: OnceLock<SignalHandlers> = OnceLock::new();
-
-/// The write end of the self-pipe the signal handler wakes.
-///
-/// `handle_signal` runs in signal context, where the only safe things are a
-/// write to a file descriptor and a return. Reaching for the handler list
-/// there — locking a mutex the main thread may already hold, spawning a thread
-/// and joining it — could deadlock, and a mutex taken at the wrong moment left
-/// `aixodia update` doing nothing at all with no log line to say so. The fd is
-/// set up once, before any signal can arrive, and the handler's only job is to
-/// push one byte through it.
-#[cfg(unix)]
-static SIGNAL_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-
-#[cfg(unix)]
-impl Drop for UpdateSignalGuard {
-    fn drop(&mut self) {
-        // Keep the Arc alive across the reset so a signal delivered right at
-        // this moment cannot drop the closure mid-call.
-        let _ = &self.handler;
-        unsafe {
-            libc::signal(UPDATE_SIGNAL, libc::SIG_DFL);
-        }
-        if let Some(list) = SIGNAL_HANDLER.get() {
-            list.lock().unwrap().pop();
-        }
-    }
-}
-
-/// Woken by the signal handler. Reads the byte it pushed and runs the handlers
-/// on a normal thread, where locking and I/O are allowed.
-#[cfg(unix)]
-fn spawn_signal_reader(fd: i32) {
-    std::thread::spawn(move || loop {
-        let mut byte = [0u8; 1];
-        let read = unsafe { libc::read(fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
-        if read < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-        if read == 0 {
-            return;
-        }
-        let Some(list) = SIGNAL_HANDLER.get() else {
-            continue;
-        };
-        let Ok(list) = list.lock() else {
-            continue;
-        };
-        let Some(handler) = list.last().cloned() else {
-            continue;
-        };
-        drop(list);
-        handler();
-    });
-}
-
-#[cfg(unix)]
-extern "C" fn handle_signal(_signal: libc::c_int) {
-    let fd = SIGNAL_WRITE_FD.load(std::sync::atomic::Ordering::SeqCst);
-    if fd < 0 {
-        return;
-    }
-    // One byte, and nothing else: this is the only work a signal handler may do.
-    let byte = [1u8; 1];
-    unsafe {
-        libc::write(fd, byte.as_ptr() as *const libc::c_void, 1);
-    }
-}
-
-/// Runs a future to completion on a private single-threaded runtime. Used only
-/// from the signal handler, which cannot await.
-#[cfg(unix)]
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("signal handler runtime")
-        .block_on(future)
-}
-
 // --- tests ------------------------------------------------------------------
 
 #[cfg(test)]
@@ -830,6 +730,31 @@ mod tests {
 
     /// The published bytes land in the target, and the asset's `updated_at` is
     /// what stops the next check from downloading them again.
+    #[test]
+    fn a_sized_release_without_a_digest_is_refused() {
+        let sized_no_digest = Release {
+            url: String::new(),
+            updated_at: String::new(),
+            size: 3,
+            digest: String::new(),
+        };
+        assert!(verify_payload(&sized_no_digest, b"abc").is_err());
+        let bare_digest = Release {
+            digest: "0123456789abcdef".into(),
+            ..sized_no_digest.clone()
+        };
+        assert!(
+            verify_payload(&bare_digest, b"abc").is_err(),
+            "an unprefixed digest skips nothing"
+        );
+        let sized_right_digest = Release {
+            digest: format!("sha256:{}", hex::encode(sha2::Sha256::digest(b"abc"))),
+            ..sized_no_digest
+        };
+        assert!(verify_payload(&sized_right_digest, b"abc").is_ok());
+        assert!(verify_payload(&sized_right_digest, b"abd").is_err());
+    }
+
     #[tokio::test]
     async fn install_writes_the_published_build() {
         let _serial = serial();
@@ -1017,7 +942,7 @@ mod tests {
             size: 0,
             digest: String::new(),
         };
-        let applied = Arc::new(Mutex::new(None::<String>));
+        let applied = Arc::new(std::sync::Mutex::new(None::<String>));
         let seen = applied.clone();
         let need_rel = rel.clone();
         let apply_rel = rel.clone();

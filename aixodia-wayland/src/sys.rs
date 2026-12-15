@@ -30,6 +30,15 @@ pub fn send(fd: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<usize> {
         msg_flags: 0,
     };
     if !fds.is_empty() {
+        // The control buffer is a fixed 64-byte stack array; more fds than
+        // fit would overflow it via copy_nonoverlapping. Current callers
+        // pass at most one, but this is a pub fn — refuse instead.
+        if fds.len() > 12 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many file descriptors for one message",
+            ));
+        }
         message.msg_control = control.as_mut_ptr() as *mut libc::c_void;
         message.msg_controllen = unsafe { libc::CMSG_SPACE((fds.len() * 4) as u32) } as usize;
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&message) };

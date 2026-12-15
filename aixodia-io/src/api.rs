@@ -1,16 +1,14 @@
-//! The settings and log routes, after the chat removal.
+//! The settings route, after the chat removal.
 //!
 //! Chat history, providers and per-chat agent settings are gone. What remains
-//! is the machine's local settings blob and the recent engine log tail, both of
-//! which the operator surface still needs.
+//! is the machine's local settings blob, which the operator surface needs.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::gateway::{write_error, write_raw, Gateway};
@@ -42,6 +40,13 @@ pub async fn api_get_settings(State(g): State<Arc<Gateway>>) -> Response {
 }
 
 pub async fn api_put_settings(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
+    if body.len() > 1024 * 1024 {
+        return write_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "settings exceed the 1 MiB limit",
+        );
+    }
     let raw = match std::str::from_utf8(&body) {
         Ok(raw) => raw.to_string(),
         Err(_) => {
@@ -62,13 +67,6 @@ pub async fn api_put_settings(State(g): State<Arc<Gateway>>, body: Bytes) -> Res
             )
         }
     }
-    if g.stored_settings().await.is_err() {
-        return write_error(
-            StatusCode::BAD_GATEWAY,
-            "database_error",
-            "the engine state store is not open",
-        );
-    }
     let Some(store) = g.state_store() else {
         return write_error(
             StatusCode::BAD_GATEWAY,
@@ -80,32 +78,6 @@ pub async fn api_put_settings(State(g): State<Arc<Gateway>>, body: Bytes) -> Res
         return write_error(StatusCode::BAD_GATEWAY, "database_error", &err.to_string());
     }
     write_raw(StatusCode::OK, raw)
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct LogsQuery {
-    #[serde(default)]
-    pub limit: Option<i64>,
-    #[serde(default)]
-    pub level: Option<String>,
-}
-
-/// `GET /api/logs` returns recent engine log entries, newest first. Logs live
-/// on the engine machine (local SQLite), not in D1.
-pub async fn api_logs(State(g): State<Arc<Gateway>>, Query(query): Query<LogsQuery>) -> Response {
-    let mut limit = 200;
-    if let Some(value) = query.limit {
-        if value > 0 && value <= 2000 {
-            limit = value;
-        }
-    }
-    let level = query.level.unwrap_or_default();
-    let logs = g.read_logs(limit, &level);
-    let count = logs.len();
-    crate::gateway::write_json(
-        StatusCode::OK,
-        serde_json::json!({"logs": logs, "count": count}),
-    )
 }
 
 #[cfg(test)]

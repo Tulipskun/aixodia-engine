@@ -8,8 +8,9 @@
 pub mod api;
 pub mod files;
 pub mod gateway;
+pub(crate) mod metrics;
 pub mod restart;
 
-pub use gateway::{require_token, Gateway, LogReader, StateStore, VERSION};
+pub use gateway::{require_token, Gateway, StateStore, VERSION};
 
 pub use aixodia_auth::{AuthError, GitHubAuth};

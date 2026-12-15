@@ -67,10 +67,12 @@ impl Streams {
 
     pub fn credit(&self, stream: u32) -> Result<()> {
         if let Some(active) = self.active.get(&stream) {
-            ensure!(
-                active.credit.available_permits() < STREAM_WINDOW,
-                "room stream credit overflow"
-            );
+            if active.credit.available_permits() >= STREAM_WINDOW {
+                // Clamp instead of erroring: an overflow here used to abort
+                // the whole session for every channel.
+                tracing::debug!(stream, "room stream credit overflow clamped");
+                return Ok(());
+            }
             active.credit.add_permits(1);
         }
         Ok(())
@@ -98,16 +100,32 @@ impl Streams {
             self.active.remove(&id);
             return Ok(());
         }
-        if let Some(active) = self.active.get_mut(&id) {
+        let receiver_gone = if let Some(active) = self.active.get_mut(&id) {
             let end = packet.kind == Kind::End;
+            let mut gone = false;
             if let Some(input) = &active.input {
-                if let Err(mpsc::error::TrySendError::Full(_)) = input.try_send(packet) {
-                    bail!("room stream receive window exceeded");
+                match input.try_send(packet) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        bail!("room stream receive window exceeded")
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // The consumer hung up: retire the stream instead of
+                        // silently dropping packets the sender thinks landed.
+                        tracing::debug!(stream = id, "room stream receiver closed");
+                        gone = true;
+                    }
                 }
             }
             if end {
                 active.input.take();
             }
+            gone
+        } else {
+            false
+        };
+        if receiver_gone {
+            self.active.remove(&id);
         }
         Ok(())
     }
@@ -338,11 +356,17 @@ async fn http(
         .await
         .unwrap_or_else(|never| match never {});
     let (parts, body) = response.into_parts();
-    let headers: Vec<_> = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
-        .collect();
+    // Non-UTF8 header values are dropped with a log line, not silently: the
+    // phone otherwise sees headers vanish with no trace anywhere.
+    let mut headers: Vec<_> = Vec::new();
+    for (name, value) in parts.headers.iter() {
+        match value.to_str() {
+            Ok(value) => headers.push((name.as_str(), value)),
+            Err(_) => {
+                tracing::warn!(header = %name, "room http: dropping a non-UTF8 response header")
+            }
+        }
+    }
     out.send(
         Kind::Open,
         serde_json::to_vec(&json!({"status": parts.status.as_u16(), "headers": headers}))?.into(),

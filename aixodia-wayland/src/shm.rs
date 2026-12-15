@@ -253,7 +253,11 @@ impl Buffer {
 
     /// The number of bytes this buffer needs from its pool.
     pub fn required_bytes(&self) -> usize {
-        self.stride * self.height as usize
+        // Client-controlled geometry: saturate instead of wrapping past the
+        // pool-size check in release builds.
+        self.stride
+            .checked_mul(self.height as usize)
+            .unwrap_or(usize::MAX)
     }
 }
 

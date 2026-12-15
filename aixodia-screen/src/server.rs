@@ -883,8 +883,15 @@ impl ScreenHub {
             // A screen of text is not a keystroke race: the whole string is
             // typed here, one character at a time, and a character the keymap
             // cannot name is dropped rather than guessed at.
-            ClientMessage::Text { text } => input.events.type_text(&text),
-            ClientMessage::Drag { .. } => unreachable!("handled above, on its own thread"),
+            ClientMessage::Text { text } => {
+                // Bounded: a pasted megabyte is one lock-held typing marathon
+                // for every other viewer.
+                let bounded: String = text.chars().take(4096).collect();
+                input.events.type_text(&bounded)
+            }
+            // Handled above on its own thread; reaching here is impossible by
+            // construction, and a no-op beats an abort if that drifts.
+            ClientMessage::Drag { .. } => {}
             // Nothing to do to the display; the loop picks the request up.
             ClientMessage::Settings { .. } | ClientMessage::RequestKeyframe => {}
         }
@@ -928,7 +935,13 @@ struct Info {
 /// Answers whether this machine has a display the app can look at, without
 /// opening a socket. The app asks once so it can hide the feature instead of
 /// showing a screen that will never fill.
-async fn info(State(hub): State<Arc<ScreenHub>>) -> axum::Json<Info> {
+async fn info(State(hub): State<Arc<ScreenHub>>, headers: axum::http::HeaderMap) -> Response {
+    // Same credential as the ticket endpoint: this used to answer (and even
+    // open the compositor via ensure_screen) with no check of its own,
+    // relying entirely on middleware composition the router never stated.
+    if !aixodia_wsock::bearer_ok(&headers, &hub.token) {
+        return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
+    }
     let settings = hub.settings_now();
     match hub.ensure_screen() {
         Ok(()) => {
@@ -943,6 +956,7 @@ async fn info(State(hub): State<Arc<ScreenHub>>) -> axum::Json<Info> {
                 shm,
                 reason: None,
             })
+            .into_response()
         }
         Err(reason) => axum::Json(Info {
             available: false,
@@ -953,7 +967,8 @@ async fn info(State(hub): State<Arc<ScreenHub>>) -> axum::Json<Info> {
             quality: settings.encode.quality,
             shm: false,
             reason: Some(reason),
-        }),
+        })
+        .into_response(),
     }
 }
 

@@ -1,8 +1,7 @@
 //! Device / MCP gateway.
 //!
-//! The device registry used to be the Workers KV namespace `DEVICE_TUNNELS`,
-//! reached over the internet with a Cloudflare token. The engine has its own
-//! state now, so the same list lives in it: `mcp/devices` is a comma-separated
+//! The device registry lives in the engine's own state: `mcp/devices` is a
+//! comma-separated
 //! set of device names, and `mcp/upstream` is the MCP gateway that serves them.
 //! An empty registry is a real answer — a machine with no phones attached —
 //! and is reported as an empty list, never as an error.
@@ -165,7 +164,21 @@ impl Devices {
             match request.send().await {
                 Ok(response) => {
                     let status = response.status();
-                    let value: Value = response.json().await.unwrap_or(Value::Null);
+                    // A 200 with a non-JSON body is a broken upstream, not an
+                    // empty success: report it instead of masking it as Null.
+                    let value: Value = match response.json().await {
+                        Ok(value) => value,
+                        Err(err) if status.is_success() => {
+                            return Err(McpError {
+                                code: "BAD_UPSTREAM",
+                                message: format!(
+                                    "device answered HTTP {} with a non-JSON body: {err}",
+                                    status.as_u16()
+                                ),
+                            });
+                        }
+                        Err(_) => Value::Null,
+                    };
                     if !status.is_success() {
                         let message = value
                             .pointer("/error/message")
@@ -214,6 +227,7 @@ impl Devices {
             },
         });
         let checked_at = now_iso();
+        let started = std::time::Instant::now();
         match self.mcp(name, payload, Duration::from_secs(4)).await {
             Ok(result) => {
                 let online =
@@ -223,7 +237,7 @@ impl Devices {
                     "checkedAt": checked_at,
                     "reason": if online { Value::Null } else { json!("Unexpected MCP endpoint") },
                     "version": result.pointer("/serverInfo/version").cloned().unwrap_or(Value::Null),
-                    "latencyMs": Value::Null,
+                    "latencyMs": started.elapsed().as_millis(),
                 })
             }
             Err(err) => json!({
@@ -231,7 +245,7 @@ impl Devices {
                 "checkedAt": checked_at,
                 "reason": err.message,
                 "version": Value::Null,
-                "latencyMs": Value::Null,
+                "latencyMs": started.elapsed().as_millis(),
             }),
         }
     }
@@ -263,15 +277,23 @@ async fn list_devices(State(devices): State<Arc<Devices>>) -> Response {
         )
             .into_response();
     }
-    let probes = names.iter().map(|name| {
-        let devices = devices.clone();
-        let name = name.clone();
-        async move { devices.probe(&name).await }
-    });
-    let statuses = futures_util::future::join_all(probes).await;
-    let items: Vec<Value> = names
-        .iter()
-        .zip(statuses)
+    // Bounded fan-out: the registry is a free-form list, and probing every
+    // entry at once is a self-inflicted thundering herd.
+    use futures_util::StreamExt as _;
+    let mut statuses: Vec<(String, Value)> = futures_util::stream::iter(names.iter().cloned())
+        .map(|name| {
+            let devices = devices.clone();
+            async move {
+                let status = devices.probe(&name).await;
+                (name, status)
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    statuses.sort_by(|a, b| a.0.cmp(&b.0));
+    let items: Vec<Value> = statuses
+        .into_iter()
         .map(|(name, status)| {
             json!({
                 "id": name,
@@ -405,11 +427,10 @@ fn translate(tool: &str, arguments: serde_json::Map<String, Value>) -> (String, 
     if PASSTHROUGH_TOOLS.contains(&tool) {
         return (tool.to_string(), Value::Object(arguments));
     }
-    let mut action = serde_json::Map::new();
+    let mut action = arguments;
+    // Inserted last so a caller-supplied "name" argument cannot overwrite
+    // the wrapped tool name the allowlist just approved.
     action.insert("name".into(), json!(tool));
-    for (key, value) in arguments {
-        action.insert(key, value);
-    }
     (
         "act_and_observe".to_string(),
         json!({ "action": Value::Object(action), "settle_ms": 500, "include_image": true }),

@@ -94,7 +94,8 @@ impl GitHubAuth {
 
     /// Points the verifier at a different user API. Tests use this to run the
     /// full verification flow against a local server; production never calls it.
-    pub fn with_api_url(mut self, api_url: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_api_url(mut self, api_url: impl Into<String>) -> Self {
         self.api_url = api_url.into();
         self
     }
@@ -110,7 +111,12 @@ impl GitHubAuth {
             return Err(AuthError::Unauthorized);
         }
 
-        if let Some(cached) = self.cache.lock().expect("github cache").get(token) {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+        {
             if cached.verified_at.elapsed() < VERIFY_TTL {
                 return Ok(cached.login.clone());
             }
@@ -142,17 +148,25 @@ impl GitHubAuth {
                 if !self.allowed.contains(&login.to_lowercase()) {
                     return Err(AuthError::Forbidden(login));
                 }
-                self.cache.lock().expect("github cache").insert(
-                    token.to_string(),
-                    CachedLogin {
-                        login: login.clone(),
-                        verified_at: Instant::now(),
-                    },
-                );
+                {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    cache.retain(|_, entry| now.duration_since(entry.verified_at) < VERIFY_TTL);
+                    cache.insert(
+                        token.to_string(),
+                        CachedLogin {
+                            login: login.clone(),
+                            verified_at: Instant::now(),
+                        },
+                    );
+                }
                 Ok(login)
             }
             status if status.as_u16() == 401 || status.as_u16() == 403 => {
-                self.cache.lock().expect("github cache").remove(token);
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(token);
                 Err(AuthError::Unauthorized)
             }
             status => self.unavailable(token, format!("github returned HTTP {status}")),
@@ -162,7 +176,7 @@ impl GitHubAuth {
     /// GitHub could not be reached. Fall back to a previously verified verdict
     /// while it is still within the outage grace window.
     fn unavailable(&self, token: &str, err: String) -> Result<String, AuthError> {
-        let cache = self.cache.lock().expect("github cache");
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(token) {
             if cached.verified_at.elapsed() < OUTAGE_GRACE {
                 return Ok(cached.login.clone());

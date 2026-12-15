@@ -7,7 +7,6 @@
 //! directory.
 
 mod auth;
-mod d1log;
 mod devices;
 mod gateway;
 mod handover;
@@ -15,6 +14,7 @@ mod host;
 mod http;
 mod instance;
 mod launcher;
+mod picker;
 mod registry;
 mod rendezvous;
 mod screen;
@@ -162,13 +162,13 @@ async fn async_main() {
     });
 
     if let Err(err) = run(cancel.clone()).await {
-        d1log::error(err.to_string());
+        tracing::error!("{err}");
         eprintln!("aixodia-engine: {err}");
         std::process::exit(1);
     }
 
     cancel.cancelled().await;
-    d1log::info("engine stopped");
+    tracing::info!("engine stopped");
 }
 
 async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
@@ -185,7 +185,7 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
     // The socket is up before anything else, answering "starting" until the
     // real routes are installed: a host that restarts the engine should see a
     // refusal for a second, not a connection error.
-    let listener = listen();
+    let listener = listen()?;
     let routes: SharedRoutes = Arc::new(tokio::sync::RwLock::new(None));
     let public_name: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
     let boot = boot_router(routes.clone(), keys.name().to_string(), public_name.clone());
@@ -217,8 +217,6 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         cancel.clone(),
     ));
 
-    d1log::start()?;
-    d1log::info("engine started");
     tracing::info!("engine started");
 
     let gateway = build_gateway(&store, keys.name());
@@ -230,7 +228,6 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
 
     let terminal = Arc::new(terminal_server);
     terminal.set_logf(Arc::new(|message| {
-        d1log::info(message.clone());
         tracing::info!("{message}");
     }));
     terminal.resume();
@@ -342,12 +339,6 @@ fn build_gateway(store: &Store, instance: &str) -> Arc<Gateway> {
     gateway.set_state_store(Arc::new(store.clone()));
     gateway.set_started_at(tunnel::started_at());
     gateway.set_instance(instance);
-    gateway.set_log_reader(Arc::new(|limit: i64, level: &str| {
-        d1log::recent(limit, level)
-            .into_iter()
-            .map(serde_json::Value::Object)
-            .collect()
-    }));
     gateway
 }
 
@@ -452,7 +443,7 @@ fn start_vnc() {
 /// The router the listening socket dispatches to, empty until it is built.
 type SharedRoutes = Arc<tokio::sync::RwLock<Option<Router>>>;
 
-fn listen() -> tokio::net::TcpListener {
+fn listen() -> anyhow::Result<tokio::net::TcpListener> {
     let (host, port) = registry::bind();
     let target = format!("{host}:{port}");
     let listener = match inherited_listener() {
@@ -461,20 +452,20 @@ fn listen() -> tokio::net::TcpListener {
             listener
         }
         None => {
+            // A bind failure is a boot error for run() to report, not a panic
+            // that bypasses its error path and cleanup.
             let bound = std::net::TcpListener::bind(&target)
-                .unwrap_or_else(|err| panic!("the engine must own {target}: {err}"));
-            bound
-                .set_nonblocking(true)
-                .expect("a non-blocking listener");
+                .map_err(|err| anyhow::anyhow!("the engine must own {target}: {err}"))?;
+            bound.set_nonblocking(true)?;
             tracing::info!("listening on {target}");
-            tokio::net::TcpListener::from_std(bound).expect("a tokio listener")
+            tokio::net::TcpListener::from_std(bound)?
         }
     };
     {
         use std::os::unix::io::AsRawFd as _;
         selfupdate::keep_listener_across_update(listener.as_raw_fd());
     }
-    listener
+    Ok(listener)
 }
 
 const HANDOVER_LISTENER_ENV: &str = "AIXODIA_HANDOVER_LISTENER_FD";
@@ -514,16 +505,21 @@ fn is_listening_socket(fd: std::os::unix::io::RawFd) -> bool {
     if rc < 0 || accepting == 0 {
         return false;
     }
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut addr_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockname(
             fd,
-            &mut addr as *mut libc::sockaddr_in as *mut libc::sockaddr,
+            &mut addr as *mut libc::sockaddr_storage as *mut libc::sockaddr,
             &mut addr_len,
         )
     };
-    rc == 0 && addr.sin_family as libc::c_int == libc::AF_INET
+    // Both families: an IPv6 listener handed over by a previous image is a
+    // perfectly good listener, and rejecting it fell through to a bind that
+    // then panicked with EADDRINUSE.
+    rc == 0
+        && (addr.ss_family as libc::c_int == libc::AF_INET
+            || addr.ss_family as libc::c_int == libc::AF_INET6)
 }
 
 async fn update_once() -> i32 {

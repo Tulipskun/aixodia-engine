@@ -1,15 +1,11 @@
 //! The two shapes the engine asks of wherever its state lives.
 //!
-//! The engine used to keep its configuration in Workers KV and its settings in
-//! D1, and these traits were the vocabulary of that client. The store is local
-//! SQLite now (`aixodia-local`), but the vocabulary survived the move because
-//! the rest of the code — the gateway's settings, the handover note — never
-//! asked where a value was kept, only that it could be read and written.
+//! The store is local SQLite (`aixodia-local`). The vocabulary stays abstract
+//! because the rest of the code — the gateway's settings, the handover note —
+//! never asked where a value was kept, only that it could be read and written.
 //!
 //! It lives here, beside the state directory, because that is what it is about:
-//! one engine's own state, on one machine. The Cloudflare client that used to
-//! own it was deleted; these three definitions were the only part of it that
-//! anything still implemented.
+//! one engine's own state, on one machine.
 
 use thiserror::Error;
 
@@ -31,10 +27,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub trait KeyValue: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<String>>;
     async fn put(&self, key: &str, value: &str) -> Result<()>;
-    /// Default implementation lets read-only test doubles opt out.
-    async fn delete(&self, key: &str) -> Result<()> {
-        self.put(key, "").await
-    }
+    /// Remove `key`. Required, not defaulted: defaulting it to `put(key, "")`
+    /// left `get` returning `Some("")` for a deleted key, a tombstone every
+    /// caller had to know to interpret.
+    async fn delete(&self, key: &str) -> Result<()>;
 }
 
 /// The `system_state` key/value store the gateway speaks to.

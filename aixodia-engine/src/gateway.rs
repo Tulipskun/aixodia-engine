@@ -138,7 +138,10 @@ impl Config {
         match Config::from_json(&raw) {
             Ok(config) => config,
             Err(err) => {
-                tracing::warn!("gateway: ignoring {}: {err}", path.display());
+                // An operator who configured a tunnel and gets a silently
+                // LAN engine has been downgraded without a say; keep the LAN
+                // fallback (the engine must still answer) but at error level.
+                tracing::error!("gateway: ignoring {}: {err}", path.display());
                 Config::lan()
             }
         }
@@ -230,20 +233,25 @@ pub fn published_base() -> Option<String> {
 }
 
 fn write_url(base: &str) {
-    set_public(true);
-    if let Err(err) = std::fs::write(url_path(), format!("{base}\n")) {
-        tracing::warn!("gateway: cannot write {}: {err}", url_path().display());
+    // File first, flag second: PUBLIC is the guard's signal that bare logins
+    // stop working, and it must not flip before the address is durable.
+    match std::fs::write(url_path(), format!("{base}\n")) {
+        Ok(()) => set_public(true),
+        Err(err) => tracing::warn!("gateway: cannot write {}: {err}", url_path().display()),
     }
 }
 
 fn clear_url() {
-    set_public(false);
+    // Remove first, flag second, for the mirror-image reason: while the old
+    // URL is still published the engine must still read as public.
     let path = url_path();
     if path.exists() {
         if let Err(err) = std::fs::remove_file(&path) {
             tracing::warn!("gateway: cannot remove {}: {err}", path.display());
+            return;
         }
     }
+    set_public(false);
 }
 
 /// The address the gateway has selected for discovery.
@@ -283,7 +291,10 @@ pub async fn await_first(base: &mut watch::Receiver<Address>) -> bool {
 /// printed, and restarts it when it exits.
 async fn keep(base: watch::Sender<Address>, cancel: CancellationToken) {
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-    if let Some(pid) = reap_stale_tunnel(&pid_path()) {
+    // The reap sleeps while it waits for the old tunnel to die; keep that off
+    // the async worker.
+    let pidfile = pid_path();
+    if let Ok(Some(pid)) = tokio::task::spawn_blocking(move || reap_stale_tunnel(&pidfile)).await {
         tracing::info!("gateway: ended cloudflared {pid} left by the previous image");
     }
 
@@ -633,7 +644,8 @@ async fn tunnel_ready(port: u16) -> bool {
         return false;
     }
     let mut response = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response));
+    let mut limited = tokio::io::AsyncReadExt::take(stream, 64 * 1024);
+    let read = tokio::time::timeout(Duration::from_secs(2), limited.read_to_end(&mut response));
     if read.await.is_err() {
         return false;
     }
@@ -684,13 +696,25 @@ fn is_stale_tunnel(pid: u32) -> bool {
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
-    let names_cloudflared = argv.iter().any(|arg| {
+    let base = |arg: &str| {
         Path::new(arg)
             .file_name()
             .map(|name| name == "cloudflared")
             .unwrap_or(false)
-    });
-    names_cloudflared && argv.iter().any(|arg| arg == "tunnel")
+    };
+    // argv[0] is the binary (or, for a shell stand-in, argv[1] is), and the
+    // tunnel verb plus a run mode must be present: an unrelated process that
+    // merely mentions both words is not ours to kill.
+    let is_cloudflared = argv.first().is_some_and(|arg| base(arg))
+        || (argv.len() > 1
+            && matches!(
+                Path::new(&argv[0]).file_name().and_then(|n| n.to_str()),
+                Some("sh" | "bash" | "dash")
+            )
+            && base(&argv[1]));
+    is_cloudflared
+        && argv.iter().any(|arg| arg == "tunnel")
+        && argv.iter().any(|arg| arg == "run" || arg == "--url")
 }
 
 fn recorded_pid(pidfile: &Path) -> Option<u32> {
@@ -724,6 +748,7 @@ fn reap_stale_tunnel(pidfile: &Path) -> Option<u32> {
     unsafe {
         libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG);
     }
+    let _ = std::fs::remove_file(pidfile);
     Some(pid)
 }
 

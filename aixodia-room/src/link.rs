@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
-
 use anyhow::{ensure, Result};
 use axum::extract::ws::Message;
 use bytes::Bytes;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::pool::Pool;
@@ -66,8 +64,6 @@ impl Link {
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<Event>) -> Result<()> {
-        let mut timer = tokio::time::interval(Duration::from_millis(500));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 Some(event) = events.recv() => self.event(event).await?,
@@ -75,10 +71,6 @@ impl Link {
                     if self.streams.accept_output(&packet) {
                         self.send(packet).await?;
                     }
-                }
-                _ = timer.tick() => {
-                    // Probes and dial deadlines belong to the transport pool,
-                    // which owns the attempts; nothing to reap per channel.
                 }
             }
         }
@@ -98,10 +90,21 @@ impl Link {
                     "room channel replaying journal after path loss"
                 );
                 for bytes in self.pending.values() {
-                    self.ws.send(Message::Binary(bytes.to_vec())).await?;
+                    if let Err(err) = self.ws.send(Message::Binary(bytes.to_vec())).await {
+                        tracing::debug!(%err, "room: journal replay hit a dead socket");
+                        break;
+                    }
                 }
             }
-            _ => {}
+            // Open/Direct/Closed are pool-level events; a channel link never
+            // owns them. Log instead of silently swallowing a routing bug.
+            other => {
+                tracing::debug!(
+                    channel = self.channel.label(),
+                    "room channel: ignoring a pool-level event on its queue"
+                );
+                let _ = other;
+            }
         }
         Ok(())
     }
@@ -132,10 +135,17 @@ impl Link {
         if seq <= self.received {
             return Ok(());
         }
-        ensure!(
-            seq - self.received <= WINDOW as u64,
-            "room receive window exceeded"
-        );
+        if seq - self.received > WINDOW as u64 {
+            // One out-of-window sequence must not tear down the whole session
+            // (every channel shares the shutdown token). Drop the packet.
+            tracing::debug!(
+                channel = self.channel.label(),
+                seq,
+                received = self.received,
+                "room: packet outside the receive window dropped"
+            );
+            return Ok(());
+        }
         self.reorder.entry(seq).or_insert(packet);
         let before = self.received;
         while let Some(packet) = self.reorder.remove(&(self.received + 1)) {

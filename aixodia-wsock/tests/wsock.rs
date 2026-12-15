@@ -6,12 +6,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use aixodia_wsock::client::Client;
 use aixodia_wsock::{
-    accept, accept_value, bearer_ok, read_frame, write_frame, Error, ServerConn, UpgradedStream,
-    OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT,
+    accept, accept_value, bearer_ok, read_frame, ticket_of, write_frame, Error, ServerConn,
+    UpgradedStream, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT,
 };
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, Request, StatusCode};
@@ -63,6 +62,86 @@ async fn spawn_status_server(status: StatusCode) -> String {
     format!("http://{addr}")
 }
 
+/// A minimal masked client for driving the server half end to end. (The
+/// shipped client implementation was deleted as unused; what the tests need
+/// from a peer is a handshake and masked frames, written here directly.)
+struct RawClient {
+    stream: TcpStream,
+}
+
+impl RawClient {
+    async fn dial(url: &str, headers: &[(&str, &str)]) -> Result<RawClient, String> {
+        let addr = url
+            .trim_start_matches("ws://")
+            .trim_start_matches("http://");
+        let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let mut request = format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        );
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") && response.len() < 16384 {
+            match stream.read(&mut byte).await {
+                Ok(0) => break,
+                Ok(_) => response.push(byte[0]),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let status = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !status.contains("101") {
+            return Err(status);
+        }
+        Ok(Self { stream })
+    }
+
+    async fn write_message(&mut self, op: u8, payload: &[u8]) -> Result<(), Error> {
+        // Masked, as an RFC 6455 client must send.
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x80 | op];
+        match payload.len() {
+            n if n < 126 => frame.push(0x80 | n as u8),
+            n if n < 65536 => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.stream.write_all(&frame).await?;
+        Ok(())
+    }
+
+    async fn read_message(&mut self) -> Result<(u8, Vec<u8>), Error> {
+        loop {
+            let (op, payload) = read_frame(&mut self.stream).await?;
+            match op {
+                OP_PING => {
+                    self.write_message(OP_PONG, &payload).await?;
+                }
+                OP_PONG => {}
+                OP_CLOSE => return Err(Error::Closed),
+                other => return Ok((other, payload)),
+            }
+        }
+    }
+}
+
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in pairs {
@@ -77,6 +156,33 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
 // ---------------------------------------------------------------------------
 // wsock_test.go
 // ---------------------------------------------------------------------------
+
+#[test]
+fn verified_header_needs_the_guards_value() {
+    let stamped = headers(&[("x-aixodia-verified", "1")]);
+    assert!(bearer_ok(&stamped, ""), "the guard's own stamp vouches");
+    let forged = headers(&[("x-aixodia-verified", "yes")]);
+    assert!(
+        !bearer_ok(&forged, ""),
+        "any other value is a client talking"
+    );
+    let forged_on_token_engine = headers(&[
+        ("x-aixodia-verified", "1"),
+        ("Authorization", "Bearer nope"),
+    ]);
+    assert!(bearer_ok(&forged_on_token_engine, "good"));
+}
+
+#[test]
+fn ticket_of_survives_multibyte_query_text() {
+    // %E2%82%AC is the euro sign; decoding it must not panic on a
+    // non-char-boundary slice (it did, aborting the process).
+    let euro = Request::builder()
+        .uri("/terminal?ticket=%E2%82%AC")
+        .body(Body::empty())
+        .expect("request");
+    assert_eq!(ticket_of(&euro), "\u{20ac}");
+}
 
 #[test]
 fn bearer_ok_matches_the_go_table() {
@@ -247,14 +353,12 @@ async fn client_echoes_with_masked_frames_and_auth_header() {
     })
     .await;
 
-    let mut client = Client::dial(
-        &url,
-        &[("Authorization".to_string(), "Bearer secret".to_string())],
-    )
-    .await
-    .expect("dial");
+    let mut client = RawClient::dial(&url, &[("Authorization", "Bearer secret")])
+        .await
+        .expect("dial");
     client
         .write_message(OP_TEXT, br#"{"ch":"chat"}"#)
+        .await
         .expect("write");
     let (op, payload) = client.read_message().await.expect("read");
     assert_eq!(op, OP_TEXT);
@@ -263,6 +367,7 @@ async fn client_echoes_with_masked_frames_and_auth_header() {
     let blob: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
     client
         .write_message(OP_BINARY, &blob)
+        .await
         .expect("write binary");
     let (op, payload) = client.read_message().await.expect("read binary");
     assert_eq!(op, OP_BINARY);
@@ -292,7 +397,7 @@ async fn client_answers_a_server_ping() {
     })
     .await;
 
-    let mut client = Client::dial(&url, &[]).await.expect("dial");
+    let mut client = RawClient::dial(&url, &[]).await.expect("dial");
     let reader = tokio::spawn(async move {
         let _ = client.read_message().await;
     });
@@ -314,90 +419,16 @@ async fn client_close_is_eof() {
     })
     .await;
 
-    let mut client = Client::dial(&url, &[]).await.expect("dial");
+    let mut client = RawClient::dial(&url, &[]).await.expect("dial");
     let err = client.read_message().await.expect_err("close is an end");
     assert!(err.is_eof(), "close = {err}, want an end-of-stream");
-}
-
-/// A peer that accepts the handshake and then says nothing (no data, no ping, no
-/// close) must not park the reader forever: liveness turns the silence into an
-/// error the relay can reconnect on.
-#[tokio::test]
-async fn client_liveness_times_out_a_silent_peer() {
-    // The peer accepts the handshake and then says nothing at all, while
-    // keeping the socket open.
-    let url = spawn_server(|conn| {
-        Box::pin(async move {
-            let _conn = conn;
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        })
-    })
-    .await;
-
-    let mut client = Client::dial(&url, &[]).await.expect("dial");
-    client.set_liveness(Some(Duration::from_millis(200)));
-
-    let start = Instant::now();
-    let err = client.read_message().await.expect_err("want a timeout");
-    assert!(err.is_timeout(), "err = {err}, want a timeout");
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "liveness took {:?}, want well under 3s",
-        start.elapsed()
-    );
-}
-
-/// An idle but healthy peer is kept alive by its pings: each pong refreshes the
-/// liveness clock, so a socket that never carries data is not torn down.
-#[tokio::test]
-async fn client_liveness_survives_pongs() {
-    let url = spawn_server(|conn| {
-        Box::pin(async move {
-            let (mut reader, writer) = conn.split();
-            let pinger = writer.clone();
-            let stop = tokio::spawn(async move {
-                loop {
-                    if pinger.write_message(OP_PING, &[]).await.is_err() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            });
-            loop {
-                match reader.read_message().await {
-                    Ok((OP_TEXT, payload)) => {
-                        if writer.write_message(OP_TEXT, &payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-            stop.abort();
-        })
-    })
-    .await;
-
-    let mut client = Client::dial(&url, &[]).await.expect("dial");
-    client.set_liveness(Some(Duration::from_millis(300)));
-
-    // Wait past several pings before sending anything: the pongs must have kept
-    // the reader alive, so this round trip succeeds instead of timing out.
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    client
-        .write_message(OP_TEXT, b"still here")
-        .expect("write after pings");
-    let (op, payload) = client.read_message().await.expect("read after pings");
-    assert_eq!(op, OP_TEXT);
-    assert_eq!(payload, b"still here");
 }
 
 #[tokio::test]
 async fn client_rejects_an_unauthorized_handshake() {
     let url = spawn_status_server(StatusCode::UNAUTHORIZED).await;
     let ws_url = format!("ws{}", url.trim_start_matches("http"));
-    let err = match Client::dial(&ws_url, &[]).await {
+    let err = match RawClient::dial(&ws_url, &[]).await {
         Ok(_) => panic!("a 401 must not dial"),
         Err(err) => err,
     };
@@ -405,30 +436,4 @@ async fn client_rejects_an_unauthorized_handshake() {
         err.to_string().contains("401"),
         "dial error = {err}, want a 401"
     );
-}
-
-/// The client half must mask: a frame it writes has the mask bit set on the
-/// wire. `read_frame` on the server side already unmasks, so this asserts the
-/// bit itself rather than a round trip.
-#[tokio::test]
-async fn client_masks_frames() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<[u8; 2]>();
-    let url = spawn_server(move |mut conn| {
-        let tx = tx.clone();
-        Box::pin(async move {
-            let mut buf = [0u8; 2];
-            if conn.stream_mut().read_exact(&mut buf).await.is_ok() {
-                let _ = tx.send(buf);
-            }
-        })
-    })
-    .await;
-
-    let client = Client::dial(&url, &[]).await.expect("dial");
-    client.write_message(OP_TEXT, b"x").expect("write");
-    let head = tokio::time::timeout(Duration::from_secs(4), rx.recv())
-        .await
-        .expect("server never saw the frame")
-        .expect("head");
-    assert_ne!(head[1] & 0x80, 0, "mask bit not set: {:08b}", head[1]);
 }

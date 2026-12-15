@@ -225,30 +225,7 @@ impl Compositor {
                 popup.client -= 1;
             }
         }
-        for (client_index, client) in self.state.clients.iter_mut().enumerate() {
-            let windows: Vec<(u32, usize)> = self
-                .state
-                .windows
-                .iter()
-                .enumerate()
-                .filter(|(_, window)| window.client == client_index)
-                .map(|(position, window)| (window.surface, position))
-                .collect();
-            for object in client.objects.values_mut() {
-                if let state::Object::XdgSurface {
-                    surface,
-                    window,
-                    configured: _,
-                    geometry: _,
-                } = object
-                {
-                    *window = windows
-                        .iter()
-                        .find(|(surface_id, _)| surface_id == surface)
-                        .map(|(_, position)| *position);
-                }
-            }
-        }
+        self.state.fix_window_indices();
         if let Some((client, surface)) = self.state.pointer.button_grab {
             if client == index {
                 self.state.pointer.button_grab = None;
@@ -258,14 +235,18 @@ impl Compositor {
                 self.state.pointer.button_grab = Some((client - 1, surface));
             }
         }
-        if let Some((client, _surface)) = self.state.pointer.over {
-            if client >= index {
+        if let Some((client, surface)) = self.state.pointer.over {
+            if client == index {
                 self.state.pointer.over = None;
+            } else if client > index {
+                self.state.pointer.over = Some((client - 1, surface));
             }
         }
-        if let Some((client, _surface)) = self.state.keyboard_focus {
-            if client >= index {
+        if let Some((client, focus)) = self.state.keyboard_focus {
+            if client == index {
                 self.state.keyboard_focus = None;
+            } else if client > index {
+                self.state.keyboard_focus = Some((client - 1, focus));
             }
         }
         self.state.dirty = true;

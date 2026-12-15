@@ -166,7 +166,12 @@ async fn list(Query(query): Query<PathQuery>) -> Response {
         let path = item.path();
         let metadata = match tokio::fs::symlink_metadata(&path).await {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(err) => {
+                // Logged, not silent: a vanishing entry with no trace reads
+                // as "the directory has fewer files than it does".
+                tracing::warn!("files: cannot stat {}: {err}", path.display());
+                continue;
+            }
         };
         let kind = metadata.file_type();
         let modified = metadata
@@ -236,11 +241,19 @@ async fn download(Query(query): Query<PathQuery>) -> Response {
         Ok(_) => return bad_path("download target is not a regular file"),
         Err(err) => return write_error(StatusCode::NOT_FOUND, "not_found", &err.to_string()),
     };
-    let name = real
+    let name: String = real
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
-        .replace(['"', '\r', '\n'], "_");
+        .chars()
+        .map(|ch| {
+            if ch == '"' || ch == '\\' || ch.is_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
     let file = match tokio::fs::File::open(&real).await {
         Ok(file) => file,
         Err(err) => {
@@ -254,19 +267,21 @@ async fn download(Query(query): Query<PathQuery>) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&metadata.len().to_string()).unwrap(),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!(
-            "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-            name,
-            percent_encode(&name)
-        ))
-        .unwrap(),
-    );
+    // No unwrap: a crafted filename used to panic the handler here. The
+    // length is numeric (always valid); the disposition falls back to a
+    // plain name if anything still refuses to encode.
+    if let Ok(value) = HeaderValue::from_str(&metadata.len().to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        name,
+        percent_encode(&name)
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=download"));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_DISPOSITION, disposition);
     response
 }
 

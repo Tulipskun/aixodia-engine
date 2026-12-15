@@ -597,7 +597,10 @@ impl State {
                     Some(Object::ShmPool(pool)) => pool.size(),
                     _ => 0,
                 };
-                if offset + buffer.required_bytes() > pool_size {
+                if offset
+                    .checked_add(buffer.required_bytes())
+                    .is_none_or(|end| end > pool_size)
+                {
                     tracing::warn!(
                         "wayland: buffer {id} on pool {object} needs {} bytes at {offset} of a {pool_size}-byte pool",
                         buffer.required_bytes()
@@ -1184,7 +1187,12 @@ impl State {
                 // that cannot be drawn and a keyboard that types into nothing —
                 // and once the client reuses the id, a window that draws someone
                 // else's pixels.
-                self.windows.retain(|window| window.surface != object);
+                // Only THIS client's window for this surface: surface ids
+                // are per-connection, so matching another client's window
+                // removed theirs and shifted every index after it.
+                self.windows
+                    .retain(|window| !(window.client == index && window.surface == object));
+                self.fix_window_indices();
                 self.popups.retain(|popup| popup.surface != object);
                 if let Some(grab) = self.pointer.grab {
                     let grabbed = self.popups.iter().any(|popup| popup.object == grab);
@@ -1258,6 +1266,9 @@ impl State {
                 surface.window,
             )
         };
+        // Belt and braces behind fix_window_indices: a stale index is treated
+        // as no window rather than an out-of-bounds panic.
+        let window = window.filter(|w| *w < self.windows.len());
         // Answer the frame callbacks first: a client waiting to draw the next
         // frame is waiting on these.
         let serial = self.serial;
@@ -1630,6 +1641,28 @@ impl State {
         }
     }
 
+    /// Rewrites every surface/xdg-surface window pointer from the windows
+    /// vector as it now stands. Call after ANY removal or reorder of
+    /// `windows` (client disconnect, surface destroy, raise): the pointers
+    /// are positions, and a stale one is an out-of-bounds panic or the wrong
+    /// window written to — both shipped before this existed.
+    pub(crate) fn fix_window_indices(&mut self) {
+        for (client_index, client) in self.clients.iter_mut().enumerate() {
+            for (id, object) in client.objects.iter_mut() {
+                let slot = match object {
+                    Object::Surface(surface) => &mut surface.window,
+                    Object::XdgSurface { window, .. } => window,
+                    _ => continue,
+                };
+                let surface_id = *id;
+                *slot = self
+                    .windows
+                    .iter()
+                    .position(|w| w.client == client_index && w.surface == surface_id);
+            }
+        }
+    }
+
     fn window_of(&self, index: usize, xdg_surface: u32) -> Option<usize> {
         match self.clients.get(index)?.objects.get(&xdg_surface) {
             Some(Object::XdgSurface { window, .. }) => *window,
@@ -1940,6 +1973,7 @@ impl State {
         }
         let moved = self.windows.remove(window);
         self.windows.push(moved);
+        self.fix_window_indices();
         self.dirty = true;
         Ok(())
     }

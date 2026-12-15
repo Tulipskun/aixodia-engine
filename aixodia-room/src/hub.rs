@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, Notify, OnceCell};
+use tokio::sync::{mpsc, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::link::Event;
@@ -97,9 +97,12 @@ pub(crate) enum Admission {
 }
 
 pub(crate) struct Hub {
-    /// Bound on the first session and then reused: the engine's NAT is
-    /// port-preserving, so the mapped endpoint stays valid for the process.
-    direct: OnceCell<Option<Direct>>,
+    /// Bound on first use and then reused while the session token it was
+    /// sealed with is unchanged: the engine's NAT is port-preserving, so the
+    /// mapped endpoint stays valid for the process. A failed bind is NOT
+    /// cached (a transient STUN outage used to disable direct UDP forever),
+    /// and a rotated session token rebinds instead of sealing with a stale key.
+    direct: RwLock<Option<([u8; 32], Direct)>>,
     routes: Routes,
     /// The socket is read by one task for the whole process. Tying that task
     /// to the first session made it die with it and left the socket unread.
@@ -111,7 +114,7 @@ pub(crate) struct Hub {
 impl Hub {
     pub(crate) fn new() -> Self {
         Self {
-            direct: OnceCell::new(),
+            direct: RwLock::new(None),
             routes: Arc::new(Mutex::new(None)),
             receiver_started: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -125,26 +128,29 @@ impl Hub {
     /// address from its first authenticated datagram, and a stale address from
     /// the previous session would send packets to a phone that has gone.
     pub(crate) async fn direct(&self, session_token: &str) -> Option<Direct> {
-        let bound = self
-            .direct
-            .get_or_init(|| async {
-                DirectUdp::bind(udp::derive_key(session_token))
-                    .await
-                    .map(|(socket, endpoint)| Direct { socket, endpoint })
-            })
-            .await
-            .clone();
-        if let Some(direct) = &bound {
-            direct.socket.clear_peer();
+        let key = udp::derive_key(session_token);
+        {
+            let cached = self.direct.read().await;
+            if let Some((_, direct)) = cached.as_ref().filter(|(k, _)| *k == key) {
+                direct.socket.clear_peer();
+                return Some(direct.clone());
+            }
         }
-        bound
+        let bound = DirectUdp::bind(key)
+            .await
+            .map(|(socket, endpoint)| Direct { socket, endpoint })?;
+        bound.socket.clear_peer();
+        let mut slot = self.direct.write().await;
+        let entry = slot.get_or_insert_with(|| (key, bound.clone()));
+        if entry.0 != key {
+            *entry = (key, bound);
+        }
+        Some(entry.1.clone())
     }
 
     /// Take the room, or report that someone else has it.
     pub(crate) fn admit(&self, takeover: bool, occupant: Occupant) -> Admission {
-        let Ok(mut held) = self.occupant.lock() else {
-            return Admission::Occupied;
-        };
+        let mut held = self.occupant.lock().unwrap_or_else(|e| e.into_inner());
         let live = held
             .as_ref()
             .is_some_and(|current| !current.cancel.is_cancelled());
@@ -162,23 +168,22 @@ impl Hub {
 
     /// Point the UDP receive loop at this session's queues.
     pub(crate) fn publish(&self, generation: u64, channels: Channels) {
-        if let Ok(mut routes) = self.routes.lock() {
-            *routes = Some(Active {
-                generation,
-                channels,
-            });
-        }
+        // Recover a poisoned lock instead of silently never routing again.
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        *routes = Some(Active {
+            generation,
+            channels,
+        });
     }
 
     /// Stop routing to a session that is over, unless a newer one took over.
     pub(crate) fn retire(&self, generation: u64) {
-        if let Ok(mut routes) = self.routes.lock() {
-            if routes
-                .as_ref()
-                .is_some_and(|active| active.generation == generation)
-            {
-                *routes = None;
-            }
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if routes
+            .as_ref()
+            .is_some_and(|active| active.generation == generation)
+        {
+            *routes = None;
         }
     }
 

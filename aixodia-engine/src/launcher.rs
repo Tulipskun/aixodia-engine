@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::picker::choose_gateway_arrow;
+#[cfg(test)]
+use crate::picker::wrapped_rows;
+
 // --- configuration (the former launcher's environment) ---------------------
 
 struct Cfg {
@@ -76,12 +80,12 @@ fn log_path(c: &Cfg) -> PathBuf {
     c.home.join(&c.log_file_name)
 }
 
-fn die(msg: &str) -> ! {
+pub(crate) fn die(msg: &str) -> ! {
     eprintln!("aixodia: {msg}");
     std::process::exit(1);
 }
 
-fn interactive() -> bool {
+pub(crate) fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
@@ -177,9 +181,14 @@ fn http_get(url: &str, bearer: Option<&str>) -> Option<String> {
     req.push_str("\r\n");
     now.write_all(req.as_bytes()).ok()?;
     let mut raw = String::new();
-    now.read_to_string(&mut raw).ok()?;
+    // Bounded read: a hostile or broken local endpoint must not grow this
+    // without limit, and only a literal 200 status line passes (the old
+    // substring check passed any line merely mentioning 200 anywhere).
+    std::io::Read::take(&mut now, 4 * 1024 * 1024)
+        .read_to_string(&mut raw)
+        .ok();
     let status = raw.lines().next().unwrap_or("");
-    if !status.contains(" 200") {
+    if status.split_whitespace().nth(1) != Some("200") {
         return None;
     }
     let body = raw
@@ -199,7 +208,7 @@ fn healthz(c: &Cfg) -> Option<String> {
 
 fn parse_pid(body: &str) -> Option<i32> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    v.get("pid")?.as_u64().map(|n| n as i32)
+    i32::try_from(v.get("pid")?.as_u64()?).ok()
 }
 
 fn is_engine_pid(pid: i32) -> bool {
@@ -216,9 +225,13 @@ fn is_engine_pid(pid: i32) -> bool {
             return true;
         }
     }
+    // Only argv[0] counts: matching any argument meant `vim …/aixodia` or a
+    // script mentioning the name was SIGTERMed by `aixodia stop` once its
+    // pid landed in a stale pidfile. The exe link above is the primary
+    // check; argv[0] covers the (deleted)-exe case.
     if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
-        for field in cmdline.split(|b| *b == 0) {
-            if matches_name(&String::from_utf8_lossy(field)) {
+        if let Some(first) = cmdline.split(|b| *b == 0).next() {
+            if matches_name(&String::from_utf8_lossy(first)) {
                 return true;
             }
         }
@@ -233,7 +246,13 @@ fn pid_alive(pid: i32) -> bool {
     let Some(close) = stat.rfind(')') else {
         return false;
     };
-    stat[close + 2..].split_whitespace().next() != Some("Z")
+    // A torn read at process exit can end the stat right after ')': the
+    // state field is simply absent then, which is not "alive" either way the
+    // caller reads it, and indexing past the end used to panic in poll loops.
+    let Some(rest) = stat.get(close + 2..) else {
+        return false;
+    };
+    rest.split_whitespace().next() != Some("Z")
 }
 
 fn raw_pid(c: &Cfg) -> Option<i32> {
@@ -325,7 +344,7 @@ fn check_engine_loads(engine: &Path) {
             a
         }
     };
-    let host = glibc_versions(&host_text).into_iter().next();
+    let host = glibc_versions(&host_text).into_iter().max();
     match (needed, host) {
         (Some(n), Some(h)) if n > h => {
             eprintln!(
@@ -648,14 +667,15 @@ fn ensure_cloudflared() -> Option<PathBuf> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
+    let writetest = exe_dir.join(format!(".writetest-{}", std::process::id()));
     let dest_dir = if fs::metadata(&exe_dir).map(|m| m.is_dir()).unwrap_or(false)
         && fs::File::options()
-            .create(true)
-            .append(true)
-            .open(exe_dir.join(".writetest"))
+            .create_new(true)
+            .write(true)
+            .open(&writetest)
             .is_ok()
     {
-        let _ = fs::remove_file(exe_dir.join(".writetest"));
+        let _ = fs::remove_file(&writetest);
         exe_dir
     } else {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin")
@@ -664,7 +684,7 @@ fn ensure_cloudflared() -> Option<PathBuf> {
         return None;
     }
     let dest = dest_dir.join("cloudflared");
-    let tmp = dest.with_extension("download");
+    let tmp = dest_dir.join(format!("cloudflared.download-{}", std::process::id()));
     let dl = Command::new("curl")
         .args(["-fL", "--retry", "3", "-o"])
         .arg(&tmp)
@@ -703,222 +723,6 @@ fn gateway_chosen() -> bool {
     )
 }
 
-/// Physical terminal rows a visible line of `len` characters occupies at
-/// `cols` columns (a line exactly `cols` long is still one row until the
-/// next character wraps it).
-fn wrapped_rows(len: usize, cols: usize) -> usize {
-    if cols == 0 {
-        return 1;
-    }
-    len.div_ceil(cols).max(1)
-}
-
-fn terminal_cols() -> usize {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    for fd in [1, 0] {
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
-            return ws.ws_col as usize;
-        }
-    }
-    80
-}
-
-fn read_byte_timeout(fd: i32, timeout_ms: i32) -> Option<u8> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    if ready <= 0 {
-        return None;
-    }
-    let mut byte = [0u8; 1];
-    let n = unsafe { libc::read(fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
-    (n == 1).then_some(byte[0])
-}
-
-fn select_frame(sel: usize) -> (Vec<String>, Vec<String>) {
-    let labels = ["Quick Tunnel", "LAN only"];
-    let mut plain = vec!["◆  Choose how phones reach this engine".to_string()];
-    let mut styled = vec![
-        "\x1b[1;38;2;184;227;231m◆\x1b[0m  \x1b[1mChoose how phones reach this engine\x1b[0m"
-            .to_string(),
-    ];
-    for (i, label) in labels.iter().enumerate() {
-        let tag = if i == 0 { " (default)" } else { "" };
-        if i == sel {
-            plain.push(format!("│  ● {label}{tag}"));
-            styled.push(format!(
-                "\x1b[38;5;244m│\x1b[0m  \x1b[1;38;2;184;227;231m●\x1b[0m \x1b[1m{label}{tag}\x1b[0m"
-            ));
-        } else {
-            plain.push(format!("│  ○ {label}{tag}"));
-            styled.push(format!(
-                "\x1b[38;5;244m│\x1b[0m  \x1b[38;5;244m○\x1b[0m \x1b[38;5;244m{label}{tag}\x1b[0m"
-            ));
-        }
-    }
-    plain.push("└  ↑↓ navigate • Enter to select".to_string());
-    styled.push("\x1b[38;5;244m└\x1b[0m  \x1b[2m↑↓ navigate • Enter to select\x1b[0m".to_string());
-    (plain, styled)
-}
-
-/// Diff-based redraw, like clack's renderer: wrap first, count the wrapped
-/// height, skip unchanged frames, and rewrite only from the first changed
-/// line downward (erase-down, then the rest).
-fn render_select_frame(
-    sel: usize,
-    cols: usize,
-    prev_plain: &mut Vec<String>,
-    prev_styled: &mut Vec<String>,
-    prev_height: &mut usize,
-) {
-    let (plain, styled) = select_frame(sel);
-    if plain == *prev_plain && styled == *prev_styled {
-        return;
-    }
-    let mut first = 0;
-    while first < styled.len()
-        && styled[first] == prev_styled.get(first).cloned().unwrap_or_default()
-    {
-        first += 1;
-    }
-    let mut out = String::new();
-    if *prev_height > 0 {
-        let up = prev_height.saturating_sub(1);
-        if up > 0 {
-            out.push_str(&format!("\x1b[{up}A"));
-        }
-        out.push('\r');
-        let down: usize = plain[..first]
-            .iter()
-            .map(|l| wrapped_rows(l.chars().count(), cols))
-            .sum();
-        if down > 0 {
-            out.push_str(&format!("\x1b[{down}B"));
-        }
-    }
-    out.push_str("\x1b[J");
-    for (j, line) in styled.iter().enumerate().skip(first) {
-        out.push_str(line);
-        if j + 1 < styled.len() {
-            out.push('\n');
-        }
-    }
-    print!("{out}");
-    let _ = std::io::stdout().flush();
-    *prev_height = plain
-        .iter()
-        .map(|l| wrapped_rows(l.chars().count(), cols))
-        .sum();
-    *prev_plain = plain;
-    *prev_styled = styled;
-}
-
-/// Arrow-key gateway choice (Quick Tunnel default, or LAN), drawn in place
-/// in raw mode like the `opencode pair --remote` prompt. No terminal means
-/// no menu: the Quick default is taken silently.
-fn choose_gateway_arrow() -> String {
-    if !interactive() {
-        return "quick".to_string();
-    }
-    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(0, &mut orig) } != 0 {
-        return "quick".to_string();
-    }
-    struct Restore(libc::termios);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, &self.0);
-            }
-            print!("\x1b[?25h");
-            let _ = std::io::stdout().flush();
-        }
-    }
-    let _guard = Restore(orig);
-    let mut raw = orig;
-    unsafe {
-        libc::cfmakeraw(&mut raw);
-        libc::tcsetattr(0, libc::TCSANOW, &raw);
-    }
-    let cols = terminal_cols();
-    let keys = ["quick", "lan"];
-    let mut sel = 0usize;
-    let mut prev_plain: Vec<String> = Vec::new();
-    let mut prev_styled: Vec<String> = Vec::new();
-    let mut prev_height = 0usize;
-    print!("\x1b[?25l");
-    render_select_frame(
-        sel,
-        cols,
-        &mut prev_plain,
-        &mut prev_styled,
-        &mut prev_height,
-    );
-    loop {
-        let Some(byte) = read_byte_timeout(0, -1) else {
-            continue;
-        };
-        match byte {
-            b'\n' | b'\r' => break,
-            b'1' => {
-                sel = 0;
-                render_select_frame(
-                    sel,
-                    cols,
-                    &mut prev_plain,
-                    &mut prev_styled,
-                    &mut prev_height,
-                );
-                break;
-            }
-            b'2' => {
-                sel = 1;
-                render_select_frame(
-                    sel,
-                    cols,
-                    &mut prev_plain,
-                    &mut prev_styled,
-                    &mut prev_height,
-                );
-                break;
-            }
-            b'j' | b'J' | b'k' | b'K' => {
-                sel = 1 - sel;
-                render_select_frame(
-                    sel,
-                    cols,
-                    &mut prev_plain,
-                    &mut prev_styled,
-                    &mut prev_height,
-                );
-            }
-            0x1b => {
-                let b2 = read_byte_timeout(0, 200);
-                let b3 = read_byte_timeout(0, 200);
-                match (b2, b3) {
-                    (Some(b'['), Some(b'A' | b'B')) | (Some(b'O'), Some(b'A' | b'B')) => {
-                        sel = 1 - sel;
-                        render_select_frame(
-                            sel,
-                            cols,
-                            &mut prev_plain,
-                            &mut prev_styled,
-                            &mut prev_height,
-                        );
-                    }
-                    _ => die("installation cancelled before downloading anything"),
-                }
-            }
-            0x03 | b'q' | b'Q' => die("installation cancelled before downloading anything"),
-            _ => {}
-        }
-    }
-    println!();
-    keys[sel].to_string()
-}
 fn spawn_supervisor(c: &Cfg, engine: &Path, file: &Path) {
     let _ = fs::remove_file(state_dir().join("engine.stop"));
     rotate_log(c);
@@ -1020,6 +824,16 @@ fn report_start_failure(c: &Cfg, engine: &Path, file: &Path) {
 }
 
 fn cmd_start(c: &Cfg) -> i32 {
+    if !claim_start_lock() {
+        println!("aixodia: another start is already in progress");
+        return 0;
+    }
+    let result = cmd_start_inner(c);
+    release_start_lock();
+    result
+}
+
+fn cmd_start_inner(c: &Cfg) -> i32 {
     let engine = require_prerequisites(c);
     maybe_update(c, &engine);
     ensure_owner();
@@ -1065,6 +879,58 @@ fn cmd_start(c: &Cfg) -> i32 {
     }
 }
 
+/// Atomic pid write (temp + rename) so a concurrent reader never sees a
+/// half-truncated pidfile.
+fn write_pid_atomic(path: &Path, pid: u32) {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(".aixodia-pid.{}", std::process::id()));
+    let written =
+        std::fs::write(&tmp, format!("{pid}\n")).is_ok() && std::fs::rename(&tmp, path).is_ok();
+    if !written {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Single-flight for `cmd_start`: two simultaneous starts both pass the
+/// live check and spawn supervisors. The lock file names its owner; a lock
+/// whose owner is dead is stale and taken over.
+fn claim_start_lock() -> bool {
+    let lock = state_dir().join("start.lock");
+    let mine = format!("{}\n", std::process::id());
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)
+    {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            let _ = file.write_all(mine.as_bytes());
+            true
+        }
+        Err(_) => {
+            let owner: Option<i32> = std::fs::read_to_string(&lock)
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+            let alive = owner.is_some_and(|pid| pid != std::process::id() as i32 && pid_alive(pid));
+            if alive {
+                return false;
+            }
+            let _ = std::fs::remove_file(&lock);
+            claim_start_lock()
+        }
+    }
+}
+
+fn release_start_lock() {
+    let lock = state_dir().join("start.lock");
+    let mine = std::process::id().to_string();
+    if let Ok(text) = std::fs::read_to_string(&lock) {
+        if text.trim() == mine {
+            let _ = std::fs::remove_file(&lock);
+        }
+    }
+}
+
 pub(crate) fn supervise() -> i32 {
     let pid_file = PathBuf::from(env_or(
         "AIXODIA_PID_FILE",
@@ -1098,13 +964,21 @@ pub(crate) fn supervise() -> i32 {
         "GITHUB_CLIENT_ID",
         "GITHUB_CLIENT_SECRET",
         "GITHUB_REDIRECT_URI",
+        "CF_API_TOKEN",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
     ];
     let stop_marker = state.join("engine.stop");
     loop {
         let mut cmd = Command::new(&engine);
         cmd.arg("serve").stdin(Stdio::null());
-        for (k, v) in std::env::vars() {
-            if k.starts_with("AIXODIA_") || SECRET_ENV.contains(&k.as_str()) {
+        // vars_os, not vars(): a non-Unicode variable in the inherited
+        // environment panics the supervisor loop on every (re)spawn.
+        for (k, v) in std::env::vars_os() {
+            let Some(key) = k.to_str() else { continue };
+            if key.starts_with("AIXODIA_") || SECRET_ENV.contains(&key) {
                 continue;
             }
             cmd.env(&k, &v);
@@ -1130,7 +1004,7 @@ pub(crate) fn supervise() -> i32 {
             Ok(ch) => ch,
             Err(_) => return 1,
         };
-        let _ = fs::write(&pid_file, format!("{}\n", child.id()));
+        write_pid_atomic(&pid_file, child.id());
         let status = child.wait();
         let code = match status {
             Ok(s) => s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(1)),
@@ -1213,28 +1087,11 @@ fn cmd_logs(c: &Cfg, arg: Option<&str>) -> i32 {
     if !(1..=2000).contains(&limit) {
         die("log limit must be from 1 to 2000");
     }
-    let token = crate::auth::stored_session_token().unwrap_or_default();
-    if !token.is_empty() {
-        let url = format!(
-            "{}/api/logs?limit={limit}",
-            c.local_url.trim_end_matches('/')
-        );
-        if let Some(body) = http_get(&url, Some(&token)) {
-            println!("{}", body.trim_end());
-            return 0;
-        }
-    }
     let path = log_path(c);
     let Ok(text) = fs::read_to_string(&path) else {
-        die(&format!(
-            "engine is not running and {} is not readable",
-            path.display()
-        ));
+        die(&format!("{} is not readable", path.display()));
     };
-    println!(
-        "aixodia: reading {} (log table unavailable)",
-        path.display()
-    );
+    println!("aixodia: reading {}", path.display());
     println!("{}", tail_lines(&text, limit));
     0
 }
@@ -1457,6 +1314,12 @@ fn autostart_hook() -> PathBuf {
     PathBuf::from(dir).join("aixodia-autostart.sh")
 }
 
+/// One shell word: single-quoted, with embedded single quotes escaped the
+/// classic `'"'"'` way. Safe for any path string.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn cmd_autostart(action: Option<&str>) -> i32 {
     let hook = autostart_hook();
     match action {
@@ -1512,13 +1375,16 @@ fn cmd_autostart(action: Option<&str>) -> i32 {
     let aixodia_path = find_in_path("aixodia")
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "/usr/local/bin/aixodia".to_string());
+    // The path is single-quoted for the shell: it comes from PATH, and a
+    // directory containing quotes or $() must not become login-shell code.
+    let quoted = shell_quote(&aixodia_path);
     let body = format!(
         "# Written by 'aixodia autostart on'. Starts the engine if it is not already up.\n\
          # Silent on purpose: a login should never wait on a dead tunnel, and a shell\n\
          # that opens while the engine is still booting is not made to wait twice.\n\
-         if [ -x \"{aixodia_path}\" ]; then\n  \
-           if ! aixodia status >/dev/null 2>&1; then\n    \
-             aixodia start >/dev/null 2>&1 || true\n  \
+         if [ -x {quoted} ]; then\n  \
+           if ! {quoted} status >/dev/null 2>&1; then\n    \
+             {quoted} start >/dev/null 2>&1 || true\n  \
            fi\n\
          fi\n"
     );
@@ -1543,7 +1409,10 @@ fn install_runit_service(sv_dir: &str) {
     let run = dir.join("run");
     if fs::write(
         &run,
-        format!("#!/bin/sh\nexec 2>&1\nexec {aixodia} serve\n"),
+        format!(
+            "#!/bin/sh\nexec 2>&1\nexec {} serve\n",
+            shell_quote(&aixodia)
+        ),
     )
     .is_err()
     {
@@ -1645,6 +1514,42 @@ pub(crate) fn main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_process_running_as_the_engine_counts() {
+        // A sleeper whose argv[0] is sleep is not the engine, however its pid
+        // arrived in a stale pidfile.
+        let mut plain = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("sleep");
+        let plain_pid = plain.id() as i32;
+        assert!(
+            !is_engine_pid(plain_pid),
+            "an unrelated process is not stopped"
+        );
+        plain.kill().ok();
+        let _ = plain.wait();
+
+        // argv[0] spoofed to the engine name (exe still sleep) counts via the
+        // argv[0] fallback — the one path a (deleted)-exe engine takes.
+        let mut spoofed = std::process::Command::new("bash")
+            .args(["-c", "exec -a aixodia-engine sleep 10"])
+            .spawn()
+            .expect("sh");
+        let spoofed_pid = spoofed.id() as i32;
+        // Poll briefly: bash may not have exec'd sleep yet at spawn return.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !is_engine_pid(spoofed_pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            is_engine_pid(spoofed_pid),
+            "argv[0] naming the engine counts"
+        );
+        let _ = unsafe { libc::kill(spoofed_pid, libc::SIGTERM) };
+        let _ = spoofed.wait();
+    }
 
     #[test]
     fn pid_parses_from_health_json() {

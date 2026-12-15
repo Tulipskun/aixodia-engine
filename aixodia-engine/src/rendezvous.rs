@@ -104,6 +104,21 @@ fn repo() -> Result<String, String> {
     if let Ok(value) = std::env::var("AIXODIA_PAIR_REPO") {
         let value = value.trim().to_string();
         if !value.is_empty() {
+            let valid = value.split_once('/').is_some_and(|(owner, name)| {
+                let segment = |s: &str| {
+                    !s.is_empty()
+                        && s != "."
+                        && s != ".."
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                };
+                segment(owner) && segment(name) && !name.contains('/')
+            });
+            if !valid {
+                return Err(format!(
+                    "AIXODIA_PAIR_REPO '{value}' is not an owner/name pair"
+                ));
+            }
             return Ok(value);
         }
     }
@@ -157,7 +172,17 @@ fn gh_get(endpoint: &str, field: &str) -> Result<Option<String>, String> {
 /// Runs `gh` with the given arguments and returns its stdout, or its stderr as
 /// the error. One place, so a missing CLI is one message everywhere.
 fn gh(args: &[&str]) -> Result<String, String> {
-    let output = std::process::Command::new("gh")
+    // A hung gh must not wedge publish (and its flock) forever: bound the
+    // call with coreutils `timeout` when it is around.
+    let mut command = std::process::Command::new("gh");
+    if ["/usr/bin/timeout", "/bin/timeout"]
+        .iter()
+        .any(|path| std::path::Path::new(path).exists())
+    {
+        command = std::process::Command::new("timeout");
+        command.args(["60", "gh"]);
+    }
+    let output = command
         .args(args)
         .env("GH_HOST", "github.com")
         .output()
@@ -218,12 +243,20 @@ pub fn publish(
             if let Err(err) = crate::auth::store_session_token(token) {
                 tracing::warn!("rendezvous: cannot persist the session token: {err}");
             }
-            if let Ok(mut held) = tokens.lock() {
-                *held = token.clone();
-            }
+            let mut held = tokens.lock().unwrap_or_else(|e| e.into_inner());
+            *held = token.clone();
+            drop(held);
             token.clone()
         }
-        None => tokens.lock().map(|held| held.clone()).unwrap_or_default(),
+        None => {
+            let held = tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if held.is_empty() {
+                // Never publish an empty token: skip_serializing_if would
+                // silently strip the shared credential from the announcement.
+                return Err("no session token to publish".to_string());
+            }
+            held
+        }
     };
     let mut set = merged(current.as_deref(), own);
     set.session_token = token.clone();

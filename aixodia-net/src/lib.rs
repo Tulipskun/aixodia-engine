@@ -3,9 +3,9 @@
 //! The Cloudflare API answers with both A and AAAA records. A host with no IPv6
 //! address and no v6 default route — a chroot inside Android, a container on a
 //! v4-only bridge — has every AAAA connect refused, and the resolver tries them
-//! in the order they arrive. A plain `SELECT 1` against D1 measured six seconds
-//! on the phone while the same query over IPv4 took half of one: the v6 attempts
-//! were being paid for first, on every request, by every client.
+//! in the order they arrive. A plain indexed query over the network measured
+//! seconds on the phone while the same query over IPv4 took a fraction of one:
+//! the v6 attempts were being paid for first, on every request, by every client.
 //!
 //! Chat suffers worst, because the phone polls a run's events every 60 ms to
 //! grow a turn as it is written. Each poll sat behind a v6 attempt, so tokens
@@ -15,7 +15,7 @@
 //! source address. A host that does have one keeps every answer in the order the
 //! resolver gave, because its v6 path may well be the better one.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -42,9 +42,11 @@ fn if_addrs_or_none() -> Result<bool, ()> {
     for line in content.lines() {
         let mut fields = line.split_whitespace();
         let Some(hex) = fields.next() else { continue };
-        // Scope is the second-to-last column: 0x20 is link-local, which cannot
-        // reach a public address and so is not a usable v6 path.
-        let scope = fields.nth(3).unwrap_or("");
+        // Columns after idx are addr, plen, scope, flags, iface. Scope comes
+        // third of those: 0x20 is link-local, which cannot reach a public
+        // address and so is not a usable v6 path. (nth(3) here used to read
+        // the flags column and call link-local-only hosts v6-capable.)
+        let scope = fields.nth(2).unwrap_or("");
         if scope == "20" {
             continue;
         }
@@ -92,18 +94,15 @@ impl Resolve for ReachableResolver {
     }
 }
 
-/// A client builder that uses [`ReachableResolver`] and a fixed timeout.
+/// A client builder that uses [`ReachableResolver`].
 ///
 /// Every client in the engine goes through this, so the rule cannot be missed
-/// by a call site that builds its own.
+/// by a call site that builds its own. No timeout is set here: callers that
+/// need one (the auth probe) set it, and a blanket one would cut the large
+/// self-update download short.
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().dns_resolver(std::sync::Arc::new(ReachableResolver))
 }
-
-#[allow(dead_code)]
-const _: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
-#[allow(dead_code)]
-const _: Ipv6Addr = Ipv6Addr::LOCALHOST;
 
 #[cfg(test)]
 mod tests {

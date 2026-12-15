@@ -38,6 +38,7 @@ pub const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const MAX_FRAME: usize = 1 << 20;
 
 /// Opcodes, as RFC 6455 numbers them.
+pub const OP_CONTINUATION: u8 = 0x0;
 pub const OP_TEXT: u8 = 0x1;
 pub const OP_BINARY: u8 = 0x2;
 pub const OP_CLOSE: u8 = 0x8;
@@ -102,19 +103,33 @@ impl Error {
 /// it verifies, so an accepted token is accepted everywhere.
 pub const VERIFIED_HEADER: &str = "x-aixodia-verified";
 
-pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
-    // Already vouched for upstream (the engine's auth middleware). That check
-    // knows the Worker's token set; this one only knows the master token.
-    if headers.get(VERIFIED_HEADER).is_some() {
-        return true;
-    }
+/// The bearer credential, with at most one case-insensitive `Bearer ` scheme.
+fn bearer_token(headers: &HeaderMap) -> &str {
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
-        .trim()
-        .trim_start_matches("Bearer ")
         .trim();
+    match auth.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("Bearer ") => auth[7..].trim(),
+        _ => auth,
+    }
+}
+
+pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
+    // Already vouched for upstream (the engine's auth middleware). That check
+    // knows the Worker's token set; this one only knows the master token.
+    // The engine's guard strips any inbound copy of this header and stamps
+    // "1" itself after verifying, so only that exact value vouches for the
+    // caller. Presence alone meant any client could self-certify.
+    if headers
+        .get(VERIFIED_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1")
+    {
+        return true;
+    }
+    let auth = bearer_token(headers);
     !token.is_empty() && constant_time_eq(auth.as_bytes(), token.as_bytes())
 }
 
@@ -198,10 +213,25 @@ where
 /// Reads one frame and returns its opcode and unmasked payload. What an opcode
 /// means is the caller's business; frame size is capped here.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
+    let (_, op, payload) = read_frame_full(reader, false).await?;
+    Ok((op, payload))
+}
+
+/// One frame with its FIN bit. `require_mask` is the server side of RFC 6455
+/// §5.1: a server must fail a connection whose client frames arrive unmasked
+/// (ours used to accept both silently).
+pub(crate) async fn read_frame_full<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    require_mask: bool,
+) -> Result<(bool, u8, Vec<u8>)> {
     let mut head = [0u8; 2];
     reader.read_exact(&mut head).await?;
+    let fin = head[0] & 0x80 != 0;
     let op = head[0] & 0x0f;
     let masked = head[1] & 0x80 != 0;
+    if require_mask && !masked {
+        return Err(Error::Protocol("client frame arrived unmasked".into()));
+    }
     let mut len = u64::from(head[1] & 0x7f);
     match len {
         126 => {
@@ -230,7 +260,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec
             *byte ^= mask[index % 4];
         }
     }
-    Ok((op, payload))
+    Ok((fin, op, payload))
 }
 
 /// Writes one unmasked frame, which is what a server sends; only clients mask.
@@ -259,7 +289,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// The inbound half of RFC 6455: a connection the engine accepted itself.
 ///
-/// It is the mirror of [`client::Client`] — nothing it sends is masked — and it
+/// Nothing it sends is masked, which is correct for a server — and it
 /// carries the same message-level API, so a handler written against one runs on
 /// the other.
 pub struct ServerConn<S> {
@@ -306,18 +336,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ServerConn<S> {
         let liveness = self.liveness;
         let stream = &mut self.stream;
         let read = async move {
+            let mut fragments: Option<(u8, Vec<u8>)> = None;
             loop {
-                let (op, payload) = read_frame(stream).await?;
+                let (fin, op, payload) = read_frame_full(stream, true).await?;
                 match op {
-                    OP_PING => {
-                        write_frame(stream, OP_PONG, &payload).await?;
+                    OP_PING | OP_PONG | OP_CLOSE => {
+                        if !fin || payload.len() > 125 {
+                            return Err(Error::Protocol("illegal control frame".into()));
+                        }
+                        match op {
+                            OP_PING => write_frame(stream, OP_PONG, &payload).await?,
+                            OP_PONG => {}
+                            _ => {
+                                let _ = write_frame(stream, OP_CLOSE, &[]).await;
+                                return Err(Error::Closed);
+                            }
+                        }
                     }
-                    OP_PONG => {}
-                    OP_CLOSE => {
-                        let _ = write_frame(stream, OP_CLOSE, &[]).await;
-                        return Err(Error::Closed);
+                    OP_CONTINUATION => {
+                        let Some((_, buf)) = fragments.as_mut() else {
+                            return Err(Error::Protocol("continuation without a start".into()));
+                        };
+                        if buf.len() + payload.len() > MAX_FRAME {
+                            return Err(Error::MessageTooLarge);
+                        }
+                        buf.extend_from_slice(&payload);
+                        if fin {
+                            let (start_op, buf) = fragments.take().expect("just extended");
+                            return Ok((start_op, buf));
+                        }
                     }
-                    OP_TEXT | OP_BINARY => return Ok((op, payload)),
+                    OP_TEXT | OP_BINARY => {
+                        if fragments.is_some() {
+                            return Err(Error::Protocol(
+                                "new message inside a fragmented one".into(),
+                            ));
+                        }
+                        if fin {
+                            return Ok((op, payload));
+                        }
+                        fragments = Some((op, payload));
+                    }
                     other => return Err(Error::UnknownOpcode(other)),
                 }
             }
@@ -380,18 +439,47 @@ impl<R: AsyncRead + Unpin + Send, W: AsyncWrite + Unpin + Send> MessageReader<R,
         let half = &mut self.half;
         let writer = &self.writer;
         let read = async move {
+            let mut fragments: Option<(u8, Vec<u8>)> = None;
             loop {
-                let (op, payload) = read_frame(half).await?;
+                let (fin, op, payload) = read_frame_full(half, true).await?;
                 match op {
-                    OP_PING => {
-                        writer.write_message(OP_PONG, &payload).await?;
+                    OP_PING | OP_PONG | OP_CLOSE => {
+                        if !fin || payload.len() > 125 {
+                            return Err(Error::Protocol("illegal control frame".into()));
+                        }
+                        match op {
+                            OP_PING => writer.write_message(OP_PONG, &payload).await?,
+                            OP_PONG => {}
+                            _ => {
+                                let _ = writer.write_message(OP_CLOSE, &[]).await;
+                                return Err(Error::Closed);
+                            }
+                        }
                     }
-                    OP_PONG => {}
-                    OP_CLOSE => {
-                        let _ = writer.write_message(OP_CLOSE, &[]).await;
-                        return Err(Error::Closed);
+                    OP_CONTINUATION => {
+                        let Some((_, buf)) = fragments.as_mut() else {
+                            return Err(Error::Protocol("continuation without a start".into()));
+                        };
+                        if buf.len() + payload.len() > MAX_FRAME {
+                            return Err(Error::MessageTooLarge);
+                        }
+                        buf.extend_from_slice(&payload);
+                        if fin {
+                            let (start_op, buf) = fragments.take().expect("just extended");
+                            return Ok((start_op, buf));
+                        }
                     }
-                    OP_TEXT | OP_BINARY => return Ok((op, payload)),
+                    OP_TEXT | OP_BINARY => {
+                        if fragments.is_some() {
+                            return Err(Error::Protocol(
+                                "new message inside a fragmented one".into(),
+                            ));
+                        }
+                        if fin {
+                            return Ok((op, payload));
+                        }
+                        fragments = Some((op, payload));
+                    }
                     other => return Err(Error::UnknownOpcode(other)),
                 }
             }
@@ -426,10 +514,6 @@ impl<W: AsyncWrite + Unpin + Send> MessageWriter<W> {
         write_frame(&mut *half, op, payload).await
     }
 }
-
-pub mod client;
-
-pub use client::Client;
 
 /// Short-lived, single-use tickets for socket dials.
 ///
@@ -498,32 +582,31 @@ pub fn ticket_of<B>(request: &Request<B>) -> String {
         .split('&')
         .find_map(|pair| pair.strip_prefix("ticket="))
         .map(|value| {
-            let mut out = String::with_capacity(value.len());
+            // Decode on bytes, never by slicing the &str at byte offsets: a
+            // %XX escape next to a multibyte character used to panic on a
+            // non-char-boundary index, from an unauthenticated query string.
             let bytes = value.as_bytes();
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
             let mut at = 0;
             while at < bytes.len() {
-                match bytes[at] {
-                    b'%' if at + 2 < bytes.len() => {
-                        let hex = &value[at + 1..at + 3];
-                        if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                            out.push(byte as char);
-                            at += 3;
-                            continue;
-                        }
-                        out.push('%');
-                        at += 1;
+                if bytes[at] == b'%' && at + 2 < bytes.len() {
+                    let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).unwrap_or("");
+                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                        out.push(byte);
+                        at += 3;
+                        continue;
                     }
-                    b'+' => {
-                        out.push(' ');
-                        at += 1;
-                    }
-                    other => {
-                        out.push(other as char);
-                        at += 1;
-                    }
+                    out.push(b'%');
+                    at += 1;
+                } else if bytes[at] == b'+' {
+                    out.push(b' ');
+                    at += 1;
+                } else {
+                    out.push(bytes[at]);
+                    at += 1;
                 }
             }
-            out
+            String::from_utf8_lossy(&out).into_owned()
         })
         .unwrap_or_default()
 }

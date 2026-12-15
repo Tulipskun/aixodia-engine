@@ -104,8 +104,7 @@ starts a second engine.
 falling back to `~/.aixodia/aixodia.pid` when the engine is not answering; the
 pid is checked against `/proc` first, so a recycled pid is never signalled.
 `start` checks for a published build first and installs it when the engine is
-not yet running, then starts the engine. `logs` reads the engine's local
-`/api/logs` endpoint, or `engine.log` when the engine is not answering.
+not yet running, then starts the engine. `logs` tails the local `engine.log`.
 
 ### Public addresses
 
@@ -224,8 +223,8 @@ It uses the saved URL for normal reconnects. If a Quick Tunnel URL rotates,
 discover the engine again from the app's sign-in flow.
 
 The machine's own state (settings, MCP upstream and device list,
-handover note) lives in `aixodia-local.db` in that same directory: the engine no
-longer reads Workers KV or D1 to boot.
+handover note) lives in `aixodia-local.db` in that same directory, and the
+log tail is read from `engine.log` beside it.
 
 ## File manager
 
@@ -248,14 +247,6 @@ absolute paths on the Linux host. Recursive deletion is explicit; the filesystem
 root itself cannot be deleted or renamed.
 
 ## Runs and terminal
-
-Chat is a run, not a request that dies with the phone. The phone creates one
-with `POST /v1/runs`, receives `id` immediately, and reads numbered events from
-`GET /v1/runs/{id}/events?after=<seq>` (SSE, replay first, live afterwards).
-Closing the app does not stop the worker. `POST /v1/runs/{id}/cancel` stops a
-turn. Tools run without asking for confirmation. Every event is in
-D1 before it can be missed; a restart marks unfinished runs `interrupted` rather
-than pretending a goroutine survived.
 
 Terminals use a dedicated WebSocket at `/terminal`, not the old shared relay
 socket. The phone asks `POST /v1/terminals/ticket` for a single-use, 90-second

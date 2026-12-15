@@ -82,9 +82,18 @@ fn recorded_name(dir: &Path) -> Option<String> {
 /// Records the name for the next start. A failure is reported but not fatal: a
 /// read-only state directory has already been complained about elsewhere.
 fn remember_name(dir: &Path, name: &str) {
-    if let Err(err) = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(dir.join(NAME_FILE), format!("{name}\n")))
-    {
+    // Temp + rename: a concurrent reader must never observe a truncated
+    // (empty) name file, which reads as "no name recorded" and re-derives a
+    // different identity.
+    let temp = dir.join(format!(".{NAME_FILE}.{}", std::process::id()));
+    let result = std::fs::create_dir_all(dir).and_then(|()| {
+        std::fs::write(&temp, format!("{name}\n"))?;
+        std::fs::rename(&temp, dir.join(NAME_FILE))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    if let Err(err) = result {
         tracing::warn!(
             "instance: cannot record the name in {}: {err}",
             dir.join(NAME_FILE).display()

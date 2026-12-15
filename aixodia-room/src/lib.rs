@@ -118,7 +118,11 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !headers.contains_key(aixodia_wsock::VERIFIED_HEADER) {
+    let verified = headers
+        .get(aixodia_wsock::VERIFIED_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1");
+    if !verified {
         return (StatusCode::UNAUTHORIZED, "session required").into_response();
     }
     let takeover = headers.contains_key(TAKEOVER_HEADER);

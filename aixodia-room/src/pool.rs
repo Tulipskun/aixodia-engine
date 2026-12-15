@@ -265,7 +265,13 @@ async fn drive(
                 match msg {
                     Msg::Offer { slot, attempt, sdp } => {
                         let last = state.last.get(&(slot as u8)).copied().unwrap_or(0);
-                        if attempt > last {
+                        // Bounded: an authenticated phone spamming ever-higher
+                        // attempt numbers must not leak peer connections.
+                        const MAX_SLOTS: usize = 32;
+                        if attempt > last
+                            && state.slots.len() < MAX_SLOTS
+                            && state.next_key != u32::MAX
+                        {
                             state.last.insert(slot as u8, attempt);
                             let key = state.next_key;
                             state.next_key += 1;
@@ -384,6 +390,7 @@ async fn dispatch(state: &mut State, event: Event, ws: &WebSocketOut, links: &Ch
             // A punched path carries every channel: the packet's own header
             // says where it belongs.
             let Ok((channel, seq, packet)) = Packet::decode(bytes) else {
+                tracing::debug!("room: dropping an undecodable punched packet");
                 return false;
             };
             let _ = links[channel as usize].try_send(Event::Packet(seq, packet));

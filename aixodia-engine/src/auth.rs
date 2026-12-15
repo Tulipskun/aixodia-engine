@@ -134,9 +134,28 @@ pub fn load_or_create_session_token() -> anyhow::Result<String> {
         return Ok(token);
     }
     let token = generate_session_token()?;
-    store_session_token(&token)
-        .map_err(|err| anyhow::anyhow!("cannot write the session token: {err}"))?;
-    Ok(token)
+    // create_new on the final path: if another process won the first-boot
+    // race, adopt its token instead of diverging in memory.
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = aixodia_state::path(SESSION_TOKEN_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(token.as_bytes())?;
+            Ok(token)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => stored_session_token()
+            .ok_or_else(|| anyhow::anyhow!("session token appeared but is unreadable")),
+        Err(err) => Err(anyhow::anyhow!("cannot write the session token: {err}")),
+    }
 }
 
 /// The shared session token as this machine last stored it, if any.
@@ -150,14 +169,27 @@ pub fn stored_session_token() -> Option<String> {
 pub fn store_session_token(token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
+    // Write a fresh 0600 temp in the same directory and rename it over the
+    // target: the mode then always applies (truncating an existing file kept
+    // its wider mode), and a symlink at the target is replaced, not followed.
     let path = aixodia_state::path(SESSION_TOKEN_FILE);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(token.as_bytes())
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{SESSION_TOKEN_FILE}.{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
 }
 
 fn generate_session_token() -> anyhow::Result<String> {
@@ -203,13 +235,17 @@ pub fn read_owner() -> anyhow::Result<OwnerFile> {
 const VERIFIED_HEADER: &str = "x-aixodia-verified";
 
 fn bearer(headers: &HeaderMap) -> &str {
-    headers
+    let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
-        .trim()
-        .trim_start_matches("Bearer ")
-        .trim()
+        .trim();
+    // One scheme, case-insensitive (RFC 7235): "bearer x" is the same
+    // credential as "Bearer x", and "Bearer Bearer x" is not stripped twice.
+    match auth.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("Bearer ") => auth[7..].trim(),
+        _ => auth,
+    }
 }
 
 /// Paths the guard lets through without a credential.
@@ -222,7 +258,15 @@ fn is_public(path: &str, query: Option<&str>) -> bool {
     if path == "/healthz" {
         return true;
     }
-    matches!(path, "/terminal" | "/api/screen") && query.is_some_and(|q| q.contains("ticket="))
+    // A real `ticket=` pair with a value: the old substring check also let
+    // `?noticket=abc` and `?x=ticket=` skip the owner guard entirely.
+    matches!(path, "/terminal" | "/api/screen")
+        && query.is_some_and(|q| {
+            q.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, value)| key == "ticket" && !value.is_empty())
+            })
+        })
 }
 
 /// Every route behind this answers only the owner.
@@ -275,15 +319,14 @@ fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
     }
     let held_hash = {
         use sha2::Digest as _;
-        auth.session_token.lock().map(|held| {
-            let matches = crate::http::constant_time_eq(held.as_bytes(), presented.as_bytes());
-            (
-                matches,
-                hex(&sha2::Sha256::digest(held.as_bytes()))[..12].to_string(),
-            )
-        })
+        // Recover a poisoned lock: the held token stays usable instead of
+        // every request failing with an empty held hash in the log.
+        let held = auth.session_token.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = crate::http::constant_time_eq(held.as_bytes(), presented.as_bytes());
+        let digest = hex(&sha2::Sha256::digest(held.as_bytes()));
+        (matches, digest[..12].to_string())
     };
-    if let Ok((true, _)) = held_hash {
+    if held_hash.0 {
         return true;
     }
     if !public && auth.is_owner(presented) {
@@ -298,7 +341,7 @@ fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
             "auth: rejected bearer len={} sha256={} held_sha256={}",
             presented.len(),
             &presented_hash[..12],
-            held_hash.map(|(_, hash)| hash).unwrap_or_default(),
+            held_hash.1,
         );
     }
     false
@@ -320,6 +363,11 @@ fn sign_in_page() -> String {
          <h1>Sign in to aixodia</h1><p>This engine is private. Sign in with the account that owns it.</p>",
     );
     if let Some(login) = host::owner_hint() {
+        let login = login
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
         page.push_str(&format!(
             "<p>Sign in as <strong>{login}</strong> in the app that talks to this engine, or \
              open it from the machine that runs it:</p><p><code>aixodia status</code></p>"
@@ -344,6 +392,42 @@ mod tests {
             allowed: allowed.iter().map(|l| l.to_ascii_lowercase()).collect(),
             session_token: Arc::new(std::sync::Mutex::new("test-session-token".to_string())),
         }
+    }
+
+    #[test]
+    fn only_a_real_ticket_pair_opens_the_public_path() {
+        assert!(is_public("/terminal", Some("ticket=abc")));
+        assert!(is_public("/api/screen", Some("x=1&ticket=abc")));
+        assert!(!is_public("/terminal", Some("noticket=abc")));
+        assert!(!is_public("/terminal", Some("x=ticket=")));
+        assert!(!is_public("/terminal", Some("ticket=")));
+        assert!(!is_public("/terminal", None));
+        assert!(!is_public("/api/logs", Some("ticket=abc")));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_stripped_once() {
+        let lower = {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("bearer tok"),
+            );
+            bearer(&h).to_string()
+        };
+        assert_eq!(lower, "tok");
+        let doubled = {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer Bearer tok"),
+            );
+            bearer(&h).to_string()
+        };
+        assert_eq!(
+            doubled, "Bearer tok",
+            "the scheme is stripped once, not repeatedly"
+        );
     }
 
     #[test]

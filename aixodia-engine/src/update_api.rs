@@ -50,13 +50,20 @@ async fn handler() -> Response {
         }
         Ok((true, release)) => {
             // The answer is written first and the install runs behind it: the
-            // swap replaces the process that owns this response.
+            // swap replaces the process that owns this response. Single-flight:
+            // two overlapping taps must not race the same temp file.
             let body = installing(&release.updated_at);
-            tokio::spawn(async {
-                if let Err(err) = selfupdate::apply(release, &selfupdate::target_path()).await {
-                    tracing::warn!(%err, "selfupdate:");
-                }
-            });
+            if claim_install() {
+                tokio::spawn(async {
+                    let result = selfupdate::apply(release, &selfupdate::target_path()).await;
+                    release_install();
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "selfupdate:");
+                    }
+                });
+            } else {
+                tracing::debug!("update: an install is already in flight; not starting another");
+            }
             (StatusCode::OK, Json(body)).into_response()
         }
         Err(err) => {
@@ -64,6 +71,24 @@ async fn handler() -> Response {
             (StatusCode::BAD_GATEWAY, Json(failure(&err.to_string()))).into_response()
         }
     }
+}
+
+/// One install at a time, process-wide.
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn claim_install() -> bool {
+    INSTALLING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+fn release_install() {
+    INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The route.

@@ -12,7 +12,6 @@ members = [
     "aixodia-screen",
     "aixodia-wayland",
     "aixodia-room",
-    "aixodia-mobile",
     "aixodia-selfupdate",
     "aixodia-engine",
 ]

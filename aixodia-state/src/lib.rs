@@ -1,8 +1,8 @@
 //! Where one engine keeps the state it must not share with another.
 //!
 //! A host can run several engines side by side — one per phone, one per
-//! project — and each of them owns a pid, a log database, a self-update state,
-//! terminal sockets and the cache of what Workers KV told it. All of that lives
+//! project — and each of them owns a pid, a log file, a self-update state and
+//! terminal sockets. All of that lives
 //! under one directory, and pointing each engine at its own directory is the
 //! whole of the isolation: the binary behaves the same either way.
 //!
@@ -33,7 +33,19 @@ pub fn state_dir() -> PathBuf {
 }
 
 /// `name` inside this engine's state directory.
+///
+/// A name carrying `..` or an absolute component is refused by falling back to
+/// the state directory itself rather than escaping it: this is a public API
+/// and every caller passes a literal, so an escaping name is a bug, not input.
 pub fn path(name: &str) -> PathBuf {
+    let candidate = std::path::Path::new(name);
+    let escapes = candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if escapes {
+        return state_dir();
+    }
     state_dir().join(name)
 }
 

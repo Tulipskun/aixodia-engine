@@ -169,6 +169,26 @@ impl PixelFormat {
         if bytes.len() < 16 {
             return None;
         }
+        // Validate before anything packs with these numbers: shifts are
+        // viewer-controlled bytes, and a shift >= 32 panicked in pack()
+        // (process-fatal under panic=abort) while a bits-per-pixel outside
+        // {8, 16, 32} made the copy-out arithmetic index empty buffers.
+        let bpp = bytes[0] as u32;
+        let fits = |max: u16, shift: u8| {
+            max > 0
+                && (shift as u32) < bpp
+                && (shift as u32) + (32 - (max as u32).leading_zeros()) <= bpp
+        };
+        let red = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let green = u16::from_be_bytes([bytes[6], bytes[7]]);
+        let blue = u16::from_be_bytes([bytes[8], bytes[9]]);
+        if !matches!(bpp, 8 | 16 | 32)
+            || !fits(red, bytes[10])
+            || !fits(green, bytes[11])
+            || !fits(blue, bytes[12])
+        {
+            return None;
+        }
         Some(PixelFormat {
             bits_per_pixel: bytes[0],
             depth: bytes[1],
@@ -202,9 +222,15 @@ impl PixelFormat {
 
     /// Packs one RGB colour into this format's bits.
     fn pack(self, red: u8, green: u8, blue: u8) -> u32 {
-        let red = ((red as u32 * self.red_max as u32) / 255) << self.red_shift;
-        let green = ((green as u32 * self.green_max as u32) / 255) << self.green_shift;
-        let blue = ((blue as u32 * self.blue_max as u32) / 255) << self.blue_shift;
+        // Belt and braces behind from_wire's validation: a program-built
+        // format with a wild shift packs to 0 instead of panicking.
+        let shift = |value: u32, by: u8| value.checked_shl(by as u32).unwrap_or(0);
+        let red = shift((red as u32 * self.red_max as u32) / 255, self.red_shift);
+        let green = shift(
+            (green as u32 * self.green_max as u32) / 255,
+            self.green_shift,
+        );
+        let blue = shift((blue as u32 * self.blue_max as u32) / 255, self.blue_shift);
         red | green | blue
     }
 }
@@ -227,10 +253,18 @@ pub fn extract(
     let (x, y, width, height) = region;
     let stride = frame_width as usize * 4;
     let bytes = format.bytes_per_pixel();
+    if bytes == 0 {
+        return Vec::new();
+    }
     let mut out = vec![0u8; width as usize * height as usize * bytes];
     for row in 0..height as usize {
         for column in 0..width as usize {
             let source = (y as usize + row) * stride + (x as usize + column) * 4;
+            if source + 3 >= frame.len() {
+                // A frame shorter than its stated geometry (resize race):
+                // skip the pixel instead of indexing past the buffer.
+                continue;
+            }
             let pixel = if format.is_native() {
                 // Blue, green, red, pad — which is what a little-endian machine
                 // means by a 32-bit pixel with red in the top byte.
@@ -374,6 +408,32 @@ mod tests {
         let mut sixteen = PixelFormat::NATIVE;
         sixteen.bits_per_pixel = 16;
         assert!(!is_native(&sixteen));
+    }
+
+    #[test]
+    fn a_pixel_format_with_wild_shifts_is_refused() {
+        let mut bytes = PixelFormat::NATIVE.to_wire();
+        bytes[10] = 255;
+        assert_eq!(
+            PixelFormat::from_wire(&bytes),
+            None,
+            "shift 255 must not reach pack()"
+        );
+        let mut bytes = PixelFormat::NATIVE.to_wire();
+        bytes[0] = 7;
+        assert_eq!(
+            PixelFormat::from_wire(&bytes),
+            None,
+            "7 bpp has no byte copy-out"
+        );
+        let mut bytes = PixelFormat::NATIVE.to_wire();
+        bytes[5] = 0;
+        bytes[4] = 0;
+        assert_eq!(
+            PixelFormat::from_wire(&bytes),
+            None,
+            "a zero channel max is not a format"
+        );
     }
 
     #[test]

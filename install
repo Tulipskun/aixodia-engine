@@ -40,6 +40,14 @@ PREFIX=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ;;
+    -h|--help)
+      printf 'usage: install [PREFIX]\n\nInstalls the aixodia binary into PREFIX (default: /usr/local/bin as root,\n~/.local/bin otherwise) and starts the engine.\n'
+      exit 0
+      ;;
+    -*)
+      printf 'install: unknown option %s\n' "$1" >&2
+      exit 1
+      ;;
     *) [ -z "$PREFIX" ] && PREFIX="$1" ;;
   esac
   shift
@@ -48,6 +56,9 @@ if [ -z "$PREFIX" ]; then
   if [ "$(id -u)" -eq 0 ]; then
     PREFIX="/usr/local/bin"
   else
+    # Without HOME there is no per-user prefix to derive and every rc path
+    # below breaks mid-install (after the binary is down). Say so first.
+    [ -n "${HOME:-}" ] || die "HOME is not set; install to an explicit prefix: install /usr/local/bin (needs root)"
     PREFIX="$HOME/.local/bin"
   fi
 fi
@@ -55,12 +66,21 @@ fi
 log() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
+# first_field — first whitespace-separated field of stdin's first line.
+# Pure shell: a minimal host may have neither awk nor grep, and hash
+# verification must not be the thing that silently stops working there.
+first_field() {
+  local line=""
+  IFS= read -r line || true
+  printf '%s' "${line%%[[:space:]]*}"
+}
+
 # sha256_of <file> — the hex digest, or nothing when no hasher is about.
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    sha256sum "$1" | first_field
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    shasum -a 256 "$1" | first_field
   else
     return 1
   fi
@@ -99,9 +119,18 @@ ensure_on_path() {
     { : >>"$f"; } 2>/dev/null || continue
     contents=""
     [ -r "$f" ] && contents="$(<"$f")"
-    case "$contents" in
-      *"$line"*) continue ;;
-    esac
+    # An uncommented exact copy counts; a commented-out one must not. (Pure
+    # shell loop: a minimal host is missing grep, which is why this is here.)
+    present=0
+    while IFS= read -r existing; do
+      case "$existing" in
+        \#* | [[:space:]]\#*) continue ;;
+      esac
+      [ "$existing" = "$line" ] && present=1 && break
+    done <<EOF_PATHS
+$contents
+EOF_PATHS
+    [ "$present" = 1 ] && continue
     if printf '\n# aixodia: the launcher and the engine install here\n%s\n' "$line" >>"$f"; then
       added=1
     else
@@ -236,7 +265,13 @@ fetch() {
 
 # engine_can_load <binary> — false when a shared library it needs is missing.
 engine_can_load() {
-  ! ldd "$1" 2>/dev/null | grep -q "not found"
+  if command -v ldd >/dev/null 2>&1; then
+    ! ldd "$1" 2>/dev/null | grep -q "not found"
+  else
+    # No ldd to ask: the loader itself is the oracle. --help exits before
+    # doing anything, but only after every shared library resolved.
+    "$1" --help >/dev/null 2>&1
+  fi
 }
 
 # engine_reason <binary> — why this binary does not load here, in one line.
@@ -277,7 +312,7 @@ glibc_host() {
 log "Install target: $PREFIX"
 skip_engine_download=0
 if [ -f "$PREFIX/aixodia" ]; then
-  remote_hash="$(curl -fsSL --retry 2 "$ENGINE_URL.sha256" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
+  remote_hash="$(curl -fsSL --retry 2 "$ENGINE_URL.sha256" 2>/dev/null | first_field || true)"
   local_hash="$(sha256_of "$PREFIX/aixodia" || true)"
   if [ -n "$remote_hash" ] && [ "$remote_hash" = "$local_hash" ]; then
     log "aixodia up to date skipping"
@@ -287,6 +322,20 @@ fi
 
 if [ "$skip_engine_download" = 0 ]; then
   fetch "$ENGINE_URL" "$PREFIX/aixodia"
+  # Verify what landed against the release's published digest before it is
+  # ever executed: a fresh install previously skipped this check entirely
+  # (the hash only gated re-downloads), so a swapped asset or mirror would
+  # install and immediately run unverified code.
+  published_hash="$(curl -fsSL --retry 2 "$ENGINE_URL.sha256" 2>/dev/null | first_field || true)"
+  downloaded_hash="$(sha256_of "$PREFIX/aixodia" || true)"
+  if [ -z "$published_hash" ] || [ -z "$downloaded_hash" ]; then
+    rm -f "$PREFIX/aixodia"
+    die "could not verify the downloaded binary (missing sha256 sidecar or hasher); refusing to install unverified code"
+  fi
+  if [ "$published_hash" != "$downloaded_hash" ]; then
+    rm -f "$PREFIX/aixodia"
+    die "downloaded binary failed its sha256 check (want $published_hash, got $downloaded_hash); refusing to install it"
+  fi
 fi
 # The pane asks the host for nothing — it is a compositor the engine owns — so
 # the only thing that can stop this binary loading is the C library it was built

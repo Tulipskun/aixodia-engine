@@ -70,6 +70,11 @@ const CHUNK_MAX: usize = 1200;
 const FRAG_EXPIRY: Duration = Duration::from_secs(5);
 
 /// Key for the UDP sealing, derived from the shared session token.
+///
+/// Deliberately one unsalted SHA-256: the token itself is 256 bits from
+/// /dev/urandom (see the engine's token generation), so the derived key has
+/// full entropy, and the phone app implements this exact derivation — a KDF
+/// swap is a coordinated app+engine change, not a drive-by.
 pub(crate) fn derive_key(session_token: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(session_token.as_bytes());
@@ -83,11 +88,13 @@ pub(crate) fn derive_key(session_token: &str) -> [u8; 32] {
 struct ReplayWindow {
     max: u64,
     seen: u64,
+    started: bool,
 }
 
 impl ReplayWindow {
     fn accept(&mut self, counter: u64) -> bool {
-        if self.max == 0 {
+        if !self.started {
+            self.started = true;
             self.max = counter;
             self.seen = 1;
             return true;
@@ -133,7 +140,16 @@ impl Reassembler {
         payload: Vec<u8>,
         now: Instant,
     ) -> Option<Vec<u8>> {
-        if count == 0 || index >= count {
+        // Bounded memory: at most 64 partials, 64 chunks and 64 KiB each,
+        // whatever the (authenticated but least-trusted) peer claims. A
+        // fragment count is a request for memory, not a fact.
+        const MAX_PARTIALS: usize = 64;
+        const MAX_CHUNKS: u16 = 64;
+        const MAX_ASSEMBLED: usize = 64 * 1024;
+        if count == 0 || count > MAX_CHUNKS || index >= count {
+            return None;
+        }
+        if !self.partials.contains_key(&id) && self.partials.len() >= MAX_PARTIALS {
             return None;
         }
         let entry = self.partials.entry(id).or_insert_with(|| FragBuf {
@@ -146,8 +162,14 @@ impl Reassembler {
             self.partials.remove(&id);
             return None;
         }
-        entry.expires = now + FRAG_EXPIRY;
+        // Expiry is set at creation and only refreshed by a *new* chunk, so
+        // a slow trickle of duplicates cannot keep a partial alive forever.
         if !entry.chunks.contains_key(&index) {
+            if entry.received_bytes + payload.len() > MAX_ASSEMBLED {
+                self.partials.remove(&id);
+                return None;
+            }
+            entry.expires = now + FRAG_EXPIRY;
             entry.received_bytes += payload.len();
             entry.chunks.insert(index, payload);
         }
@@ -175,11 +197,12 @@ pub struct DirectUdp {
     last_rx: Arc<Mutex<Option<Instant>>>,
     send_counter: Arc<AtomicU64>,
     frag_seq: Arc<AtomicU32>,
-    recv_window: Arc<Mutex<Option<(SocketAddr, ReplayWindow)>>>,
+    recv_window: Arc<Mutex<Option<ReplayWindow>>>,
     reassembler: Arc<Mutex<Reassembler>>,
     /// Bumped by clear_peer() on each new session; prime tasks capture
     /// it and exit when the session that reported their endpoint ends.
     prime_gen: Arc<AtomicU64>,
+    priming: Arc<Mutex<Option<(SocketAddr, u64)>>>,
 }
 
 impl DirectUdp {
@@ -236,6 +259,7 @@ impl DirectUdp {
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
             prime_gen: Arc::new(AtomicU64::new(0)),
+            priming: Arc::new(Mutex::new(None)),
         };
         tracing::info!(%public, "room udp: direct endpoint published");
         Some((direct, public))
@@ -348,19 +372,18 @@ impl DirectUdp {
         ))
     }
 
-    /// Replay check for one authenticated datagram from `src`.
-    /// A new source address starts a fresh window (roaming/reconnect);
-    /// a returning address must present counters the window accepts.
-    fn accept_fresh(&self, src: SocketAddr, counter: u64) -> bool {
+    /// Replay check for one authenticated datagram.
+    ///
+    /// The window is intentionally NOT reset when the source address changes:
+    /// resetting let a captured datagram replayed from a new IP count as
+    /// fresh, and `learn()` then repointed the peer at the replayer. Roaming
+    /// still works because counters keep advancing.
+    fn accept_fresh(&self, counter: u64) -> bool {
         let Ok(mut slot) = self.recv_window.lock() else {
             return false;
         };
-        let reset = slot.as_ref().is_none_or(|(addr, _)| *addr != src);
-        if reset {
-            *slot = Some((src, ReplayWindow::default()));
-        }
-        let (_, window) = slot.as_mut().expect("just set");
-        window.accept(counter)
+        slot.get_or_insert_with(ReplayWindow::default)
+            .accept(counter)
     }
 
     fn reassemble(
@@ -394,7 +417,12 @@ impl DirectUdp {
                 };
                 let (n, src) = match received {
                     Ok(pair) => pair,
-                    Err(_) => continue,
+                    Err(err) => {
+                        // A persistently failing socket must not spin the loop.
+                        tracing::debug!(%err, "room udp: recv error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 let Some((kind, counter, frag_id, frag_index, frag_count, payload)) =
                     self.open(&buf[..n])
@@ -402,7 +430,7 @@ impl DirectUdp {
                     tracing::debug!(%src, len = n, "room udp: undecryptable datagram dropped");
                     continue;
                 };
-                if !self.accept_fresh(src, counter) {
+                if !self.accept_fresh(counter) {
                     tracing::debug!(%src, counter, "room udp: replay dropped");
                     continue;
                 }
@@ -486,10 +514,26 @@ impl DirectUdp {
     pub(crate) fn prime(&self, peer: SocketAddr) {
         let direct = self.clone();
         let gen = self.prime_gen.load(Ordering::Relaxed);
+        // One spray loop per (session, peer): repeated UdpPeer reports used
+        // to stack up immortal loops, each spraying every 250ms.
+        {
+            let Ok(mut slot) = self.priming.lock() else {
+                return;
+            };
+            if *slot == Some((peer, gen)) {
+                return;
+            }
+            *slot = Some((peer, gen));
+        }
         tokio::spawn(async move {
             let mut sent = 0u32;
             loop {
                 if direct.is_proved() || direct.prime_gen.load(Ordering::Relaxed) != gen {
+                    let _ = direct.priming.lock().map(|mut slot| {
+                        if *slot == Some((peer, gen)) {
+                            *slot = None;
+                        }
+                    });
                     break;
                 }
                 for target in neighbourhood(peer, PRIME_RADIUS) {
@@ -561,11 +605,26 @@ async fn discover_public(socket: &UdpSocket) -> Option<SocketAddr> {
         .await
         .ok()?;
     let mut buf = [0u8; 1024];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    parse_xor_mapped(&buf[..n])
+    // Only our own transaction's response counts: the first datagram from
+    // any sender used to be accepted as the published endpoint.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let (n, _) = tokio::time::timeout(remaining, socket.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        let message = &buf[..n];
+        let ours = message.len() >= 20
+            && u16::from_be_bytes([message[0], message[1]]) == 0x0101
+            && message[8..20] == txn;
+        if ours {
+            return parse_xor_mapped(message);
+        }
+    }
 }
 
 fn parse_xor_mapped(message: &[u8]) -> Option<SocketAddr> {
@@ -594,6 +653,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_window_rejects_a_replayed_counter_zero() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(0), "the first counter, even zero, is fresh");
+        assert!(!window.accept(0), "the same counter again is a replay");
+        assert!(window.accept(1));
+    }
+
+    #[test]
+    fn the_reassembler_bounds_its_memory() {
+        let mut reassembler = Reassembler::default();
+        let now = Instant::now();
+        // An absurd fragment count is refused outright.
+        assert!(reassembler.push(1, 0, 1000, vec![0u8; 8], now).is_none());
+        assert!(reassembler.partials.is_empty());
+        // More partials than the cap: the 65th new id is refused.
+        for id in 0..64u32 {
+            assert!(reassembler.push(id, 0, 2, vec![0u8; 4], now).is_none());
+        }
+        assert_eq!(reassembler.partials.len(), 64);
+        assert!(reassembler.push(999, 0, 2, vec![0u8; 4], now).is_none());
+        assert_eq!(reassembler.partials.len(), 64, "no 65th partial is kept");
+    }
+
+    #[test]
     fn derive_key_is_stable_and_token_bound() {
         let a = derive_key("00".repeat(32).as_str());
         let b = derive_key("00".repeat(32).as_str());
@@ -615,6 +698,7 @@ mod tests {
             recv_window: Arc::new(Mutex::new(None)),
             reassembler: Arc::new(Mutex::new(Reassembler::default())),
             prime_gen: Arc::new(AtomicU64::new(0)),
+            priming: Arc::new(Mutex::new(None)),
         };
         // Build a datagram the way seal_send does, then open it back.
         let payload = b"hello-room";

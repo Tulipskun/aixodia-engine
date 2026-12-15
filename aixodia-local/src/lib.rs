@@ -1,15 +1,12 @@
 //! The engine's own state, on the machine that runs it.
 //!
-//! The engine used to keep its configuration in Workers KV and its settings in
-//! D1, both reached over the internet with a Cloudflare token. That made a
-//! Cloudflare account a prerequisite for a machine to run at all. This crate is
-//! the replacement: one SQLite file under the engine's state directory, holding
-//! the same two shapes the rest of the code already asks for — a key/value
-//! configuration store and a `system_state` store.
+//! The engine's local state: one SQLite file under its state directory,
+//! holding the two shapes the rest of the code asks for — a key/value
+//! configuration store and a `system_state` store. Nothing here needs an
+//! account or a network.
 //!
 //! Nothing here talks to the network. The file is created on first use, and a
-//! second engine pointed at another state directory gets its own file, exactly
-//! as the old KV namespaces were per deployment.
+//! second engine pointed at another state directory gets its own file.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -56,12 +53,11 @@ impl Store {
         self.conn.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    /// Reads one configuration value.
-    pub fn get(&self, key: &str) -> Result<Option<String>> {
+    /// One value out of `table` (`config` or `system_state`, both literals).
+    fn read_from(&self, table: &str, key: &str) -> Result<Option<String>> {
         let conn = self.lock();
-        let mut statement = conn
-            .prepare("SELECT value FROM config WHERE key = ?1")
-            .map_err(sql_error)?;
+        let sql = format!("SELECT value FROM {table} WHERE key = ?1");
+        let mut statement = conn.prepare(&sql).map_err(sql_error)?;
         let mut rows = statement.query([key]).map_err(sql_error)?;
         match rows.next().map_err(sql_error)? {
             Some(row) => Ok(Some(row.get::<_, String>(0).map_err(sql_error)?)),
@@ -69,16 +65,34 @@ impl Store {
         }
     }
 
+    /// One value into `table`, replacing any earlier one. `system_state`
+    /// carries an `updated_at` the config table does not.
+    fn write_to(&self, table: &str, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock();
+        let sql = if table == "system_state" {
+            format!(
+                "INSERT INTO {table} (key, value, updated_at) VALUES (?1, ?2, unixepoch()) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+            )
+        } else {
+            format!(
+                "INSERT INTO {table} (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+        };
+        conn.execute(&sql, rusqlite::params![key, value])
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
+    /// Reads one configuration value.
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        self.read_from("config", key)
+    }
+
     /// Writes one configuration value, replacing any earlier one.
     pub fn put(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO config (key, value) VALUES (?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, value],
-        )
-        .map_err(sql_error)?;
-        Ok(())
+        self.write_to("config", key, value)
     }
 
     /// Removes one configuration value. A missing key is a success.
@@ -91,27 +105,12 @@ impl Store {
 
     /// Reads one `system_state` value.
     pub fn get_state(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.lock();
-        let mut statement = conn
-            .prepare("SELECT value FROM system_state WHERE key = ?1")
-            .map_err(sql_error)?;
-        let mut rows = statement.query([key]).map_err(sql_error)?;
-        match rows.next().map_err(sql_error)? {
-            Some(row) => Ok(Some(row.get::<_, String>(0).map_err(sql_error)?)),
-            None => Ok(None),
-        }
+        self.read_from("system_state", key)
     }
 
     /// Writes one `system_state` value, replacing any earlier one.
     pub fn put_state(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO system_state (key, value, updated_at) VALUES (?1, ?2, unixepoch()) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            rusqlite::params![key, value],
-        )
-        .map_err(sql_error)?;
-        Ok(())
+        self.write_to("system_state", key, value)
     }
 
     /// The path of this engine's store, for a log line that names it.

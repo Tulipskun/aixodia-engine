@@ -345,13 +345,15 @@ impl Dialog {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
+                .create_new(true)
                 .open(&path)?;
             std::fs::remove_file(&path)?;
             file.into_raw_fd()
         };
         if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
         }
         let ptr = unsafe {
             libc::mmap(
@@ -364,7 +366,9 @@ impl Dialog {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
         }
         self.pool_fd = fd;
         self.pixels = ptr.cast::<u8>();
@@ -450,6 +454,9 @@ impl Dialog {
 
     fn run(&mut self, runtime_dir: &Path) -> bool {
         if let Err(err) = self.open_window().and_then(|()| self.make_buffer()) {
+            // A half-open window (opened, buffer failed) is closed again
+            // instead of leaking its objects and pool fd into a retry.
+            self.close();
             tracing::warn!("desktop: the install prompt could not open: {err}");
             return false;
         }

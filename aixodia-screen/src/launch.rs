@@ -202,8 +202,12 @@ fn session_bus() -> Option<String> {
     static BUS: OnceLock<Option<String>> = OnceLock::new();
     BUS.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("aixodia-bus-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
+        // 0700 like the browser profiles: a predictable /tmp dir with default
+        // perms let any local user pre-create the bus socket path.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).ok();
+        let _ = std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let socket = dir.join("bus");
+        let _ = std::fs::remove_file(&socket);
         let address = format!("unix:path={}", socket.display());
         // Not `--fork`: a daemon that detaches leaves this engine unable to say
         // whether it is alive, and `--print-address` through a pipe from a

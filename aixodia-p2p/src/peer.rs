@@ -71,8 +71,8 @@ pub struct Message {
 }
 
 struct Handler {
-    candidates: mpsc::UnboundedSender<RTCIceCandidateInit>,
-    channels: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
+    candidates: mpsc::Sender<RTCIceCandidateInit>,
+    channels: mpsc::Sender<Arc<dyn DataChannel>>,
     disconnected: watch::Sender<bool>,
     conn_state: watch::Sender<RTCPeerConnectionState>,
 }
@@ -82,7 +82,11 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         match event.candidate.to_json() {
             Ok(candidate) => {
-                let _ = self.candidates.send(candidate);
+                // Bounded queue: a flooding peer grows memory until the
+                // consumer drains, which unbounded channels allowed forever.
+                if let Err(err) = self.candidates.try_send(candidate) {
+                    warn!("p2p: candidate dropped ({err})");
+                }
             }
             Err(err) => warn!("p2p: cannot serialize ICE candidate: {err}"),
         }
@@ -105,7 +109,9 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
-        let _ = self.channels.send(data_channel);
+        if let Err(err) = self.channels.try_send(data_channel) {
+            warn!("p2p: data channel announcement dropped ({err})");
+        }
     }
 }
 
@@ -121,8 +127,9 @@ where
     C: PeerConnection,
 {
     connection: C,
-    candidate_rx: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
-    channel_rx: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
+    candidate_rx: mpsc::Receiver<RTCIceCandidateInit>,
+    channel_rx: mpsc::Receiver<Arc<dyn DataChannel>>,
+    streams_taken: bool,
     disconnected: watch::Receiver<bool>,
     conn_state: watch::Receiver<RTCPeerConnectionState>,
 }
@@ -182,12 +189,16 @@ where
     pub fn take_event_streams(
         &mut self,
     ) -> (
-        mpsc::UnboundedReceiver<RTCIceCandidateInit>,
-        mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
+        mpsc::Receiver<RTCIceCandidateInit>,
+        mpsc::Receiver<Arc<dyn DataChannel>>,
     ) {
+        if self.streams_taken {
+            warn!("p2p: take_event_streams called twice; the first pair owns the events");
+        }
+        self.streams_taken = true;
         (
-            std::mem::replace(&mut self.candidate_rx, mpsc::unbounded_channel().1),
-            std::mem::replace(&mut self.channel_rx, mpsc::unbounded_channel().1),
+            std::mem::replace(&mut self.candidate_rx, mpsc::channel(1).1),
+            std::mem::replace(&mut self.channel_rx, mpsc::channel(1).1),
         )
     }
 
@@ -242,12 +253,22 @@ pub async fn answer(servers: Vec<IceServer>) -> anyhow::Result<Peer<impl PeerCon
     build(servers, &[]).await
 }
 
+/// Listen addresses for ICE: IPv6 too when the host can bind it (a dual-stack
+/// phone lost its v6 path entirely when only 0.0.0.0 was offered).
+fn udp_addrs() -> Vec<String> {
+    let mut addrs = vec!["0.0.0.0:0".to_string()];
+    if std::net::UdpSocket::bind("[::]:0").is_ok() {
+        addrs.push("[::]:0".to_string());
+    }
+    addrs
+}
+
 async fn build(
     servers: Vec<IceServer>,
     labels: &[&str],
 ) -> anyhow::Result<Peer<impl PeerConnection>> {
-    let (candidate_tx, candidate_rx) = mpsc::unbounded_channel();
-    let (channel_tx, channel_rx) = mpsc::unbounded_channel();
+    let (candidate_tx, candidate_rx) = mpsc::channel(256);
+    let (channel_tx, channel_rx) = mpsc::channel(16);
     let (disconnected_tx, disconnected) = watch::channel(false);
     let (conn_state_tx, conn_state) = watch::channel(RTCPeerConnectionState::New);
     let config = RTCConfigurationBuilder::default()
@@ -273,7 +294,7 @@ async fn build(
             conn_state: conn_state_tx,
         }))
         .with_data_channel_send_buffer_limit(1024 * 1024)
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .with_udp_addrs(udp_addrs())
         .build()
         .await?;
     for label in labels {
@@ -282,12 +303,15 @@ async fn build(
             ..Default::default()
         };
         let dc = connection.create_data_channel(label, Some(init)).await?;
-        let _ = channel_tx.send(dc);
+        if let Err(err) = channel_tx.try_send(dc) {
+            warn!("p2p: created data channel announcement dropped ({err})");
+        }
     }
     Ok(Peer {
         connection,
         candidate_rx,
         channel_rx,
+        streams_taken: false,
         disconnected,
         conn_state,
     })

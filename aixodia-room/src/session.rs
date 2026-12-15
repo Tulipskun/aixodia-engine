@@ -149,11 +149,17 @@ async fn read(source: &mut SplitStream<WebSocket>, pool: &Pool, channels: &Chann
         let (channel, event) = match message? {
             Message::Close(_) => break,
             Message::Binary(bytes) => {
-                let (channel, seq, packet) = Packet::decode(bytes.into())?;
+                let Ok((channel, seq, packet)) = Packet::decode(bytes.into()) else {
+                    tracing::debug!("room: dropping an undecodable packet");
+                    continue;
+                };
                 (channel, Event::Packet(seq, packet))
             }
             Message::Text(text) => {
-                let msg: Control = serde_json::from_str(&text)?;
+                let Ok(msg) = serde_json::from_str::<Control>(&text) else {
+                    tracing::debug!("room: dropping an unparsable control frame");
+                    continue;
+                };
                 // Dialing belongs to the transport pool, not to a channel:
                 // an offer, a candidate or a hang-up is about a path that
                 // carries every channel at once.
@@ -165,7 +171,8 @@ async fn read(source: &mut SplitStream<WebSocket>, pool: &Pool, channels: &Chann
                     continue;
                 }
                 let Some(channel) = msg.client_channel() else {
-                    bail!("unexpected room control");
+                    tracing::debug!(?msg, "room: ignoring a control with no channel");
+                    continue;
                 };
                 (channel, Event::Control(msg))
             }

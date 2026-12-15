@@ -1,10 +1,7 @@
 //! This engine's own name, and the path it answers under.
 //!
-//! Each engine used to claim a row in a shared `engines` table in D1, so that
-//! several machines could sit behind one gateway host and be told apart by a
-//! path segment. That table was the deployment's, not the machine's, and the
-//! engine no longer has a deployment to claim a row in. What remains is the
-//! name itself, and the rewrite that lets a client address this engine by it.
+//! An engine's name is its own: recorded on this machine, and the rewrite
+//! below is what lets a client address this engine by that name.
 
 /// The path a request carries once this engine's own name is taken off it.
 ///
