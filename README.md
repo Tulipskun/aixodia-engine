@@ -44,12 +44,21 @@ mounted filesystems are available subject to Linux permissions.
 ## Install / update
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install | bash
+curl -fsSL https://aixodia.pages.dev/install | bash
 ```
 
 Installs to `/usr/local/bin`: `aixodia-engine` and `aixodia`. Linux x86_64 and
 arm64. `cloudflared` is also fetched when absent: the LAN engine does not need
 it, but `aixodia gateway` uses it for quick and named tunnels.
+
+The script itself lives in this repo as `install`, and the Pages URL above is
+a published copy of it (the `pages-install` workflow deploys it on every push
+to `main` that changes the file). The GitHub raw URL works as a fallback and
+always serves the tip of `main`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tulipskun/aixodia-engine/main/install | bash
+```
 
 Updating replaces the published binary without stopping or restarting the
 running engine. The engine swaps its executable image in place with `execve`,
