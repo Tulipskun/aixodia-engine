@@ -7,58 +7,37 @@
 //! answer is the same one every time: is the caller the person who owns this
 //! machine?
 //!
-//! Two credentials can answer yes.
+//! One credential answers yes: the shared session token, presented directly
+//! as a bearer. One token serves every engine this account owns: an engine
+//! keeps it in its state directory, publishes it in the rendezvous
+//! announcement beside its address, and adopts the announced value whenever
+//! another engine published one first. The phone reads it from that
+//! announcement and presents it here — it never sends its GitHub token to an
+//! engine, so a token that expires eight hours after issue (as GitHub App
+//! user tokens do) can no longer lock the phone out of its own machines.
 //!
-//! * A pairing link. `aixodia start` mints a short-lived single-use code into
-//!   the engine's state directory and prints the link that carries it for a
-//!   browser to open.
-//!   The exchange endpoint spends the code and hands back a signed session
-//!   cookie.
-//! * That session cookie, on every request after.
-//! * The shared session token, presented directly as a bearer. One token
-//!   serves every engine this account owns: an engine keeps it in its
-//!   state directory, publishes it in the rendezvous announcement beside
-//!   its address, and adopts the announced value whenever another engine
-//!   published one first. The phone reads it from that announcement and
-//!   presents it here — it never sends its GitHub token to an engine, so
-//!   a token that expires eight hours after issue (as GitHub App user
-//!   tokens do) can no longer lock the phone out of its own machines.
+//! On the machine's own network the owner's bare login, presented as a
+//! bearer by the CLI, also answers yes. It is compared as a login rather
+//! than verified as a token, so nothing has to call GitHub to answer — and
+//! for that same reason it is refused while a tunnel exposes the engine,
+//! where the login is public knowledge rather than a secret.
 //!
-//! Both are checked here rather than in a router layer so that nothing is
-//! reachable before the owner is known, and `/healthz` stays public because the
-//! launcher itself asks it to decide whether the engine is up.
+//! The check lives here rather than in a router layer so that nothing is
+//! reachable before the owner is known, and `/healthz` stays public because
+//! the launcher itself asks it to decide whether the engine is up.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use axum::Json;
-use axum::Router;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::host;
-
-/// The cookie a browser holds once it has exchanged a pairing code.
-pub const SESSION_COOKIE: &str = "aixodia_session";
-
-/// How long a browser session earned through a pairing link lasts. This is the
-/// engine's own credential, not a third-party session: the owner is on the same
-/// LAN, and asking them to pair again every few minutes would make the link the
-/// only thing they ever use.
-pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-/// The path a browser is sent to before it is given the dashboard.
-pub const PAIR_PATH: &str = "/auth/connect";
-
-/// The file `aixodia start` writes its code and expiry into.
-pub const PAIR_FILE: &str = "pair.code";
 
 /// The owner's GitHub login and the extra logins allowed beside it, as the
 /// launcher recorded them.
@@ -97,9 +76,6 @@ pub struct Auth {
     /// See [`OwnerFile`]. Empty means nobody may sign in, which is what a
     /// state directory with no owner file means: the launcher has not run.
     allowed: Vec<String>,
-    /// The secret that signs the session cookie. Kept beside the owner file,
-    /// created on first use so a restarted engine does not sign everyone out.
-    secret: Vec<u8>,
     /// The shared session token, in a slot the rendezvous publish can
     /// update when it adopts the announced value from another engine.
     session_token: Arc<std::sync::Mutex<String>>,
@@ -119,7 +95,6 @@ impl Auth {
         }
         Ok(Auth {
             allowed,
-            secret: host::session_secret()?,
             session_token: session_token_slot()?,
         })
     }
@@ -135,72 +110,10 @@ impl Auth {
         &self.allowed
     }
 
-    /// Signs a value so a cookie cannot be altered by whoever holds it.
-    fn sign(&self, value: &str) -> String {
-        use hmac::Mac as _;
-        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.secret)
-            .expect("hmac accepts any key length");
-        mac.update(value.as_bytes());
-        hex(&mac.finalize().into_bytes())
-    }
-
-    /// The cookie value for `login` that expires `expires` unix seconds.
-    pub fn session_cookie(&self, login: &str, expires: i64) -> String {
-        let payload = format!("{login}.{expires}");
-        format!("{payload}.{}", self.sign(&payload))
-    }
-
-    /// The login a cookie vouches for, or none when the cookie is forged,
-    /// expired or not the owner.
-    pub fn session_login(&self, cookie: &str) -> Option<String> {
-        let (rest, signature) = cookie.rsplit_once('.')?;
-        if !crate::http::constant_time_eq(self.sign(rest).as_bytes(), signature.as_bytes()) {
-            return None;
-        }
-        let (login, expires) = rest.rsplit_once('.')?;
-        let expires: i64 = expires.parse().ok()?;
-        if expires <= crate::tunnel::now_unix() {
-            return None;
-        }
-        let login = login.to_ascii_lowercase();
-        self.allowed
-            .iter()
-            .any(|allowed| allowed == &login)
-            .then_some(login)
-    }
-
     /// Whether `login` is one of the logins allowed in.
     pub fn is_owner(&self, login: &str) -> bool {
         let login = login.trim_start_matches('@').to_ascii_lowercase();
         self.allowed.iter().any(|allowed| allowed == &login)
-    }
-
-    /// Spends a pairing code, answering whether it was live.
-    ///
-    /// The code lives in a file the launcher wrote, not in this process's
-    /// memory: `aixodia start` and the engine are two processes, and the code
-    /// has to survive both of them. A live code is removed as it is spent, so
-    /// a link works once even if two browsers race for it.
-    pub fn spend_code(&self, code: &str) -> bool {
-        let path = pair_file();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return false;
-        };
-        let mut lines = raw.lines();
-        let Some(held) = lines.next().map(str::trim) else {
-            return false;
-        };
-        let expires = lines
-            .next()
-            .map(str::trim)
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
-        let live = expires > crate::tunnel::now_unix();
-        let matched = live && crate::http::constant_time_eq(held.as_bytes(), code.as_bytes());
-        if matched {
-            let _ = std::fs::remove_file(&path);
-        }
-        matched
     }
 }
 
@@ -254,10 +167,6 @@ fn generate_session_token() -> anyhow::Result<String> {
     Ok(hex(&bytes))
 }
 
-fn pair_file() -> PathBuf {
-    aixodia_state::path(PAIR_FILE)
-}
-
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -288,96 +197,10 @@ pub fn read_owner() -> anyhow::Result<OwnerFile> {
     }
 }
 
-// --- the pairing exchange ------------------------------------------------
-
-/// Query of the exchange endpoint.
-#[derive(Debug, Deserialize)]
-pub struct ConnectQuery {
-    /// The code `aixodia start` minted.
-    pub code: String,
-    /// Where to go once the code has been spent.
-    #[serde(default)]
-    pub next: String,
-}
-
-/// The exchange route: spends the code, sets the session cookie, redirects to
-/// the surface the browser asked for.
-async fn connect(State(auth): State<Arc<Auth>>, request: Request) -> Response {
-    let query = match axum::extract::Query::<ConnectQuery>::try_from_uri(request.uri()) {
-        Ok(query) => query.0,
-        Err(_) => return (StatusCode::BAD_REQUEST, "a pairing code is required").into_response(),
-    };
-    let login = auth
-        .allowed
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "owner".to_string());
-    if !auth.spend_code(&query.code) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "pairing link expired or already used"})),
-        )
-            .into_response();
-    }
-    let cookie = auth.session_cookie(
-        &login,
-        crate::tunnel::now_unix() + SESSION_TTL.as_secs() as i64,
-    );
-    let next = next_path(&query.next);
-    let cookie_header = format!(
-        "{SESSION_COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-        SESSION_TTL.as_secs()
-    );
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (
-                header::LOCATION,
-                HeaderValue::from_str(&next).unwrap_or_else(|_| HeaderValue::from_static("/")),
-            ),
-            (
-                header::SET_COOKIE,
-                HeaderValue::from_str(&cookie_header)
-                    .unwrap_or_else(|_| HeaderValue::from_static("")),
-            ),
-        ],
-    )
-        .into_response()
-}
-
-/// Where the exchange may send a browser. Only a path on this engine, never an
-/// absolute URL: a link that bounces to another origin would hand the cookie
-/// away.
-fn next_path(next: &str) -> String {
-    let next = next.trim();
-    if next.starts_with('/') && !next.starts_with("//") {
-        next.to_string()
-    } else {
-        "/".to_string()
-    }
-}
-
-/// The router the pairing exchange is mounted on. It is merged before the
-/// guard so it can be reached without a session.
-pub fn router(auth: Arc<Auth>) -> Router {
-    Router::new()
-        .route(PAIR_PATH, get(connect))
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(auth)
-}
-
 // --- the guard -----------------------------------------------------------
 
 /// The header the guard sets once it has accepted a caller.
 const VERIFIED_HEADER: &str = "x-aixodia-verified";
-
-fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';')
-        .filter_map(|part| part.trim().split_once('='))
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_string())
-}
 
 fn bearer(headers: &HeaderMap) -> &str {
     headers
@@ -393,11 +216,10 @@ fn bearer(headers: &HeaderMap) -> &str {
 ///
 /// `/healthz` has to be public: the launcher asks it to decide whether the
 /// engine is up, and a machine that cannot say it is alive cannot be started.
-/// The exchange itself is public because holding a valid code *is* the
-/// credential. A socket dial that carries a ticket is let through here because
-/// only the handler that minted the ticket can spend it.
+/// A socket dial that carries a ticket is let through here because only the
+/// handler that minted the ticket can spend it.
 fn is_public(path: &str, query: Option<&str>) -> bool {
-    if path == "/healthz" || path == PAIR_PATH {
+    if path == "/healthz" {
         return true;
     }
     matches!(path, "/terminal" | "/api/screen") && query.is_some_and(|q| q.contains("ticket="))
@@ -435,19 +257,12 @@ pub async fn guard(State(auth): State<Arc<Auth>>, mut request: Request, next: Ne
 
 /// Whether the request carries a credential this engine accepts.
 fn allowed_caller(auth: &Auth, headers: &HeaderMap, public: bool) -> bool {
-    if let Some(session) = cookie(headers, SESSION_COOKIE) {
-        if auth.session_login(&session).is_some() {
-            return true;
-        }
-    }
     // A bearer carries the shared session token, or on the machine's own
     // network a bare login.
     //
     // The session token is the way in for the app: it reads the token from
     // the rendezvous announcement this account's engines publish, so the
-    // phone never presents its GitHub token to an engine. A session value
-    // minted for a browser is not a bearer here: sessions are cookies from
-    // pairing, checked above, and nothing else presents them.
+    // phone never presents its GitHub token to an engine.
     //
     // A bare login is what the CLI presents on a LAN. It is compared as a
     // login rather than verified as a token, so nothing has to call
@@ -506,13 +321,13 @@ fn sign_in_page() -> String {
     );
     if let Some(login) = host::owner_hint() {
         page.push_str(&format!(
-            "<p>Sign in as <strong>{login}</strong> on the machine that runs the engine, then \
-             open the pairing link it printed:</p><p><code>aixodia start</code></p>"
+            "<p>Sign in as <strong>{login}</strong> in the app that talks to this engine, or \
+             open it from the machine that runs it:</p><p><code>aixodia status</code></p>"
         ));
     } else {
         page.push_str(
             "<p>No owner is recorded. On the machine that runs the engine run \
-             <code>aixodia start</code> and open the pairing link it prints.</p>",
+             <code>aixodia start</code> to record one.</p>",
         );
     }
     page.push_str("</body>");
@@ -522,43 +337,18 @@ fn sign_in_page() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
 
     fn auth(allowed: &[&str]) -> Auth {
         Auth {
             allowed: allowed.iter().map(|l| l.to_ascii_lowercase()).collect(),
-            secret: b"test-secret".to_vec(),
             session_token: Arc::new(std::sync::Mutex::new("test-session-token".to_string())),
         }
     }
 
     #[test]
-    fn a_session_cookie_names_its_owner_and_is_checked() {
-        let auth = auth(&["owner"]);
-        let cookie = auth.session_cookie("Owner", crate::tunnel::now_unix() + 60);
-        assert_eq!(auth.session_login(&cookie).as_deref(), Some("owner"));
-    }
-
-    #[test]
-    fn a_tampered_cookie_is_refused() {
-        let auth = auth(&["owner"]);
-        let cookie = auth.session_cookie("owner", crate::tunnel::now_unix() + 60);
-        let (rest, _) = cookie.rsplit_once('.').unwrap();
-        let forged = format!("{rest}.{}", "0".repeat(64));
-        assert_eq!(auth.session_login(&forged), None);
-    }
-
-    #[test]
-    fn an_expired_cookie_is_refused() {
-        let auth = auth(&["owner"]);
-        let cookie = auth.session_cookie("owner", crate::tunnel::now_unix() - 1);
-        assert_eq!(auth.session_login(&cookie), None);
-    }
-
-    #[test]
     fn a_login_outside_the_allowlist_is_refused() {
         let auth = auth(&["owner"]);
-        let cookie = auth.session_cookie("other", crate::tunnel::now_unix() + 60);
-        assert_eq!(auth.session_login(&cookie), None);
         assert!(!auth.is_owner("other"));
     }
 
@@ -578,20 +368,6 @@ mod tests {
             !allowed_caller(&auth, &bare, true),
             "a public GitHub login proves nothing once a tunnel exposes the engine"
         );
-
-        // A session value minted for a browser cookie is not a bearer: the
-        // app presents the shared session token instead, and a cookie
-        // string presented as one is just a different unknown token.
-        let cookie = auth.session_cookie("owner", crate::tunnel::now_unix() + 60);
-        let mut signed = HeaderMap::new();
-        signed.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {cookie}")).unwrap(),
-        );
-        assert!(
-            !allowed_caller(&auth, &signed, true),
-            "a pairing session presented as a bearer opens nothing"
-        );
     }
 
     /// The shared session token presented directly opens the door — and
@@ -599,14 +375,13 @@ mod tests {
     /// so the tunnel path cannot be opened by a credential this engine
     /// never issued.
     #[tokio::test]
-    async fn the_session_token_opens_the_door_without_an_exchange() {
+    async fn the_session_token_opens_the_door_directly() {
         use tower::ServiceExt as _;
 
         let auth = Arc::new(auth(&["owner"]));
         let door = Router::new()
             .route("/secret", axum::routing::get(|| async { "open" }))
-            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard))
-            .merge(router(auth.clone()));
+            .layer(axum::middleware::from_fn_with_state(auth, guard));
 
         for token in ["test-session-token", "test-session-token"] {
             let opened = door
@@ -657,101 +432,8 @@ mod tests {
     }
 
     #[test]
-    fn the_exchange_only_ever_redirects_inside_this_engine() {
-        assert_eq!(next_path("/api/settings"), "/api/settings");
-        assert_eq!(next_path("//evil.example"), "/");
-        assert_eq!(next_path("https://evil.example"), "/");
-        assert_eq!(next_path(""), "/");
-    }
-
-    /// The whole door, over the router a request actually meets: a code that
-    /// the launcher wrote is exchanged for a cookie, and the cookie is what
-    /// gets a later request past the guard.
-    #[tokio::test]
-    async fn a_pairing_code_is_spent_once_and_the_cookie_it_earns_opens_the_door() {
-        use tower::ServiceExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("AIXODIA_STATE_DIR", dir.path());
-        std::fs::write(
-            dir.path().join(PAIR_FILE),
-            format!("code123\n{}\n", crate::tunnel::now_unix() + 300),
-        )
-        .unwrap();
-
-        let auth = Arc::new(auth(&["owner"]));
-        let door = Router::new()
-            .route("/secret", axum::routing::get(|| async { "open" }))
-            .layer(axum::middleware::from_fn_with_state(auth.clone(), guard))
-            .merge(router(auth.clone()));
-
-        let closed = door
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/secret")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(closed.status(), StatusCode::UNAUTHORIZED);
-
-        let exchange = door
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/auth/connect?code=code123")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(exchange.status(), StatusCode::SEE_OTHER);
-        let set_cookie = exchange
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let cookie = set_cookie.split(';').next().unwrap().to_string();
-
-        let opened = door
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/secret")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(opened.status(), StatusCode::OK);
-
-        let again = door
-            .oneshot(
-                Request::builder()
-                    .uri("/auth/connect?code=code123")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            again.status(),
-            StatusCode::UNAUTHORIZED,
-            "a code is spent once"
-        );
-
-        std::env::remove_var("AIXODIA_STATE_DIR");
-    }
-
-    #[test]
-    fn healthz_and_pairing_are_reachable_without_a_session() {
+    fn healthz_is_reachable_without_a_session() {
         assert!(is_public("/healthz", None));
-        assert!(is_public(PAIR_PATH, Some("code=x")));
         assert!(
             !is_public("/auth/token", None),
             "there is no token exchange to reach without a credential"

@@ -367,7 +367,7 @@ ensure_owner() {
   fi
 
   if [ -z "$login" ]; then
-    echo "aixodia: no GitHub owner recorded; the engine starts but nobody can pair" >&2
+    echo "aixodia: no GitHub owner recorded; the engine starts but nobody can sign in" >&2
     return 0
   fi
 
@@ -393,24 +393,7 @@ maybe_update() {
   return 0
 }
 
-# Mints the one-time pairing code for the browser link printed by start.
-mint_pair_code() {
-  local dir code expires tmp
-  dir="$(state_dir)"
-  mkdir -p "$dir" || die "cannot create $dir"
-  code="$(od -An -N18 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
-  [ "${#code}" -ge 32 ] || die "cannot read a random pairing code from /dev/urandom"
-  # The engine spends a code this long after it was minted; auth::PAIR_TTL holds
-  # the same number.
-  expires=$(( $(date +%s) + 300 ))
-  tmp="$(mktemp "$dir/.pair.XXXXXX")" || die "cannot write $dir/pair.code"
-  printf '%s\n%s\n' "$code" "$expires" > "$tmp"
-  chmod 600 "$tmp" || die "cannot protect $dir/pair.code"
-  mv "$tmp" "$dir/pair.code" || die "cannot write $dir/pair.code"
-  PAIR_CODE="$code"
-}
-
-# This machine's LAN address, for the link printed after a start, or nothing.
+# This machine's LAN address, for the address a status report prints, or nothing.
 lan_ip() {
   local ip
   ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
@@ -493,28 +476,6 @@ reload_gateway() {
   fi
 }
 
-# The one-time link for the code `mint_pair_code` just wrote.
-print_pair_link() {
-  local ip base mode
-  [ -n "${PAIR_CODE:-}" ] || return 0
-  mode="$(gateway_mode)"
-  if [ "$mode" != "lan" ]; then
-    if ! base="$(wait_gateway_url)"; then
-      echo "aixodia: the $mode tunnel is not answering yet; run 'aixodia gateway status' in a moment" >&2
-      return 0
-    fi
-  else
-    ip="$(lan_ip)"
-    if [ -z "$ip" ]; then
-      echo "aixodia: this machine has no LAN address; a phone cannot reach it" >&2
-      return 0
-    fi
-    base="http://$ip:8787"
-  fi
-  echo "aixodia: pair this phone: $base/auth/connect?code=$PAIR_CODE"
-  echo "aixodia: it works once and expires in 5 minutes"
-}
-
 cmd_start() {
   local file pid raw waited gone
   require_prerequisites
@@ -528,15 +489,11 @@ cmd_start() {
     printf '%s\n' "$pid" > "$file"
     echo "aixodia: engine already running (pid $pid)"
     echo "aixodia: log $(log_path)"
-    # Give the browser a new link and check the discovery address on demand.
-    mint_pair_code
-    print_pair_link
+    # Refresh the discovery address on demand.
     AIXODIA_STATE_DIR="$(state_dir)" "$ENGINE_RESOLVED" publish ||
       echo "aixodia: could not publish the engine address" >&2
     return 0
   fi
-
-  mint_pair_code
 
   # A URL file from the previous boot names a tunnel that is no longer up.
   # The engine writes a fresh one once this boot's tunnel registers; until then
@@ -612,7 +569,6 @@ cmd_start() {
     if [ -n "$(live_pid)" ]; then
       pid="$(pidfile_pid)"
       echo "aixodia: engine running (pid ${pid:-$(raw_pid)}), log $(log_path)"
-      print_pair_link
       return 0
     fi
     raw="$(raw_pid)"
@@ -983,7 +939,7 @@ usage: aixodia <command>
 The owner is the GitHub account `gh` is signed in as; `aixodia start` records it.
 The engine publishes its address and name into `<owner>/aixodia-pair` so an app
 signed in with the same account finds it.
-Nothing here needs a Cloudflare account or a separate pairing command.
+Nothing here needs a Cloudflare account.
 'aixodia gateway quick' gives the engine a public trycloudflare.com address
 without an account; 'aixodia gateway named --hostname HOST --token-file FILE'
 uses a tunnel the operator created in Cloudflare.

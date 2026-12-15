@@ -16,11 +16,11 @@ install runs neither and is a complete install.
 The engine exposes a root-level Linux file manager over the authenticated API.
 It operates with the operating-system permissions of the engine process; when the
 engine runs as root, these endpoints can access the whole host filesystem. Treat
-the pairing link as a root password: whoever holds a valid session can read,
+the session token as a root password: whoever holds it can read,
 replace or delete system files.
 
-All requests carry the session cookie `aixodia_session` (set by the pairing
-exchange) or `Authorization: Bearer <github-login>` naming an allowed owner, and
+All requests carry `Authorization: Bearer <shared-session-token>` — on the
+machine's own network the CLI may instead present the owner's bare login — and
 absolute Linux paths.
 
 | Method | Endpoint | Purpose |
@@ -136,7 +136,8 @@ the published build and execs the new image in the same process. Its output
 keeps going to the log file it opened at start.
 
 Local state lives in `~/.aixodia/`: the SQLite state database `aixodia-local.db`,
-`aixodia-logs.db`, `uploads/`, `owner.json`, `session.secret`, `pair.code`,
+`aixodia-logs.db`, `uploads/`, `owner.json`, `session-token` (the shared
+session token, mode 600),
 `gateway.json` (the chosen mode and any named-tunnel token, mode 600),
 `gateway.url` (the address a live tunnel printed), the engine pid
 file `aixodia.pid`, the engine log `engine.log` (plus one rotated generation,
@@ -179,37 +180,32 @@ Recognized Chromium and Firefox variants use their own Screen profiles in
 `~/.aixodia/browser-profiles/`. Existing `chromium` installations keep their
 current profile.
 
-## Pairing and the owner guard
+## Sign-in and the owner guard
 
-There are exactly two credentials, and both are decided by this machine:
+There is one credential, and this machine decides it:
 
-* **A pairing link.** `aixodia start` writes a random code and a five-minute
-  expiry into `~/.aixodia/pair.code` and prints
-  `<address>/auth/connect?code=<code>` — the LAN address by default, or the
-  public tunnel address when a gateway is configured. Opening it spends the code
-  and sets a signed session cookie lasting thirty days. A code works once; a
-  second attempt after it has been spent is refused. There is no separate
-  pairing command: each `aixodia start` prints a fresh link, even when the engine
-  is already running. The code and expiry stay on the engine.
-* **The session cookie** that exchange sets, on every request afterwards.
+* **The shared session token**, presented directly as a bearer. One token
+  serves every engine this account owns: an engine keeps it in
+  `~/.aixodia/session-token` (mode 600), publishes it in the rendezvous
+  announcement beside its address, and adopts the announced value whenever
+  another engine published one first. The phone reads it from that
+  announcement and presents it here — it never sends its GitHub token to an
+  engine, so a GitHub token expiring eight hours after issue can no longer
+  lock the phone out of its own machines.
 
-`/healthz`, `/auth/connect`, `/auth/token` and a socket dial carrying a
-handler-minted ticket are the only unauthenticated routes. `/auth/token` trades
-the GitHub token an app signed in with for this engine's session, so the phone
-does not have to be standing at the terminal to pair. Everything else — files, settings, logs,
-backup, devices, terminal, screen, `/room` — answers only the owner. A browser
-that asks for HTML without a session gets a sign-in page that says which login
-to use and to start the engine to print a link; anything else gets
+`/healthz` and a socket dial carrying a handler-minted ticket are the only
+unauthenticated routes. Everything else — files, settings, logs, backup,
+devices, terminal, screen, `/room` — answers only the owner. A browser that
+asks for HTML without a credential gets a sign-in page that says which login
+to use; anything else gets
 `401 {"error":"unauthorized","code":"PAIR_REQUIRED"}`.
 
-A bearer is accepted too, and holds either of the two things this engine mints:
-the signed session value `/auth/token` answers with — which is what every app
-transport sends — or a bare login, which is what the CLI presents. The session
-is checked exactly like the cookie (signature, expiry, allowlist); a bare login
-is compared as a login, not verified as a token, so an offline LAN never has to
-call GitHub to answer. **A bare login is refused while a tunnel is up**: on the
-internet it is public knowledge, not proof, so a public engine accepts only a
-signed session or a GitHub token verified with GitHub.
+On the machine's own network a bare login is accepted as a bearer instead of
+the token, which is what the CLI presents. It is compared as a login, not
+verified as a token, so an offline LAN never has to call GitHub to answer.
+**A bare login is refused while a tunnel is up**: on the internet it is
+public knowledge, not proof, so a public engine accepts only the shared
+session token.
 
 ## Finding this engine from the app
 
@@ -226,8 +222,7 @@ There is no periodic GitHub polling or writing. Run `aixodia publish` or
 The app signs in with GitHub, asks GitHub who it is, reads
 `<that login>/aixodia-pair` once for discovery, and dials the engine directly.
 It uses the saved URL for normal reconnects. If a Quick Tunnel URL rotates,
-discover the engine again from the app's sign-in flow. Browser pairing with the
-printed link works independently of GitHub discovery.
+discover the engine again from the app's sign-in flow.
 
 The machine's own state (settings, backup config, MCP upstream and device list,
 handover note) lives in `aixodia-local.db` in that same directory: the engine no

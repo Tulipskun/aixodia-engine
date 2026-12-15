@@ -43,7 +43,6 @@ tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
-hmac.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

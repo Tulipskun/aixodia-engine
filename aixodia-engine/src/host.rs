@@ -1,18 +1,14 @@
 //! The bits of this machine the engine has to know to be reachable on a LAN.
 //!
-//! Three things live here, all small and all about the host rather than the
-//! engine: the owner file the launcher writes (who may sign in), the secret
-//! that signs the session cookie, and the address a phone on the same network
-//! should open. None of them touch the network to answer.
+//! Two things live here, all small and all about the host rather than the
+//! engine: the owner file the launcher writes (who may sign in), and the
+//! address a phone on the same network should open. None of them touch the
+//! network to answer.
 
 use std::path::PathBuf;
 
 /// The file the launcher writes with the owner's GitHub login.
 pub const OWNER_FILE: &str = "owner.json";
-
-/// The file holding the cookie-signing secret. Kept apart from the owner file
-/// so a login changing does not sign every browser out.
-const SECRET_FILE: &str = "session.secret";
 
 /// The port the engine always listens on. Every tool that talks to it — the
 /// launcher's health probe, the phone app, the tunnel examples — already
@@ -112,28 +108,6 @@ pub fn lan_base(port: u16) -> Option<String> {
     lan_address().map(|ip| format!("http://{ip}:{port}"))
 }
 
-/// The session-signing secret, created on first use with mode 600.
-pub fn session_secret() -> anyhow::Result<Vec<u8>> {
-    let path = aixodia_state::path(SECRET_FILE);
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        let raw = raw.trim();
-        if raw.len() >= 32 {
-            return Ok(raw.as_bytes().to_vec());
-        }
-    }
-    use rand::RngCore as _;
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&path, &secret)?;
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(secret.into_bytes())
-}
-
 /// The owner's GitHub login, for the sign-in page. Kept here rather than in
 /// [`crate::auth`] so rendering the page does not need an `Auth`.
 pub fn owner_hint() -> Option<String> {
@@ -151,16 +125,5 @@ mod tests {
         std::env::set_var("AIXODIA_BIND", "0.0.0.0");
         assert_eq!(bind_address(), "0.0.0.0");
         std::env::remove_var("AIXODIA_BIND");
-    }
-
-    #[test]
-    fn the_secret_is_created_once_and_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("AIXODIA_STATE_DIR", dir.path());
-        let first = session_secret().unwrap();
-        let second = session_secret().unwrap();
-        assert_eq!(first, second, "a restart keeps every session signed in");
-        assert!(first.len() >= 32);
-        std::env::remove_var("AIXODIA_STATE_DIR");
     }
 }

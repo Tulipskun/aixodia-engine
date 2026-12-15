@@ -217,7 +217,7 @@ else
 fi
 
 # No Cloudflare token is required any more: the engine starts, and the owner is
-# recorded from `gh` so a pairing link has someone to let in.
+# recorded from `gh` so the owner guard has someone to let in.
 setup
 bin="$fakebin/aixodia-engine"
 make_engine "$bin"
@@ -627,21 +627,17 @@ else
 fi
 [ -n "$pid" ] && stop_engine "$pid"
 
-# There is no separate pairing command: `start` mints a local browser code.
+# There is no pairing link: `start` mints no code and prints no link; the app
+# signs in with the shared session token instead.
 setup
 bin="$fakebin/aixodia-engine"
 make_resident_engine "$bin"
 live_url
 out=$(run_launcher start 2>&1)
-if grep -q "^aixodia: pair this phone: http://.*/auth/connect?code=" <<<"$out"; then
-  pass "start prints a one-time pairing link without a separate pair command"
+if ! grep -q "auth/connect" <<<"$out" && [ ! -e "$home/state/pair.code" ]; then
+  pass "start prints no pairing link and writes no pairing code"
 else
-  fail "start did not print a pairing link (output=$out)"
-fi
-if [ -s "$home/state/pair.code" ]; then
-  pass "start writes the pairing code where the engine spends it"
-else
-  fail "no pairing code was written"
+  fail "start still prints or writes a pairing link (output=$out)"
 fi
 if ! grep -q "aixodia pair" "$LAUNCHER"; then
   pass "the launcher no longer mentions a separate pair command"
@@ -732,8 +728,8 @@ else
   fail "gateway lan (rc=$rc, out=$out, file=$(cat "$home/state/gateway.json" 2>/dev/null))"
 fi
 
-# The pairing link follows the gateway: a tunnel start prints the public
-# address, not the LAN one, and waits for the engine to write it.
+# A tunnel start prints no pairing link either: the address a phone needs is
+# the discovery pointer the engine publishes, not a link printed at start.
 setup
 bin="$fakebin/aixodia-engine"
 make_resident_engine "$bin"
@@ -742,10 +738,10 @@ mkdir -p "$home/state"
 printf '{"mode":"quick"}\n' > "$home/state/gateway.json"
 out=$(ENGINE_GATEWAY_URL="https://unit-test-words.trycloudflare.com" AIXODIA_TUNNEL_WAIT=3 \
   run_launcher start 2>&1)
-if grep -q "^aixodia: pair this phone: https://unit-test-words.trycloudflare.com/auth/connect?code=" <<<"$out"; then
-  pass "a tunnel start prints the public pairing link"
+if ! grep -q "auth/connect" <<<"$out" && [ ! -e "$home/state/pair.code" ]; then
+  pass "a tunnel start prints no pairing link"
 else
-  fail "tunnel pairing link (output=$(tr '\n' ' ' <<<"$out"))"
+  fail "tunnel start still prints a pairing link (output=$(tr '\n' ' ' <<<"$out"))"
 fi
 pid="$(cat "$home/pid" 2>/dev/null || true)"
 [ -n "$pid" ] && stop_engine "$pid"

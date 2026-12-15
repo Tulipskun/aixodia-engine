@@ -174,8 +174,8 @@ echo
 
 # Start it, so the one-line install leaves an engine running rather than two
 # files on disk: on most hosts this is the only step anyone reads. `start` is
-# safe to run again — with an engine already up it says so and mints a fresh
-# pairing link — and a start that fails is reported without failing the install,
+# safe to run again — with an engine already up it says so — and a start that
+# fails is reported without failing the install,
 # because a host with no gh or a busy port still installed correctly.
 if AIXODIA_SKIP_UPDATE=1 "$PREFIX/aixodia" start; then
   echo
@@ -188,7 +188,7 @@ fi
 # to keep the engine up. When the operator is here at install time, this is the
 # one moment the owner can be recorded safely, so asking again would be the
 # wrong default. A missing `gh` is not fatal: the startup just says no owner
-# is recorded and pairing stays closed until one is.
+# is recorded and sign-in stays closed until one is.
 if [ -t 0 ] && command -v gh >/dev/null 2>&1; then
   echo
   if "$PREFIX/aixodia" autostart on; then

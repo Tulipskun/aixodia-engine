@@ -182,11 +182,11 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
 
     // The owner is decided by `aixodia start`; an engine with no owner file
     // still runs, but nobody can sign in. Saying so at boot is cheaper than a
-    // support round trip every time a pairing link is refused.
+    // support round trip every time a sign-in is refused.
     let auth = Arc::new(auth::Auth::load()?);
     if auth.allowed_logins().is_empty() {
         tracing::warn!(
-            "no owner is recorded; run 'aixodia start' (with gh logged in) so a pairing link works"
+            "no owner is recorded; run 'aixodia start' (with gh logged in) to record one"
         );
     }
 
@@ -240,7 +240,6 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
 
     let mux = api
         .merge(room)
-        .merge(auth::router(auth.clone()))
         .layer(middleware::from_fn_with_state(auth, auth::guard));
 
     handover::set_put_handover_state(Some(Arc::new(store.clone())));
