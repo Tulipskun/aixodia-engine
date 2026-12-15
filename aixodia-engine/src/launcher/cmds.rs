@@ -64,14 +64,14 @@ pub(crate) fn cmd_start_inner(c: &Cfg) -> i32 {
             }
             std::thread::sleep(Duration::from_millis(300));
         } else {
-        let _ = fs::write(&file, format!("{pid}\n"));
-        println!("aixodia: engine already running (pid {pid})");
-        println!("aixodia: log {}", log_path(c).display());
-        std::env::set_var("AIXODIA_STATE_DIR", state_dir());
-        if crate::publish_once() != 0 {
-            eprintln!("aixodia: could not publish the engine address");
-        }
-        return 0;
+            let _ = fs::write(&file, format!("{pid}\n"));
+            println!("aixodia: engine already running (pid {pid})");
+            println!("aixodia: log {}", log_path(c).display());
+            std::env::set_var("AIXODIA_STATE_DIR", state_dir());
+            if crate::publish_once() != 0 {
+                eprintln!("aixodia: could not publish the engine address");
+            }
+            return 0;
         }
     }
 
