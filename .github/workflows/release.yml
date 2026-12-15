@@ -142,12 +142,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Per-binary .sha256 sidecars: the installer fetches the small
+          # checksum first and skips the download entirely when the binary
+          # already on the host hashes to the same value.
+          for suffix in amd64 arm64; do
+            (cd dist && sha256sum "aixodia-engine-linux-$suffix" > "aixodia-engine-linux-$suffix.sha256")
+          done
           ls -l dist
           gh release view engine-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create engine-latest --repo "$GITHUB_REPOSITORY" \
               --title "engine-latest" --notes "Rolling build of main"
           gh release upload engine-latest \
             dist/aixodia-engine-linux-amd64 dist/aixodia-engine-linux-arm64 \
+            dist/aixodia-engine-linux-amd64.sha256 dist/aixodia-engine-linux-arm64.sha256 \
             --repo "$GITHUB_REPOSITORY" --clobber
           # The installer fetches the plain name on the architecture it runs on,
           # so the amd64 build is also published under it. Staged inside dist/

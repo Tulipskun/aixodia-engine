@@ -34,18 +34,39 @@ REPO_SLUG="Tulipskun/aixodia-engine"
 REF="main"
 RAW_BASE="https://raw.githubusercontent.com/$REPO_SLUG/$REF"
 
-# An optional first argument overrides the install prefix (used by tests). In
-# normal use the prefix is chosen from the invoking user.
-if [ -n "${1:-}" ]; then
-  PREFIX="$1"
-elif [ "$(id -u)" -eq 0 ]; then
-  PREFIX="/usr/local/bin"
-else
-  PREFIX="$HOME/.local/bin"
+# An optional positional argument overrides the install prefix (used by
+# tests). -y/--yes is accepted and ignored: running this script is the
+# consent, so it never asks whether to install. In normal use the prefix
+# is chosen from the invoking user.
+PREFIX=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -y|--yes) ;;
+    *) [ -z "$PREFIX" ] && PREFIX="$1" ;;
+  esac
+  shift
+done
+if [ -z "$PREFIX" ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    PREFIX="/usr/local/bin"
+  else
+    PREFIX="$HOME/.local/bin"
+  fi
 fi
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
+
+# sha256_of <file> — the hex digest, or nothing when no hasher is about.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
 
 # ensure_on_path — make the install reachable as plain `aixodia`.
 #
@@ -54,31 +75,43 @@ die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 # but nothing a reader types would: every command would need its full path, and
 # a cron job or a systemd unit — which inherit no shell configuration at all —
 # would be told the engine binary does not exist. The line is written once into
-# the files a login shell reads.
+# the rc file of the shell the user actually runs (#SHELL decides: zsh and
+# fish have their own files and, for fish, their own PATH syntax).
 #
 # Only the default non-root prefix is added. A prefix given as an argument is the
 # operator's explicit choice (a test tree, /opt/whatever); their PATH is theirs.
 ensure_on_path() {
-  local line f
+  local line f shell_name added=0
+  local -a files=()
   [ "$PREFIX" = "$HOME/.local/bin" ] || return 0
   case ":$PATH:" in
     *":$PREFIX:"*) return 0 ;;
   esac
-  line="export PATH=\"$PREFIX:\$PATH\""
+  shell_name="$(basename "${SHELL:-bash}")"
+  case "$shell_name" in
+    zsh)  files=("$HOME/.zshrc"); line="export PATH=\"$PREFIX:\$PATH\"" ;;
+    fish) files=("$HOME/.config/fish/config.fish"); line="set -gx PATH \"$PREFIX\" \$PATH" ;;
+    *)    files=("$HOME/.bashrc" "$HOME/.profile"); line="export PATH=\"$PREFIX:\$PATH\"" ;;
+  esac
   local contents
-  for f in "$HOME/.bashrc" "$HOME/.profile"; do
+  for f in "${files[@]}"; do
     # Redirection creates the file, and the read is a bash builtin: a minimal
     # host is missing touch and even grep, and this must not be what fails.
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
     { : >>"$f"; } 2>/dev/null || continue
     contents=""
     [ -r "$f" ] && contents="$(<"$f")"
     case "$contents" in
       *"$line"*) continue ;;
     esac
-    printf '\n# aixodia: the launcher and the engine install here\n%s\n' "$line" >>"$f" ||
+    if printf '\n# aixodia: the launcher and the engine install here\n%s\n' "$line" >>"$f"; then
+      added=1
+    else
       log "could not add $PREFIX to $f"
+    fi
   done
-  log "added $PREFIX to PATH for the next login shell"
+  [ "$added" = 1 ] && log "added $PREFIX to PATH for the next login shell"
+  return 0
 }
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
@@ -110,9 +143,11 @@ trap 'rm -rf "$TMP"' EXIT
 # binary that is currently running can still be replaced.
 #
 # On a terminal the download is one line redrawn in place — just the file,
-# its size and a percent whose colour walks blue → cyan → green as it fills:
+# its size and a percent fixed in light blue (#B8E3E7); the seven dots after the size
+# cycle through a grey gradient five times a second so the line visibly
+# breathes while bytes move:
 #
-#   downloading aixodia-engine (22.62MB)...  40%
+#   Downloading aixodia-engine (22.62MB)...  40%
 #
 # because an installer that sits silent through a 40 MB download reads as
 # hung. The size comes from a HEAD request first (best effort: no size, no
@@ -122,7 +157,7 @@ trap 'rm -rf "$TMP"' EXIT
 fetch() {
   local url="$1" dest="$2"
   if [ -t 2 ]; then
-    local size_bytes size_label
+    local size_bytes size_label curl_fd curl_pid
     size_bytes="$(curl -fsSLI --max-time 15 "$url" 2>/dev/null \
       | awk 'tolower($1) == "content-length:" { v = $2 } END { print v + 0 }' || true)"
     if [ "${size_bytes:-0}" -gt 0 ] 2>/dev/null; then
@@ -130,26 +165,69 @@ fetch() {
     else
       size_label=""
     fi
-    curl -fL --progress-bar --retry 3 --retry-delay 2 -o "$TMP/download" "$url" 2>&1 1>/dev/null \
-      | awk -v name="$(basename "$dest")" -v size="$size_label" '
-        BEGIN { RS = "\r" }
-        index($0, "%") == 0 { next }
-        {
-          split($0, a, "%")
-          n = split(a[1], t, /[^0-9.]+/)
-          pct = ""
-          for (i = n; i >= 1; i--) if (t[i] != "") { pct = t[i]; break }
-          if (pct == "") next
-          p = int(pct + 0.5); if (p > 100) p = 100; if (p < 0) p = 0
-          colour = (p < 34) ? 33 : (p < 67 ? 45 : 82)
-          if (size != "")
-            printf "\r\033[1mdownloading\033[0m %s \033[2m(%s)\033[0m... \033[1;38;5;%dm%3d%%\033[0m\033[K", name, size, colour, p
-          else
-            printf "\r\033[1mdownloading\033[0m %s... \033[1;38;5;%dm%3d%%\033[0m\033[K", name, colour, p
-          fflush()
-        }
-        END { print "" }
-      ' || die "cannot download $url"
+    # curl's bar is read here, in bash, one \r-terminated redraw at a time:
+    # an awk pipe would buffer the whole stream before drawing anything
+    # (mawk does), which buries both the percent and the dots' animation
+    # until the download is already over. `read` hands each redraw over as
+    # it arrives, and a 0.1s read timeout redraws the same percent with the
+    # dots advanced between curl updates — a timer built into the loop,
+    # pure bash builtins, no extra dependency. EPOCHREALTIME in 0.1s ticks
+    # is the animation clock.
+    local palette=(240 242 244 246 248 250 252)
+    local start_us now_us tick chunk pct frac p dots i c idx st rc started=0 last_p=0
+    coproc CURLPROC { curl -fL --progress-bar --retry 3 --retry-delay 2 -o "$TMP/download" "$url" 2>&1 1>/dev/null; }
+    # Bash unsets the coproc array — and closes its fd — the moment the
+    # child exits, which under `set -u` is fatal on the read after the last
+    # record (and merely noisy without it). Dup the read end into a variable
+    # of our own while the coproc is certainly alive; bash closing its
+    # original then leaves ours open to see a clean EOF.
+    exec {curl_fd}<&"${CURLPROC[0]}"
+    curl_pid=$CURLPROC_PID
+    start_us=${EPOCHREALTIME/./}
+    draw_progress() {
+      local p="$1" dot
+      now_us=${EPOCHREALTIME/./}
+      tick=$(( (now_us - start_us) / 100000 ))
+      dots=""
+      for i in 0 1 2 3 4 5 6; do
+        idx=$(( (i - tick) % 7 ))
+        [ "$idx" -lt 0 ] && idx=$((idx + 7))
+        c=${palette[idx]}
+        printf -v dot '\033[38;5;%sm•\033[0m' "$c"
+        dots+="$dot"
+      done
+      if [ -n "$size_label" ]; then
+        printf '\rDownloading %s \033[2m(%s)\033[0m%s \033[1;38;2;184;227;231m%d%%\033[0m\033[K' \
+          "$(basename "$dest")" "$size_label" "$dots" "$p"
+      else
+        printf '\rDownloading %s%s \033[1;38;2;184;227;231m%d%%\033[0m\033[K' \
+          "$(basename "$dest")" "$dots" "$p"
+      fi
+    }
+    while :; do
+      chunk=""; rc=0
+      IFS= read -r -d $'\r' -t 0.1 chunk <&"$curl_fd" || rc=$?
+      if [ "$rc" -gt 128 ]; then
+        [ "$started" = 1 ] && draw_progress "$last_p"
+        continue
+      fi
+      if [[ $chunk =~ ([0-9]+\.[0-9]+)% ]]; then
+        pct="${BASH_REMATCH[1]}"
+        p="${pct%%.*}"
+        case "${pct#*.}" in
+          [5-9]*) p=$((p + 1)) ;;
+        esac
+        [ "$p" -gt 100 ] && p=100
+        last_p=$p; started=1
+        draw_progress "$p"
+      fi
+      [ "$rc" -ne 0 ] && break
+    done
+    printf '\n'
+    exec {curl_fd}<&-
+    wait "$curl_pid"
+    st=$?
+    [ "$st" -eq 0 ] || die "cannot download $url"
   else
     log "download $(basename "$dest")"
     curl -fsSL --retry 3 --retry-delay 2 -o "$TMP/download" "$url" \
@@ -194,7 +272,24 @@ glibc_host() {
     grep -oE '[0-9]+\.[0-9]+' 2>/dev/null | head -1 || true
 }
 
-fetch "$ENGINE_URL" "$PREFIX/aixodia-engine"
+# Already installed and byte-identical to the latest release (checked
+# against its published .sha256, fetched from the same release): do not
+# download it again. Anything else — absent, hashless, or differing — is
+# (re)installed below, which is also what makes re-running the installer
+# the update path.
+skip_engine_download=0
+if [ -f "$PREFIX/aixodia-engine" ]; then
+  remote_hash="$(curl -fsSL --retry 2 "$ENGINE_URL.sha256" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
+  local_hash="$(sha256_of "$PREFIX/aixodia-engine" || true)"
+  if [ -n "$remote_hash" ] && [ "$remote_hash" = "$local_hash" ]; then
+    log "aixodia up to date skipping"
+    skip_engine_download=1
+  fi
+fi
+
+if [ "$skip_engine_download" = 0 ]; then
+  fetch "$ENGINE_URL" "$PREFIX/aixodia-engine"
+fi
 # The pane asks the host for nothing — it is a compositor the engine owns — so
 # the only thing that can stop this binary loading is the C library it was built
 # against, and no package fixes a host older than the build.

@@ -40,7 +40,7 @@ done
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
-out=$(PATH="$testbin" bash "$HERE/install" "$prefix" 2>&1); rc=$?
+out=$(PATH="$testbin" bash "$HERE/install" -y "$prefix" 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then
   pass "install exits 0"
 else
@@ -65,7 +65,7 @@ die "simulated failure"
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
-out=$(PATH="$testbin" bash "$HERE/install" "$prefix" 2>&1); rc=$?
+out=$(PATH="$testbin" bash "$HERE/install" -y "$prefix" 2>&1); rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi "cannot download"; then
   pass "a failed download fails loudly"
 else
@@ -94,7 +94,7 @@ testbin="$(test_path "$fakecurl")"
 want=amd64
 case "$(uname -m)" in aarch64|arm64) want=arm64 ;; esac
 prefix=$(mktemp -d)
-PATH="$testbin" RECORD="$record" bash "$HERE/install" "$prefix" >/dev/null 2>&1
+PATH="$testbin" RECORD="$record" bash "$HERE/install" -y "$prefix" >/dev/null 2>&1
 if grep -q "aixodia-engine-linux-$want" "$record"; then
   pass "engine download matches the host arch ($want)"
 else
@@ -130,7 +130,7 @@ esac
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
-PATH="$testbin" RECORD="$startrec" bash "$HERE/install" "$prefix" >/dev/null 2>&1
+PATH="$testbin" RECORD="$startrec" bash "$HERE/install" -y "$prefix" >/dev/null 2>&1
 if grep -q "^start" "$startrec" 2>/dev/null; then
   pass "the install starts the engine it installed"
 else
@@ -159,7 +159,7 @@ esac
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
-out=$(PATH="$testbin" bash "$HERE/install" "$prefix" 2>&1); rc=$?
+out=$(PATH="$testbin" bash "$HERE/install" -y "$prefix" 2>&1); rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "did not start"; then
   pass "a failed start is reported without failing the install"
 else
@@ -187,7 +187,7 @@ done
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
-PATH="$testbin" HOME="$fakehome" bash "$HERE/install" "$prefix" >/dev/null 2>&1
+PATH="$testbin" HOME="$fakehome" SHELL=/bin/bash bash "$HERE/install" -y "$prefix" >/dev/null 2>&1
 if grep -qF "export PATH=\"$prefix:\$PATH\"" "$fakehome/.bashrc" 2>/dev/null &&
   grep -qF "export PATH=\"$prefix:\$PATH\"" "$fakehome/.profile" 2>/dev/null; then
   pass "the default prefix is added to PATH for the next shell"
@@ -195,7 +195,7 @@ else
   fail "PATH line missing from the fake home's shell files"
 fi
 # Running it again must not stack the line.
-PATH="$testbin" HOME="$fakehome" bash "$HERE/install" "$prefix" >/dev/null 2>&1
+PATH="$testbin" HOME="$fakehome" SHELL=/bin/bash bash "$HERE/install" -y "$prefix" >/dev/null 2>&1
 if [ "$(grep -cF "export PATH=\"$prefix:\$PATH\"" "$fakehome/.bashrc")" -eq 1 ]; then
   pass "reinstalling does not duplicate the PATH line"
 else
@@ -203,7 +203,7 @@ else
 fi
 # A prefix chosen by the operator is not theirs to edit.
 otherprefix=$(mktemp -d)
-PATH="$testbin" HOME="$fakehome" bash "$HERE/install" "$otherprefix" >/dev/null 2>&1
+PATH="$testbin" HOME="$fakehome" SHELL=/bin/bash bash "$HERE/install" -y "$otherprefix" >/dev/null 2>&1
 if grep -qF "$otherprefix" "$fakehome/.bashrc" 2>/dev/null; then
   fail "a custom prefix was written into PATH"
 else
@@ -237,7 +237,7 @@ else
   fail "no progress bar under a tty (args: $(tr '\n' ' ' <"$argrec"))"
 fi
 : > "$argrec"
-PATH="$testbin" RECORD="$argrec" bash "$HERE/install" "$prefix" >/dev/null 2>&1
+PATH="$testbin" RECORD="$argrec" bash "$HERE/install" -y "$prefix" >/dev/null 2>&1
 if grep -q -- "--progress-bar" "$argrec"; then
   fail "a redirected stderr still asked curl for a progress bar"
 else
