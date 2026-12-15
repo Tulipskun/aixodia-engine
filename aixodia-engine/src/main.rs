@@ -3,8 +3,8 @@
 //! This binary serves the operator surface — the root-capable file manager,
 //! the screen compositor, the terminal, logs and backup — on a LAN address,
 //! with no third-party account required. `aixodia start` decides who owns the
-//! machine and mints a browser's one-time link, and everything the engine
-//! stores is kept in its own state directory.
+//! machine, and everything the engine stores is kept in its own state
+//! directory.
 
 mod auth;
 mod d1log;
@@ -14,6 +14,7 @@ mod handover;
 mod host;
 mod http;
 mod instance;
+mod launcher;
 mod registry;
 mod rendezvous;
 mod screen;
@@ -83,10 +84,20 @@ fn init_logging() -> Arc<std::sync::RwLock<tracing_subscriber::EnvFilter>> {
 }
 
 fn main() {
-    // `publish` is a one-shot command using the blocking gh CLI. It does not
-    // need the server runtime.
-    if std::env::args().nth(1).as_deref() == Some("publish") {
-        std::process::exit(publish_once());
+    // Launcher subcommands (start/stop/status/…) and the one-shot `publish`
+    // are blocking commands that do not need the server runtime. `serve`
+    // (and no argument) prepares the owner/dir then falls through to the
+    // runtime below; anything else (`__update`, `term-holder`) is handled
+    // inside `async_main`.
+    match std::env::args().nth(1).as_deref() {
+        Some("publish") => std::process::exit(publish_once()),
+        Some("__supervise") => std::process::exit(launcher::supervise()),
+        Some(
+            "start" | "run" | "up" | "stop" | "status" | "logs" | "gateway" | "autostart"
+            | "update" | "help" | "-h" | "--help",
+        ) => std::process::exit(launcher::main()),
+        Some("serve") | None => launcher::prepare_serve(),
+        _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -125,7 +136,7 @@ async fn async_main() {
     tunnel::set_started_at(now_unix());
 
     match std::env::args().nth(1).as_deref() {
-        Some("update") => std::process::exit(update_once().await),
+        Some("__update") => std::process::exit(update_once().await),
         Some("term-holder") => {
             let arg = |n: usize| std::env::args().nth(n);
             let id = arg(2).unwrap_or_default();
@@ -547,7 +558,7 @@ async fn update_once() -> i32 {
 }
 
 /// `aixodia-engine publish`: checks this machine's pointer without restarting.
-fn publish_once() -> i32 {
+pub(crate) fn publish_once() -> i32 {
     let result = instance::machine_name()
         .map_err(|err| err.to_string())
         .and_then(|engine| {

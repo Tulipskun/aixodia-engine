@@ -46,7 +46,7 @@ if [ "$rc" -eq 0 ]; then
 else
   fail "install rc=$rc ($out)"
 fi
-for f in aixodia-engine aixodia cloudflared; do
+for f in aixodia; do
   if [ -x "$prefix/$f" ]; then
     pass "installed $f (executable)"
   else
@@ -100,10 +100,10 @@ if grep -q "aixodia-engine-linux-$want" "$record"; then
 else
   fail "engine url for $want: $(tr '\n' ' ' < "$record")"
 fi
-if grep -q "cloudflared-linux-$want" "$record"; then
-  pass "cloudflared download matches the host arch ($want)"
+if ! grep -q "cloudflared" "$record"; then
+  pass "the installer downloads no cloudflared (the binary fetches it when a tunnel needs it)"
 else
-  fail "cloudflared url for $want: $(tr '\n' ' ' < "$record")"
+  fail "installer still downloads cloudflared: $(tr '\n' ' ' < "$record")"
 fi
 
 # --- the install starts the engine, rather than leaving two files on disk ---
@@ -124,7 +124,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$out" ] || exit 0
 case "$url" in
-  */aixodia) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$RECORD"\n' > "$out" ;;
+  *aixodia-engine-linux-*) printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$RECORD"\n' > "$out" ;;
   *) printf 'x\n' > "$out" ;;
 esac
 FAKE
@@ -153,7 +153,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$out" ] || exit 0
 case "$url" in
-  */aixodia) printf '#!/bin/sh\nexit 1\n' > "$out" ;;
+  *aixodia-engine-linux-*) printf '#!/bin/sh\nexit 1\n' > "$out" ;;
   *) printf 'x\n' > "$out" ;;
 esac
 FAKE

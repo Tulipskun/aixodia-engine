@@ -22,7 +22,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Launcher and installer tests
         run: |
-          bash aixodia_test.sh
           bash install_test.sh
 
   verify:

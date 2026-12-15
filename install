@@ -7,8 +7,8 @@
 #  ~/.local/bin)
 #
 # Installs:
-#   aixodia-engine  the engine binary (it serves this machine's LAN address)
-#   aixodia         the detached launcher (start / stop / status / logs / gateway)
+#   aixodia  the single binary: the engine plus its launcher subcommands
+#            (start / stop / status / logs / gateway / autostart / serve)
 #
 # ...and starts the engine when the install finishes, so the machine is serving
 # without a second command. `aixodia start` stays the way to do it by hand, and
@@ -18,21 +18,19 @@
 # because that directory is not there on a bare image.
 #
 # Nothing here needs a Cloudflare account. The person who may use the engine is
-# the GitHub account `gh` is signed in as; `aixodia start` records it once and
-# prints a one-time link for a browser on the same network.
+# the GitHub account `gh` is signed in as; `aixodia start` records it once.
 #
-# cloudflared is also fetched when the machine has none: a LAN install never
-# uses it, but `aixodia gateway quick|named` does.
+# cloudflared is fetched by `aixodia gateway` when a tunnel mode needs it
+# and none is installed: a LAN install never uses it.
 #
-# Updating is the same command again: it replaces the files, and a running
-# engine picks the new build up in place with `aixodia update`, which signals it
-# to exec itself (same pid, session intact). With nothing running, the same
-# command starts what it just installed.
+# Updating is the same command again: an installed binary that already
+# matches the latest release is left alone (no download), a differing one
+# is replaced, and a running engine picks the new build up with
+# `aixodia update`, which restarts it into the new build (new pid).
+# With nothing running, the same command starts what it just installed.
 set -euo pipefail
 
 REPO_SLUG="Tulipskun/aixodia-engine"
-REF="main"
-RAW_BASE="https://raw.githubusercontent.com/$REPO_SLUG/$REF"
 
 # An optional positional argument overrides the install prefix (used by
 # tests). -y/--yes is accepted and ignored: running this script is the
@@ -133,7 +131,6 @@ case "$os/$arch" in
 esac
 
 ENGINE_URL="https://github.com/$REPO_SLUG/releases/download/engine-latest/aixodia-engine-$PLATFORM"
-CLOUDFLARED_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-$PLATFORM"
 
 mkdir -p "$PREFIX"
 TMP="$(mktemp -d)"
@@ -278,9 +275,9 @@ glibc_host() {
 # (re)installed below, which is also what makes re-running the installer
 # the update path.
 skip_engine_download=0
-if [ -f "$PREFIX/aixodia-engine" ]; then
+if [ -f "$PREFIX/aixodia" ]; then
   remote_hash="$(curl -fsSL --retry 2 "$ENGINE_URL.sha256" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
-  local_hash="$(sha256_of "$PREFIX/aixodia-engine" || true)"
+  local_hash="$(sha256_of "$PREFIX/aixodia" || true)"
   if [ -n "$remote_hash" ] && [ "$remote_hash" = "$local_hash" ]; then
     log "aixodia up to date skipping"
     skip_engine_download=1
@@ -288,25 +285,18 @@ if [ -f "$PREFIX/aixodia-engine" ]; then
 fi
 
 if [ "$skip_engine_download" = 0 ]; then
-  fetch "$ENGINE_URL" "$PREFIX/aixodia-engine"
+  fetch "$ENGINE_URL" "$PREFIX/aixodia"
 fi
 # The pane asks the host for nothing — it is a compositor the engine owns — so
 # the only thing that can stop this binary loading is the C library it was built
 # against, and no package fixes a host older than the build.
-if ! engine_can_load "$PREFIX/aixodia-engine"; then
-  die "the engine cannot load on this host: $(engine_reason "$PREFIX/aixodia-engine")"
-fi
-fetch "$RAW_BASE/aixodia" "$PREFIX/aixodia"
-
-if command -v cloudflared >/dev/null 2>&1; then
-  log "cloudflared already installed, keeping it"
-else
-  fetch "$CLOUDFLARED_URL" "$PREFIX/cloudflared" || log "cloudflared not installed (optional)"
+if ! engine_can_load "$PREFIX/aixodia"; then
+  die "the engine cannot load on this host: $(engine_reason "$PREFIX/aixodia")"
 fi
 
 ensure_on_path
 
-log "installed: $PREFIX/aixodia-engine $PREFIX/aixodia"
+log "installed: $PREFIX/aixodia"
 echo
 
 # Start it, so the one-line install leaves an engine running rather than two

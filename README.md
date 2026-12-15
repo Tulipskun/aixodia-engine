@@ -274,7 +274,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets
-bash aixodia_test.sh   # launcher
+cargo test -p aixodia-engine launcher  # launcher commands in the binary
 ```
 
 The engine is Rust. Cargo sits at the repository root and each crate is a
