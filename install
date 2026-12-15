@@ -274,6 +274,7 @@ glibc_host() {
 # download it again. Anything else — absent, hashless, or differing — is
 # (re)installed below, which is also what makes re-running the installer
 # the update path.
+log "Install target: $PREFIX"
 skip_engine_download=0
 if [ -f "$PREFIX/aixodia" ]; then
   remote_hash="$(curl -fsSL --retry 2 "$ENGINE_URL.sha256" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
@@ -296,17 +297,14 @@ fi
 
 ensure_on_path
 
-log "installed: $PREFIX/aixodia"
-echo
-
-# Start it, so the one-line install leaves an engine running rather than two
-# files on disk: on most hosts this is the only step anyone reads. `start` is
-# safe to run again — with an engine already up it says so — and a start that
-# fails is reported without failing the install,
-# because a host with no gh or a busy port still installed correctly.
+# Start it by path, so the one-line install leaves an engine running rather
+# than a file on disk: on most hosts this is the only step anyone reads.
+# `start` is safe to run again — with an engine already up it says so — and
+# a start that fails is reported without failing the install, because a
+# host with no gh or a busy port still installed correctly.
+log "starting aixodia..."
 if AIXODIA_SKIP_UPDATE=1 "$PREFIX/aixodia" start; then
-  echo
-echo "Next: aixodia gateway      # lan, or a quick/named Cloudflare tunnel"
+  :
 else
   echo "install: the engine did not start; run '$PREFIX/aixodia start' to see why" >&2
 fi
