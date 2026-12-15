@@ -92,10 +92,6 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-fn assume_yes() -> bool {
-    std::env::var("AIXODIA_ASSUME_YES").as_deref() == Ok("1")
-}
-
 // --- cf.env (the token file autostart remembers) ----------------------------
 
 /// One variable from the env file, without sourcing it.
@@ -484,103 +480,6 @@ fn gh_login_with_repo() -> bool {
 
 /// Installs the GitHub CLI into ~/.local/bin from the official release.
 /// Only ever called after the user has agreed, or under AIXODIA_ASSUME_YES=1.
-fn install_gh() -> bool {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => {
-            eprintln!("aixodia: no gh build for linux/{other}; install gh yourself");
-            return false;
-        }
-    };
-    let api = command_output(
-        "curl",
-        &[
-            "-fsSL",
-            "--max-time",
-            "15",
-            "https://api.github.com/repos/cli/cli/releases/latest",
-        ],
-    );
-    let Some(tag) = parse_tag_name(&api) else {
-        eprintln!("aixodia: cannot learn the latest gh release");
-        return false;
-    };
-    let url =
-        format!("https://github.com/cli/cli/releases/download/v{tag}/gh_{tag}_linux_{arch}.tar.gz");
-    let tmp = match std::env::temp_dir()
-        .join(format!("aixodia-gh-{}", std::process::id()))
-        .canonicalize()
-    {
-        Ok(p) => p,
-        Err(_) => {
-            let p = std::env::temp_dir().join(format!("aixodia-gh-{}", std::process::id()));
-            let _ = fs::create_dir_all(&p);
-            p
-        }
-    };
-    let tgz = tmp.join("gh.tgz");
-    println!("aixodia: downloading gh {tag}");
-    let downloaded = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--max-time", "120", "-o"])
-        .arg(&tgz)
-        .arg(&url)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !downloaded {
-        let _ = fs::remove_dir_all(&tmp);
-        eprintln!("aixodia: cannot download {url}");
-        return false;
-    }
-    let unpacked = Command::new("tar")
-        .arg("-xzf")
-        .arg(&tgz)
-        .arg("-C")
-        .arg(&tmp)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let src = unpacked
-        .then(|| {
-            fs::read_dir(&tmp).ok()?.find_map(|e| {
-                let p = e.ok()?.path();
-                let bin = p.join("bin").join("gh");
-                is_executable(&bin).then_some(bin)
-            })
-        })
-        .flatten();
-    let Some(src) = src else {
-        let _ = fs::remove_dir_all(&tmp);
-        eprintln!("aixodia: cannot unpack {url}");
-        return false;
-    };
-    let home_bin = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin");
-    if fs::create_dir_all(&home_bin).is_err() || fs::copy(&src, home_bin.join("gh")).is_err() {
-        let _ = fs::remove_dir_all(&tmp);
-        eprintln!("aixodia: cannot install gh");
-        return false;
-    }
-    let _ = fs::set_permissions(home_bin.join("gh"), fs::Permissions::from_mode(0o755));
-    let _ = fs::remove_dir_all(&tmp);
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{}", home_bin.display(), old_path));
-    println!("aixodia: installed gh to {}", home_bin.join("gh").display());
-    true
-}
-
-fn parse_tag_name(api_json: &str) -> Option<String> {
-    let pos = api_json.find("\"tag_name\"")?;
-    let rest = &api_json[pos..];
-    let colon = rest.find(':')?;
-    let rest = &rest[colon..];
-    let first = rest.find('"')?;
-    let second = rest[first + 1..].find('"')? + first + 1;
-    let tag = &rest[first + 1..second];
-    let tag = tag.strip_prefix('v')?;
-    (!tag.is_empty()).then(|| tag.to_string())
-}
-
 fn existing_owner_login() -> Option<String> {
     let text = fs::read_to_string(owner_file()).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -603,7 +502,6 @@ fn ensure_owner() {
     let allowed = env_or("AIXODIA_ALLOWED_USERS", "");
     let want = env_or("AIXODIA_OWNER", "");
     let login: Option<String> = if want.is_empty() {
-        let mut login: Option<String>;
         if existing_owner_login().is_some() {
             if find_in_path("gh").is_some() && !gh_has_repo_scope() && interactive() {
                 eprintln!("aixodia: gh is not signed in with the repo scope");
@@ -611,44 +509,21 @@ fn ensure_owner() {
             }
             return;
         }
+        // First run: gh, its login and the repo scope are prerequisites.
+        // Missing any of them is fatal — with the remedy printed — rather
+        // than starting an engine nobody can sign in to or publish for.
+        // (An already-recorded owner took the early return above and is
+        // not re-gated here.)
         if find_in_path("gh").is_none() {
-            if assume_yes() {
-                let _ = install_gh();
-            } else if interactive() {
-                let answer = read_line_prompt(
-                    "aixodia: gh is not installed. Install it to ~/.local/bin now? [Y/n] ",
-                );
-                if answer.starts_with(['n', 'N']) {
-                    eprintln!("aixodia: skipping; no owner will be recorded");
-                } else {
-                    let _ = install_gh();
-                }
-            }
+            die("gh is not installed — install it first (e.g. sudo apt install gh, or see https://cli.github.com), then run 'aixodia start' again");
         }
-        login = gh_login();
-        match (&login, find_in_path("gh").is_some()) {
-            (None, true) if interactive() => {
-                eprintln!("aixodia: gh is installed but not signed in");
-                if gh_login_with_repo() {
-                    login = gh_login();
-                }
-            }
-            (None, true) if assume_yes() => {
-                eprintln!("aixodia: gh is not signed in; run 'gh auth login --scopes repo' and 'aixodia start' again");
-            }
-            (Some(l), _) if !gh_has_repo_scope() => {
-                if interactive() {
-                    eprintln!("aixodia: gh is signed in as {l} without the repo scope");
-                    if gh_login_with_repo() {
-                        login = gh_login();
-                    }
-                } else if assume_yes() {
-                    eprintln!("aixodia: gh token is missing the repo scope; run 'gh auth refresh -s repo'");
-                }
-            }
-            _ => {}
+        let Some(found_login) = gh_login() else {
+            die("gh is not signed in — run 'gh auth login --hostname github.com --git-protocol https --web --scopes repo', then run 'aixodia start' again");
+        };
+        if !gh_has_repo_scope() {
+            die(&format!("gh is signed in as {found_login} without the repo scope — run 'gh auth refresh -s repo', then run 'aixodia start' again"));
         }
-        login
+        Some(found_login)
     } else {
         Some(want)
     };
@@ -789,35 +664,32 @@ fn ensure_cloudflared() -> Option<PathBuf> {
     if let Some(p) = sibling {
         return Some(p);
     }
-    eprintln!("aixodia: cloudflared is not installed");
-    // apt first, when the host has it and someone is there to approve it.
+    eprintln!("aixodia: cloudflared is not installed — installing it automatically");
+    // apt first, when the host has it. No prompt: choosing a tunnel gateway
+    // already asked for exactly this.
     let apt_ok = Command::new("sh")
         .args(["-c", "command -v apt-get >/dev/null 2>&1"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if apt_ok && (interactive() || assume_yes()) {
-        if !interactive() || {
-            let a = read_line_prompt("Install cloudflared via apt now? [Y/n] ");
-            !a.starts_with(['n', 'N'])
-        } {
-            let root = unsafe { libc::geteuid() } == 0;
-            let mut cmd = if root {
-                Command::new("apt-get")
-            } else {
-                Command::new("sudo")
-            };
-            if root {
-                cmd.args(["install", "-y", "cloudflared"]);
-            } else {
-                cmd.args(["apt-get", "install", "-y", "cloudflared"]);
-            }
-            if cmd.status().map(|s| s.success()).unwrap_or(false) {
-                if let Some(p) = find_in_path("cloudflared") {
-                    return Some(p);
-                }
+    if apt_ok {
+        let root = unsafe { libc::geteuid() } == 0;
+        let mut cmd = if root {
+            Command::new("apt-get")
+        } else {
+            Command::new("sudo")
+        };
+        if root {
+            cmd.args(["install", "-y", "cloudflared"]);
+        } else {
+            cmd.args(["apt-get", "install", "-y", "cloudflared"]);
+        }
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            if let Some(p) = find_in_path("cloudflared") {
+                return Some(p);
             }
         }
+        eprintln!("aixodia: apt could not install cloudflared — falling back to curl");
     }
     // Last resort: the official release binary into the binary's own
     // directory when writable, else ~/.local/bin.
@@ -838,6 +710,7 @@ fn ensure_cloudflared() -> Option<PathBuf> {
         .unwrap_or_default();
     let dest_dir = if fs::metadata(&exe_dir).map(|m| m.is_dir()).unwrap_or(false)
         && fs::File::options()
+            .create(true)
             .append(true)
             .open(exe_dir.join(".writetest"))
             .is_ok()
@@ -875,12 +748,351 @@ fn ensure_cloudflared() -> Option<PathBuf> {
 
 // --- commands ------------------------------------------------------------------
 
+/// Whether a gateway choice is already on disk. An existing `gateway.json`
+/// with a recognised mode counts; anything else is first-run territory.
+fn gateway_chosen() -> bool {
+    let Ok(text) = fs::read_to_string(gateway_file()) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    matches!(
+        v.get("mode").and_then(|m| m.as_str()),
+        Some("lan" | "quick" | "named")
+    )
+}
+
+/// Physical terminal rows a visible line of `len` characters occupies at
+/// `cols` columns (a line exactly `cols` long is still one row until the
+/// next character wraps it).
+fn wrapped_rows(len: usize, cols: usize) -> usize {
+    if cols == 0 {
+        return 1;
+    }
+    len.div_ceil(cols).max(1)
+}
+
+fn terminal_cols() -> usize {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    for fd in [1, 0] {
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    80
+}
+
+fn read_byte_timeout(fd: i32, timeout_ms: i32) -> Option<u8> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ready <= 0 {
+        return None;
+    }
+    let mut byte = [0u8; 1];
+    let n = unsafe { libc::read(fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
+    (n == 1).then_some(byte[0])
+}
+
+fn select_frame(sel: usize) -> (Vec<String>, Vec<String>) {
+    let labels = ["Quick Tunnel", "LAN only"];
+    let mut plain = vec!["◆  Choose how phones reach this engine".to_string()];
+    let mut styled = vec![
+        "\x1b[1;38;2;184;227;231m◆\x1b[0m  \x1b[1mChoose how phones reach this engine\x1b[0m"
+            .to_string(),
+    ];
+    for (i, label) in labels.iter().enumerate() {
+        let tag = if i == 0 { " (default)" } else { "" };
+        if i == sel {
+            plain.push(format!("│  ● {label}{tag}"));
+            styled.push(format!(
+                "\x1b[38;5;244m│\x1b[0m  \x1b[1;38;2;184;227;231m●\x1b[0m \x1b[1m{label}{tag}\x1b[0m"
+            ));
+        } else {
+            plain.push(format!("│  ○ {label}{tag}"));
+            styled.push(format!(
+                "\x1b[38;5;244m│\x1b[0m  \x1b[38;5;244m○\x1b[0m \x1b[38;5;244m{label}{tag}\x1b[0m"
+            ));
+        }
+    }
+    plain.push("└  ↑↓ navigate • Enter to select".to_string());
+    styled.push("\x1b[38;5;244m└\x1b[0m  \x1b[2m↑↓ navigate • Enter to select\x1b[0m".to_string());
+    (plain, styled)
+}
+
+/// Diff-based redraw, like clack's renderer: wrap first, count the wrapped
+/// height, skip unchanged frames, and rewrite only from the first changed
+/// line downward (erase-down, then the rest).
+fn render_select_frame(
+    sel: usize,
+    cols: usize,
+    prev_plain: &mut Vec<String>,
+    prev_styled: &mut Vec<String>,
+    prev_height: &mut usize,
+) {
+    let (plain, styled) = select_frame(sel);
+    if plain == *prev_plain && styled == *prev_styled {
+        return;
+    }
+    let mut first = 0;
+    while first < styled.len()
+        && styled[first] == prev_styled.get(first).cloned().unwrap_or_default()
+    {
+        first += 1;
+    }
+    let mut out = String::new();
+    if *prev_height > 0 {
+        let up = prev_height.saturating_sub(1);
+        if up > 0 {
+            out.push_str(&format!("\x1b[{up}A"));
+        }
+        out.push('\r');
+        let down: usize = plain[..first]
+            .iter()
+            .map(|l| wrapped_rows(l.chars().count(), cols))
+            .sum();
+        if down > 0 {
+            out.push_str(&format!("\x1b[{down}B"));
+        }
+    }
+    out.push_str("\x1b[J");
+    for (j, line) in styled.iter().enumerate().skip(first) {
+        out.push_str(line);
+        if j + 1 < styled.len() {
+            out.push('\n');
+        }
+    }
+    print!("{out}");
+    let _ = std::io::stdout().flush();
+    *prev_height = plain
+        .iter()
+        .map(|l| wrapped_rows(l.chars().count(), cols))
+        .sum();
+    *prev_plain = plain;
+    *prev_styled = styled;
+}
+
+/// Arrow-key gateway choice (Quick Tunnel default, or LAN), drawn in place
+/// in raw mode like the `opencode pair --remote` prompt. No terminal means
+/// no menu: the Quick default is taken silently.
+fn choose_gateway_arrow() -> String {
+    if !interactive() {
+        return "quick".to_string();
+    }
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut orig) } != 0 {
+        return "quick".to_string();
+    }
+    struct Restore(libc::termios);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &self.0);
+            }
+            print!("\x1b[?25h");
+            let _ = std::io::stdout().flush();
+        }
+    }
+    let _guard = Restore(orig);
+    let mut raw = orig;
+    unsafe {
+        libc::cfmakeraw(&mut raw);
+        libc::tcsetattr(0, libc::TCSANOW, &raw);
+    }
+    let cols = terminal_cols();
+    let keys = ["quick", "lan"];
+    let mut sel = 0usize;
+    let mut prev_plain: Vec<String> = Vec::new();
+    let mut prev_styled: Vec<String> = Vec::new();
+    let mut prev_height = 0usize;
+    print!("\x1b[?25l");
+    render_select_frame(
+        sel,
+        cols,
+        &mut prev_plain,
+        &mut prev_styled,
+        &mut prev_height,
+    );
+    loop {
+        let Some(byte) = read_byte_timeout(0, -1) else {
+            continue;
+        };
+        match byte {
+            b'\n' | b'\r' => break,
+            b'1' => {
+                sel = 0;
+                render_select_frame(
+                    sel,
+                    cols,
+                    &mut prev_plain,
+                    &mut prev_styled,
+                    &mut prev_height,
+                );
+                break;
+            }
+            b'2' => {
+                sel = 1;
+                render_select_frame(
+                    sel,
+                    cols,
+                    &mut prev_plain,
+                    &mut prev_styled,
+                    &mut prev_height,
+                );
+                break;
+            }
+            b'j' | b'J' | b'k' | b'K' => {
+                sel = 1 - sel;
+                render_select_frame(
+                    sel,
+                    cols,
+                    &mut prev_plain,
+                    &mut prev_styled,
+                    &mut prev_height,
+                );
+            }
+            0x1b => {
+                let b2 = read_byte_timeout(0, 200);
+                let b3 = read_byte_timeout(0, 200);
+                match (b2, b3) {
+                    (Some(b'['), Some(b'A' | b'B')) | (Some(b'O'), Some(b'A' | b'B')) => {
+                        sel = 1 - sel;
+                        render_select_frame(
+                            sel,
+                            cols,
+                            &mut prev_plain,
+                            &mut prev_styled,
+                            &mut prev_height,
+                        );
+                    }
+                    _ => die("installation cancelled before downloading anything"),
+                }
+            }
+            0x03 | b'q' | b'Q' => die("installation cancelled before downloading anything"),
+            _ => {}
+        }
+    }
+    println!();
+    keys[sel].to_string()
+}
+fn spawn_supervisor(c: &Cfg, engine: &Path, file: &Path) {
+    let _ = fs::remove_file(state_dir().join("engine.stop"));
+    rotate_log(c);
+    println!(
+        "aixodia: starting in the background; state {}",
+        c.home.display()
+    );
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(c));
+    let Ok(log) = log else {
+        die(&format!("cannot open {}", log_path(c).display()));
+    };
+    let err_log = log
+        .try_clone()
+        .unwrap_or_else(|_| fs::File::open("/dev/null").expect("devnull"));
+    let mut sup = Command::new(engine);
+    sup.arg("__supervise")
+        .env("AIXODIA_PID_FILE", file)
+        .env("AIXODIA_LAUNCH_ENGINE", engine)
+        .env("AIXODIA_CHILD_STATE", state_dir())
+        .env("AIXODIA_CHILD_BIND", &c.bind)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(err_log);
+    unsafe {
+        sup.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    if sup.spawn().is_err() {
+        die("cannot start the engine supervisor");
+    }
+}
+
+enum StartWait {
+    Running,
+    StillBooting,
+    Failed,
+}
+
+fn wait_for_engine(c: &Cfg) -> StartWait {
+    let mut gone = 0u32;
+    for _ in 0..(c.start_wait_s * 5) {
+        if live_pid(c).is_some() {
+            let pid = pidfile_pid(c).or_else(|| raw_pid(c));
+            println!(
+                "aixodia: engine running (pid {}), log {}",
+                pid.unwrap_or(0),
+                log_path(c).display()
+            );
+            return StartWait::Running;
+        }
+        match raw_pid(c) {
+            Some(raw) if !pid_alive(raw) => {
+                gone += 1;
+                if gone >= 3 {
+                    break;
+                }
+            }
+            _ => gone = 0,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if let Some(pid) = pidfile_pid(c) {
+        println!(
+            "aixodia: engine is still booting after {}s (pid {pid}); watch {}",
+            c.start_wait_s,
+            log_path(c).display()
+        );
+        return StartWait::StillBooting;
+    }
+    StartWait::Failed
+}
+
+fn report_start_failure(c: &Cfg, engine: &Path, file: &Path) {
+    eprintln!("aixodia: engine exited during startup; last log lines:");
+    if let Ok(text) = fs::read_to_string(log_path(c)) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut tail = lines.iter().skip(lines.len().saturating_sub(20));
+        for l in tail.clone() {
+            eprintln!("{l}");
+        }
+        if tail.any(|l| l.contains("error while loading shared libraries") || l.contains("GLIBC_"))
+        {
+            eprintln!();
+            eprintln!(
+                "aixodia: the engine could not load a library it needs, so it could not start."
+            );
+            check_engine_loads(engine);
+        }
+    }
+    let _ = fs::remove_file(file);
+}
+
 fn cmd_start(c: &Cfg) -> i32 {
     let engine = require_prerequisites(c);
     maybe_update(c, &engine);
     ensure_owner();
-    if let Some(cf) = (gateway_mode() != "lan").then(ensure_cloudflared).flatten() {
-        std::env::set_var("AIXODIA_CLOUDFLARED", &cf);
+    if !gateway_chosen() {
+        let mode = choose_gateway_arrow();
+        write_gateway_config(&mode, "", "");
+        println!("aixodia: gateway mode {mode}");
+    }
+    if gateway_mode() != "lan" {
+        match ensure_cloudflared() {
+            Some(cf) => std::env::set_var("AIXODIA_CLOUDFLARED", &cf),
+            None => die("cloudflared is not installed and could not be downloaded — install it manually (e.g. apt install cloudflared) and run 'aixodia start' again"),
+        }
     }
     let file = pid_path(c);
 
@@ -903,96 +1115,14 @@ fn cmd_start(c: &Cfg) -> i32 {
         let _ = fs::remove_file(&file);
     }
 
-    let _ = fs::remove_file(state_dir().join("engine.stop"));
-    rotate_log(c);
-    println!(
-        "aixodia: starting in the background; state {}",
-        c.home.display()
-    );
-
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path(c));
-    let Ok(log) = log else {
-        die(&format!("cannot open {}", log_path(c).display()));
-    };
-    let err_log = log
-        .try_clone()
-        .unwrap_or_else(|_| fs::File::open("/dev/null").expect("devnull"));
-    let mut sup = Command::new(&engine);
-    sup.arg("__supervise")
-        .env("AIXODIA_PID_FILE", &file)
-        .env("AIXODIA_LAUNCH_ENGINE", &engine)
-        .env("AIXODIA_CHILD_STATE", state_dir())
-        .env("AIXODIA_CHILD_BIND", &c.bind)
-        .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(err_log);
-    unsafe {
-        sup.pre_exec(|| {
-            if libc::setsid() == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    if sup.spawn().is_err() {
-        die("cannot start the engine supervisor");
-    }
-
-    let mut gone = 0u32;
-    for _ in 0..(c.start_wait_s * 5) {
-        if live_pid(c).is_some() {
-            let pid = pidfile_pid(c).or_else(|| raw_pid(c));
-            println!(
-                "aixodia: engine running (pid {}), log {}",
-                pid.unwrap_or(0),
-                log_path(c).display()
-            );
-            return 0;
-        }
-        match raw_pid(c) {
-            Some(raw) if !pid_alive(raw) => {
-                gone += 1;
-                if gone >= 3 {
-                    break;
-                }
-            }
-            _ => gone = 0,
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    if let Some(pid) = pidfile_pid(c) {
-        println!(
-            "aixodia: engine is still booting after {}s (pid {pid}); watch {}",
-            c.start_wait_s,
-            log_path(c).display()
-        );
-        return 0;
-    }
-    eprintln!("aixodia: engine exited during startup; last log lines:");
-    if let Ok(text) = fs::read_to_string(log_path(c)) {
-        let lines: Vec<&str> = text.lines().collect();
-        for l in lines.iter().skip(lines.len().saturating_sub(20)) {
-            eprintln!("{l}");
-        }
-        if lines
-            .iter()
-            .skip(lines.len().saturating_sub(20))
-            .any(|l| l.contains("error while loading shared libraries") || l.contains("GLIBC_"))
-        {
-            eprintln!();
-            eprintln!(
-                "aixodia: the engine could not load a library it needs, so it could not start."
-            );
-            check_engine_loads(&engine);
+    spawn_supervisor(c, &engine, &file);
+    match wait_for_engine(c) {
+        StartWait::Running | StartWait::StillBooting => 0,
+        StartWait::Failed => {
+            report_start_failure(c, &engine, &file);
+            1
         }
     }
-    let _ = fs::remove_file(&file);
-    1
 }
 
 pub(crate) fn supervise() -> i32 {
@@ -1213,8 +1343,7 @@ fn cmd_update(c: &Cfg) -> i32 {
         1
     }
 }
-
-fn cmd_gateway(c: &Cfg, args: &[String]) -> i32 {
+fn parse_gateway_args(args: &[String]) -> (String, String, String) {
     let mut mode = String::new();
     let mut token = env_or("AIXODIA_TUNNEL_TOKEN", "");
     let mut hostname = env_or("AIXODIA_TUNNEL_HOSTNAME", "");
@@ -1246,47 +1375,35 @@ fn cmd_gateway(c: &Cfg, args: &[String]) -> i32 {
             s if s.starts_with("--token=") => { token = s["--token=".len()..].to_string(); i += 1; }
             s if s.starts_with("--token-file=") => { token = read_token_file(&s["--token-file=".len()..]); i += 1; }
             s if s.starts_with("--hostname=") => { hostname = s["--hostname=".len()..].to_string(); i += 1; }
-            "-h" | "--help" => { print_usage(); return 0; }
+            "-h" | "--help" => { print_usage(); std::process::exit(0); }
             other => die(&format!("usage: aixodia gateway [lan|quick|named [--hostname HOST] [--token TOKEN|--token-file FILE]] (got '{other}')")),
         }
     }
+    (mode, token, hostname)
+}
 
-    if mode == "status" {
-        let current = gateway_mode();
-        println!("aixodia: gateway mode {current}");
-        if let Ok(text) = fs::read_to_string(gateway_url_file()) {
-            if let Some(first) = text.lines().next() {
-                if !first.is_empty() {
-                    println!("aixodia: public address {first}");
-                    print_running_hint(c);
-                    return 0;
-                }
-            }
-        }
-        if current != "lan" {
-            println!("aixodia: no public address yet; the tunnel is not up");
-        } else if let Some(ip) = lan_ip() {
-            println!("aixodia: phones on this network use http://{ip}:8787");
-        }
-        print_running_hint(c);
-        return 0;
-    }
-
-    if mode.is_empty() {
-        if !interactive() {
-            die("no mode given; use 'aixodia gateway lan|quick|named' (the picker needs a terminal)");
-        }
-        mode = pick_gateway();
-        if mode == "named" {
-            if hostname.is_empty() {
-                hostname = read_line_prompt("hostname (e.g. engine.example.com): ");
-            }
-            if token.is_empty() {
-                token = read_hidden_prompt("tunnel token (hidden; or set AIXODIA_TUNNEL_TOKEN): ");
+fn gateway_status(c: &Cfg) -> i32 {
+    let current = gateway_mode();
+    println!("aixodia: gateway mode {current}");
+    if let Ok(text) = fs::read_to_string(gateway_url_file()) {
+        if let Some(first) = text.lines().next() {
+            if !first.is_empty() {
+                println!("aixodia: public address {first}");
+                print_running_hint(c);
+                return 0;
             }
         }
     }
+    if current != "lan" {
+        println!("aixodia: no public address yet; the tunnel is not up");
+    } else if let Some(ip) = lan_ip() {
+        println!("aixodia: phones on this network use http://{ip}:8787");
+    }
+    print_running_hint(c);
+    0
+}
 
+fn apply_gateway(c: &Cfg, mode: &str, token: &str, hostname: &str) -> i32 {
     if token.contains('\n')
         || token.contains('\r')
         || hostname.contains('\n')
@@ -1306,7 +1423,7 @@ fn cmd_gateway(c: &Cfg, args: &[String]) -> i32 {
         }
     }
 
-    write_gateway_config(&mode, &token, &hostname);
+    write_gateway_config(mode, token, hostname);
     println!("aixodia: gateway mode {mode}");
     let running = live_pid(c);
     let _ = fs::remove_file(gateway_url_file());
@@ -1329,6 +1446,28 @@ fn cmd_gateway(c: &Cfg, args: &[String]) -> i32 {
         ),
     }
     0
+}
+
+fn cmd_gateway(c: &Cfg, args: &[String]) -> i32 {
+    let (mut mode, mut token, mut hostname) = parse_gateway_args(args);
+    if mode == "status" {
+        return gateway_status(c);
+    }
+    if mode.is_empty() {
+        if !interactive() {
+            die("no mode given; use 'aixodia gateway lan|quick|named' (the picker needs a terminal)");
+        }
+        mode = pick_gateway();
+        if mode == "named" {
+            if hostname.is_empty() {
+                hostname = read_line_prompt("hostname (e.g. engine.example.com): ");
+            }
+            if token.is_empty() {
+                token = read_hidden_prompt("tunnel token (hidden; or set AIXODIA_TUNNEL_TOKEN): ");
+            }
+        }
+    }
+    apply_gateway(c, &mode, &token, &hostname)
 }
 
 fn print_running_hint(c: &Cfg) {
@@ -1597,10 +1736,13 @@ mod tests {
     }
 
     #[test]
-    fn tag_name_parses_from_release_json() {
-        let j = r#"{"tag_name":"v2.62.0","name":"x"}"#;
-        assert_eq!(parse_tag_name(j).as_deref(), Some("2.62.0"));
-        assert_eq!(parse_tag_name("{}"), None);
+    fn wrapped_rows_counts_physical_rows() {
+        assert_eq!(wrapped_rows(0, 80), 1);
+        assert_eq!(wrapped_rows(80, 80), 1);
+        assert_eq!(wrapped_rows(81, 80), 2);
+        assert_eq!(wrapped_rows(160, 80), 2);
+        assert_eq!(wrapped_rows(161, 80), 3);
+        assert_eq!(wrapped_rows(10, 0), 1);
     }
 
     #[test]
@@ -1609,7 +1751,10 @@ mod tests {
             std::env::temp_dir().join(format!("aixodia-launcher-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         std::env::set_var("AIXODIA_STATE_DIR", &dir);
+        let _ = fs::remove_file(gateway_file());
+        assert!(!gateway_chosen());
         write_gateway_config("quick", "", "");
+        assert!(gateway_chosen());
         assert_eq!(gateway_mode(), "quick");
         write_gateway_config("named", "tok", "engine.example.com");
         assert_eq!(gateway_mode(), "named");
