@@ -52,6 +52,26 @@ pub(crate) fn parse_pid(body: &str) -> Option<i32> {
     i32::try_from(v.get("pid")?.as_u64()?).ok()
 }
 
+/// Whether `pid` is running this very binary file, by device+inode.
+///
+/// The installer replaces the binary by rename, so a still-running previous
+/// build keeps serving from an unlinked inode while its path already names
+/// the new file: comparing paths (even via /proc/<pid>/exe) cannot tell the
+/// two apart, the inode can. Anything unstat-able answers "same build" so an
+/// exotic /proc layout never restarts an engine spuriously.
+pub(crate) fn running_is_this_build(pid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let running = match std::fs::metadata(format!("/proc/{pid}/exe")) {
+        Ok(meta) => meta,
+        Err(_) => return true,
+    };
+    let mine = match std::fs::metadata(current_exe()) {
+        Ok(meta) => meta,
+        Err(_) => return true,
+    };
+    running.dev() == mine.dev() && running.ino() == mine.ino()
+}
+
 pub(crate) fn is_engine_pid(pid: i32) -> bool {
     if pid <= 1 {
         return false;

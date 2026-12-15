@@ -51,6 +51,19 @@ pub(crate) fn cmd_start_inner(c: &Cfg) -> i32 {
     let file = pid_path(c);
 
     if let Some(pid) = live_pid(c) {
+        if !running_is_this_build(pid) {
+            // The binary on disk was replaced (the installer does exactly
+            // this) while the previous build kept serving: report-and-exit
+            // would strand the machine on the old build forever, so restart
+            // into the installed one — the same stop/start `update` does.
+            println!(
+                "aixodia: engine pid {pid} is running the previous build; restarting into the installed one"
+            );
+            if cmd_stop(c) != 0 {
+                return 1;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        } else {
         let _ = fs::write(&file, format!("{pid}\n"));
         println!("aixodia: engine already running (pid {pid})");
         println!("aixodia: log {}", log_path(c).display());
@@ -59,6 +72,7 @@ pub(crate) fn cmd_start_inner(c: &Cfg) -> i32 {
             eprintln!("aixodia: could not publish the engine address");
         }
         return 0;
+        }
     }
 
     let _ = fs::remove_file(gateway_url_file());

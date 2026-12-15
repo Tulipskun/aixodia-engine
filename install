@@ -348,9 +348,11 @@ ensure_on_path
 
 # Start it by path, so the one-line install leaves an engine running rather
 # than a file on disk: on most hosts this is the only step anyone reads.
-# `start` is safe to run again — with an engine already up it says so — and
-# a start that fails is reported without failing the install, because a
-# host with no gh or a busy port still installed correctly.
+# `start` is safe to run again — with this build already up it says so, and
+# with a previous build up it restarts into the one just installed (the
+# download above replaced the file under the running process) — and a start
+# that fails is reported without failing the install, because a host with no
+# gh or a busy port still installed correctly.
 log "starting aixodia..."
 if AIXODIA_SKIP_UPDATE=1 "$PREFIX/aixodia" start; then
   :

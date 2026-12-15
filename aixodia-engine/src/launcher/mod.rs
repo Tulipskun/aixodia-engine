@@ -222,6 +222,21 @@ mod tests {
     }
 
     #[test]
+    fn only_this_very_file_counts_as_this_build() {
+        assert!(super::running_is_this_build(std::process::id() as i32));
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("sleep");
+        assert!(
+            !super::running_is_this_build(sleeper.id() as i32),
+            "a different binary on disk is a different build"
+        );
+        sleeper.kill().ok();
+        let _ = sleeper.wait();
+    }
+
+    #[test]
     fn pid_parses_from_health_json() {
         assert_eq!(parse_pid(r#"{"ok":true,"pid":4242}"#), Some(4242));
         assert_eq!(parse_pid("not json"), None);
