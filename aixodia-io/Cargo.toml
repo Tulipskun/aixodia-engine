@@ -1,6 +1,6 @@
 [package]
 name = "aixodia-io"
-description = "The operator HTTP surface: files, logs, backup, settings (port of io/gateway)"
+description = "The operator HTTP surface: files, logs, settings (port of io/gateway)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ repository.workspace = true
 aixodia-state = { path = "../aixodia-state" }
 aixodia-net = { path = "../aixodia-net" }
 aixodia-auth = { path = "../aixodia-auth" }
-aixodia-backup = { path = "../aixodia-backup" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

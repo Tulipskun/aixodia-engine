@@ -1,7 +1,7 @@
 //! aixodia-engine: the engine binary.
 //!
 //! This binary serves the operator surface — the root-capable file manager,
-//! the screen compositor, the terminal, logs and backup — on a LAN address,
+//! the screen compositor, the terminal and logs — on a LAN address,
 //! with no third-party account required. `aixodia start` decides who owns the
 //! machine, and everything the engine stores is kept in its own state
 //! directory.
@@ -259,8 +259,6 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         handover::publish_handover(&base, &version_string()).await;
     }
     let _ = daemon_url;
-
-    aixodia_io::auto_backup::spawn(gateway.clone(), cancel.clone());
 
     // Nothing to wait for: an update is installed when it is asked for. The
     // shell holder is a process of its own and survives the swap, so a terminal

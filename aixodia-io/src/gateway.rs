@@ -2,7 +2,7 @@
 //!
 //! This is the gateway after the LLM chat system was deleted. What remains is
 //! the operator surface: health, restart, the root-capable file manager, the
-//! log tail, the filesystem backup, and the machine's local settings. Every
+//! log tail, and the machine's local settings. Every
 //! route here is mounted behind `client_guard` by the binary.
 //!
 //! The WebSocket endpoints (`/room`, `/terminal`, `/api/screen`) are mounted by
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The store the settings and backup configs live in: a `system_state` table.
+/// The store the settings live in: a `system_state` table.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync {
     async fn get_state(&self, key: &str) -> anyhow::Result<Option<String>>;
@@ -128,23 +128,6 @@ impl Gateway {
                 get(crate::api::api_get_settings).put(crate::api::api_put_settings),
             )
             .route("/api/logs", get(crate::api::api_logs))
-            .route(
-                "/api/backup",
-                get(crate::backup::api_backup_status).post(crate::backup::api_backup_start),
-            )
-            .route(
-                "/api/backup/config",
-                get(crate::backup::api_backup_status).put(crate::backup::api_backup_config_put),
-            )
-            .route(
-                "/api/backup/restore",
-                post(crate::backup::api_backup_restore),
-            )
-            .route("/api/backup/browse", get(crate::backup::api_backup_browse))
-            .route(
-                "/api/backup/preview",
-                post(crate::backup::api_backup_preview),
-            )
     }
 }
 

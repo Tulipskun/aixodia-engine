@@ -1,7 +1,7 @@
 # AIxodia
 
-The AIxodia engine: serves the operator surface (files, screen, terminal, logs,
-backup) on this machine's **LAN address**, with no Cloudflare account and no
+The AIxodia engine: serves the operator surface (files, screen, terminal, logs)
+on this machine's **LAN address**, with no Cloudflare account and no
 third-party dependency. Whoever owns the engine is the GitHub account `gh` is
 signed in as; `aixodia start` prints a one-time link for the browser. The app
 signs in with GitHub and discovers the engine through the same account.
@@ -193,7 +193,7 @@ There is one credential, and this machine decides it:
   lock the phone out of its own machines.
 
 `/healthz` and a socket dial carrying a handler-minted ticket are the only
-unauthenticated routes. Everything else — files, settings, logs, backup,
+unauthenticated routes. Everything else — files, settings, logs,
 devices, terminal, screen, `/room` — answers only the owner. A browser that
 asks for HTML without a credential gets a sign-in page that says which login
 to use; anything else gets
@@ -223,7 +223,7 @@ The app signs in with GitHub, asks GitHub who it is, reads
 It uses the saved URL for normal reconnects. If a Quick Tunnel URL rotates,
 discover the engine again from the app's sign-in flow.
 
-The machine's own state (settings, backup config, MCP upstream and device list,
+The machine's own state (settings, MCP upstream and device list,
 handover note) lives in `aixodia-local.db` in that same directory: the engine no
 longer reads Workers KV or D1 to boot.
 
