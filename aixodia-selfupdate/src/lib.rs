@@ -25,7 +25,7 @@
 //! stream is reopened by the phone in a second.
 //!
 //! On Linux the running bytes are always read from `/proc/self/exe`, which
-//! stays bound to the inode that was loaded even after `install.sh` renames a
+//! stays bound to the inode that was loaded even after `install` renames a
 //! new binary over the path. [`running_image`] deliberately does not use
 //! `std::env::current_exe`: it would report the path of the *new* binary and
 //! [`install`] would then conclude the published build is already running.
@@ -1095,7 +1095,7 @@ mod tests {
         });
     }
 
-    // The bug this pins: install.sh renames a new binary over the running one,
+    // The bug this pins: install renames a new binary over the running one,
     // so the path this process was started from now holds *different* bytes.
     // Hashing `current_exe` would then hash the new file, conclude the
     // published build is already running, and never exec.
