@@ -1,0 +1,39 @@
+name: Deploy installer to Pages
+
+# Publishes the single `install` file to the `aixodia` Pages project, so
+#   curl -fsSL https://aixodia.pages.dev/install | bash
+# always serves the installer from the tip of main. Only that one file is
+# staged: the rest of the tree (sources, target/) must never be published.
+on:
+  push:
+    branches: [main]
+    paths:
+      - install
+      - .github/workflows/pages-install.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-install
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage the installer only
+        run: |
+          mkdir -p dist-pages
+          cp install dist-pages/install
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.173.1"
+          command: pages deploy dist-pages --project-name aixodia --branch main
