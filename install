@@ -109,17 +109,51 @@ trap 'rm -rf "$TMP"' EXIT
 # fetch <url> <dest> — downloads to a temp name and moves it into place, so a
 # binary that is currently running can still be replaced.
 #
-# On a terminal the download shows its progress in place — curl redraws one
-# line (0%..100%) instead of printing per-chunk lines — because an installer
-# that sits silent through a 40 MB download reads as hung. Redirected to a
-# log it stays quiet, one line per file.
+# On a terminal the download is one line redrawn in place:
+#
+#   ==> downloading aixodia-engine (22.62MB) [████████░░░░░░░░░░░░]  40%
+#
+# because an installer that sits silent through a 40 MB download reads as
+# hung. The size comes from a HEAD request first (best effort: no size, no
+# parentheses); curl's own bar supplies only its percent, redrawn above in a
+# fixed shape — 20 cells, percent right-aligned — so the line never wraps
+# and `\033[K` erases whatever a longer previous redraw left behind.
+# Redirected to a log it stays quiet, one line per file.
 fetch() {
   local url="$1" dest="$2"
-  log "download $(basename "$dest")"
   if [ -t 2 ]; then
-    curl -fL --progress-bar --retry 3 --retry-delay 2 -o "$TMP/download" "$url" \
-      || die "cannot download $url"
+    local size_bytes size_label
+    size_bytes="$(curl -fsSLI --max-time 15 "$url" 2>/dev/null \
+      | awk 'tolower($1) == "content-length:" { v = $2 } END { print v + 0 }' || true)"
+    if [ "${size_bytes:-0}" -gt 0 ] 2>/dev/null; then
+      size_label="$(awk -v b="$size_bytes" 'BEGIN { printf "%.2fMB", b / 1000000 }')"
+    else
+      size_label=""
+    fi
+    curl -fL --progress-bar --retry 3 --retry-delay 2 -o "$TMP/download" "$url" 2>&1 1>/dev/null \
+      | awk -v name="$(basename "$dest")" -v size="$size_label" '
+        BEGIN { RS = "\r" }
+        index($0, "%") == 0 { next }
+        {
+          split($0, a, "%")
+          n = split(a[1], t, /[^0-9.]+/)
+          pct = ""
+          for (i = n; i >= 1; i--) if (t[i] != "") { pct = t[i]; break }
+          if (pct == "") next
+          p = int(pct + 0.5); if (p > 100) p = 100; if (p < 0) p = 0
+          filled = int(p / 5); bar = ""
+          for (i = 0; i < filled; i++) bar = bar "█"
+          for (i = filled; i < 20; i++) bar = bar "░"
+          if (size != "")
+            printf "\r==> downloading %s (%s) [%s] %3d%%\033[K", name, size, bar, p
+          else
+            printf "\r==> downloading %s [%s] %3d%%\033[K", name, bar, p
+          fflush()
+        }
+        END { print "" }
+      ' || die "cannot download $url"
   else
+    log "download $(basename "$dest")"
     curl -fsSL --retry 3 --retry-delay 2 -o "$TMP/download" "$url" \
       || die "cannot download $url"
   fi

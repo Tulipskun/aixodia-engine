@@ -226,6 +226,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$out" ] && printf 'x\n' > "$out"
+exit 0
 FAKE
 chmod +x "$fakecurl/curl"
 testbin="$(test_path "$fakecurl")"
