@@ -135,6 +135,7 @@ mod tests {
 
     #[test]
     fn the_bind_defaults_to_loopback_and_follows_the_launcher() {
+        let _env = crate::env_guard();
         std::env::remove_var("AIXODIA_BIND");
         assert_eq!(bind_address(), "127.0.0.1");
         std::env::set_var("AIXODIA_BIND", "0.0.0.0");

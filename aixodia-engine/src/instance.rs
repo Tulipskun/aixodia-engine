@@ -113,6 +113,7 @@ mod tests {
 
     #[test]
     fn a_name_is_a_path_segment_and_never_changes_between_lookups() {
+        let _env = crate::env_guard();
         let name = machine_name().expect("this machine can name itself");
         assert!(aixodia_state::valid_instance_name(&name), "{name}");
         assert_eq!(
@@ -154,6 +155,7 @@ mod tests {
 
     #[test]
     fn no_variable_can_rename_this_machine() {
+        let _env = crate::env_guard();
         std::env::set_var("AIXODIA_INSTANCE", "phone-2");
         let name = machine_name().expect("this machine can name itself");
         std::env::remove_var("AIXODIA_INSTANCE");

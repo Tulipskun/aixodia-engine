@@ -414,6 +414,7 @@ mod tests {
     /// running this engine never publish into one another's namespace.
     #[test]
     fn the_repository_belongs_to_whoever_signed_in() {
+        let _env = crate::env_guard();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("AIXODIA_STATE_DIR", dir.path());
         std::env::remove_var("AIXODIA_PAIR_REPO");

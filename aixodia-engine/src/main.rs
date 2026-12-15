@@ -83,6 +83,18 @@ fn init_logging() -> Arc<std::sync::RwLock<tracing_subscriber::EnvFilter>> {
     shared
 }
 
+/// Serializes tests that mutate process-global env (`AIXODIA_STATE_DIR` and
+/// friends): cargo runs them on parallel threads in one process, and two
+/// such tests racing over one variable flaked CI (the rendezvous owner test
+/// reading a state dir another test had just replaced).
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn main() {
     // Launcher subcommands (start/stop/status/…) and the one-shot `publish`
     // are blocking commands that do not need the server runtime. `serve`

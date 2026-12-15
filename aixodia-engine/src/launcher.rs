@@ -1584,6 +1584,7 @@ mod tests {
 
     #[test]
     fn gateway_mode_reads_the_written_choice() {
+        let _env = crate::env_guard();
         let dir =
             std::env::temp_dir().join(format!("aixodia-launcher-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
