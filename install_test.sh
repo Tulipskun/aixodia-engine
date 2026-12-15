@@ -210,6 +210,39 @@ else
   pass "a custom prefix leaves PATH alone"
 fi
 
+# --- a terminal gets the in-place progress bar; a pipe stays quiet ----------
+prefix=$(mktemp -d)
+fakecurl=$(mktemp -d)
+argrec=$(mktemp)
+cat > "$fakecurl/curl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${RECORD:?}"
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] && printf 'x\n' > "$out"
+FAKE
+chmod +x "$fakecurl/curl"
+testbin="$(test_path "$fakecurl")"
+RECORD="$argrec" PATH="$testbin:$PATH" script -qec "bash '$HERE/install' '$prefix'" /dev/null >/dev/null 2>&1
+if grep -q -- "--progress-bar" "$argrec"; then
+  pass "a terminal stderr gets curl's in-place progress bar"
+else
+  fail "no progress bar under a tty (args: $(tr '\n' ' ' <"$argrec"))"
+fi
+: > "$argrec"
+PATH="$testbin" RECORD="$argrec" bash "$HERE/install" "$prefix" >/dev/null 2>&1
+if grep -q -- "--progress-bar" "$argrec"; then
+  fail "a redirected stderr still asked curl for a progress bar"
+else
+  pass "a redirected stderr stays quiet"
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
   echo "all installer tests passed"

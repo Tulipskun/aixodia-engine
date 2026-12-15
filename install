@@ -108,11 +108,21 @@ trap 'rm -rf "$TMP"' EXIT
 
 # fetch <url> <dest> — downloads to a temp name and moves it into place, so a
 # binary that is currently running can still be replaced.
+#
+# On a terminal the download shows its progress in place — curl redraws one
+# line (0%..100%) instead of printing per-chunk lines — because an installer
+# that sits silent through a 40 MB download reads as hung. Redirected to a
+# log it stays quiet, one line per file.
 fetch() {
   local url="$1" dest="$2"
   log "download $(basename "$dest")"
-  curl -fsSL --retry 3 --retry-delay 2 -o "$TMP/download" "$url" \
-    || die "cannot download $url"
+  if [ -t 2 ]; then
+    curl -fL --progress-bar --retry 3 --retry-delay 2 -o "$TMP/download" "$url" \
+      || die "cannot download $url"
+  else
+    curl -fsSL --retry 3 --retry-delay 2 -o "$TMP/download" "$url" \
+      || die "cannot download $url"
+  fi
   chmod +x "$TMP/download"
   mv -f "$TMP/download" "$dest"
 }
