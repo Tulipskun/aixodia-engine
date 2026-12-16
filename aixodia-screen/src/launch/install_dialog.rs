@@ -1076,8 +1076,14 @@ mod tap_tests {
         std::thread::spawn(move || {
             let _ = tx.send(prompt_and_install(&dir_for_thread, SOCKET));
         });
-        // Let the dialog connect, configure and paint its first frame.
-        std::thread::sleep(Duration::from_millis(900));
+        // Wait until the dialog window is actually mapped (shown), rather
+        // than a fixed sleep: on a loaded runner the handshake+first frame
+        // can pass 900ms, and a tap before mapping hits nothing at all.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pane.shown_windows() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
         // Tap the middle of the INSTALL button (rect 24,232,280x44 in a
         // 640x300 window at the desktop origin).
         pane.move_pointer(164, 254);
