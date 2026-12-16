@@ -1059,6 +1059,21 @@ mod tap_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // The install command prefixes `sudo -n` off-root; a fake sudo that
+        // just execs its arguments keeps the fake apt-get in charge there
+        // too (real sudo would reset PATH to its secure_path and run the
+        // real apt-get — the test would hang for minutes on a runner).
+        let sudo = fakebin.join("sudo");
+        std::fs::write(
+            &sudo,
+            "#!/bin/sh\nif [ \"$1\" = \"-n\" ]; then shift; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let saved_path = std::env::var_os("PATH");
         std::env::set_var(
             "PATH",
