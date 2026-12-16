@@ -53,6 +53,10 @@ struct Dialog {
     hover: Option<Btn>,
     dirty: bool,
     pointer_pos: (f64, f64),
+    /// Last line of the installer log, shown while Installing so the page
+    /// reflects the real apt-get progress instead of a looping fake bar
+    /// (which read as "hung" for the whole install).
+    install_status: String,
 }
 
 /// One parsed Wayland message, owned so the read buffer can be drained
@@ -104,6 +108,7 @@ impl Dialog {
             hover: None,
             dirty: true,
             pointer_pos: (0.0, 0.0),
+            install_status: String::new(),
         };
         dialog.handshake()?;
         Ok(dialog)
@@ -412,6 +417,7 @@ impl Dialog {
             phase,
             self.hover,
             started.elapsed().as_millis() as u64,
+            &self.install_status,
         );
         self.send(
             Writer::new(self.surface, 1)
@@ -469,6 +475,11 @@ impl Dialog {
             // a socket failure at the very moment it exits cannot lose a
             // successful install (and the browser launch that follows).
             if phase == Phase::Installing {
+                let tail = install_log_tail(runtime_dir);
+                if tail != self.install_status {
+                    self.install_status = tail;
+                    self.dirty = true;
+                }
                 if let Some(ok) = installer_finished(&mut child) {
                     outcome = ok;
                     if ok {
@@ -625,6 +636,34 @@ struct Input {
     closed: bool,
 }
 
+/// The last non-empty line of the installer log (bounded read from the
+/// tail), for the Installing page. Empty while there is nothing yet.
+fn install_log_tail(runtime_dir: &Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let path = runtime_dir.join("browser-install.log");
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return String::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    let take = len.min(8192);
+    if file.seek(SeekFrom::Start(len - take)).is_err() {
+        return String::new();
+    }
+    let mut buf = vec![0u8; take as usize];
+    if file.read_exact(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
 /// The installer's result, if it has one. `None` means it is still running.
 fn installer_finished(child: &mut Option<std::process::Child>) -> Option<bool> {
     match child.as_mut() {
@@ -736,7 +775,7 @@ fn draw_centered_in_rect(
     draw_text(px, w, x, y, scale, color, text);
 }
 
-fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
+fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64, install_status: &str) {
     fill_rect(px, WIDTH, 0, 0, WIDTH as i32, HEIGHT as i32, BG);
     border_rect(
         px,
@@ -797,6 +836,17 @@ fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64) {
             fill_rect(px, WIDTH, 28, 140, 280, 10, BTN_BG);
             let filled = ((elapsed_ms / 200) % 280).min(280) as i32;
             fill_rect(px, WIDTH, 28, 140, filled, 10, ACCENT);
+            if !install_status.is_empty() {
+                let shown: String = install_status
+                    .chars()
+                    .rev()
+                    .take(36)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                draw_text(px, WIDTH, 28, 168, 2, TEXT, &shown);
+            }
         }
         Phase::Failed => {
             draw_text(px, WIDTH, 28, 30, 2, TEXT, "INSTALL FAILED");
@@ -978,7 +1028,7 @@ mod tests {
     #[test]
     fn the_ask_state_paints_title_body_and_buttons() {
         let mut px = vec![BG; (WIDTH * HEIGHT) as usize];
-        render(&mut px, Phase::Ask, None, 0);
+        render(&mut px, Phase::Ask, None, 0, "");
         let at = |x: u32, y: u32| px[(y * WIDTH + x) as usize];
         // Title strokes somewhere in the top band.
         assert!(
@@ -1020,7 +1070,13 @@ mod tests {
     #[test]
     fn the_installing_state_paints_a_progress_bar() {
         let mut px = vec![BG; (WIDTH * HEIGHT) as usize];
-        render(&mut px, Phase::Installing, None, 800);
+        render(
+            &mut px,
+            Phase::Installing,
+            None,
+            800,
+            "Setting up chromium (1:156.0) ...",
+        );
         let at = |x: u32, y: u32| px[(y * WIDTH + x) as usize];
         // Ten pixels into the bar at 800ms (800/200 % 280 = 4px in, so the
         // bar covers x=28..32); just past it stays the track colour.
