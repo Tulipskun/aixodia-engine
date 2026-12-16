@@ -568,9 +568,16 @@ impl Dialog {
             return;
         }
         if message.object == self.pointer && (message.opcode == 2 || message.opcode == 0) {
+            // wl_pointer.enter is (serial, surface, x, y) but motion is
+            // (time, x, y): one fewer uint. Reading motion with enter's
+            // shape shifted the coordinates — the x read here was the real
+            // y and y read past the end as 0 — so taps never landed on a
+            // button (hover and clicks both missed, every time).
             let mut args = Args::new(&message.body);
-            let _serial = args.uint();
-            let _arg = args.uint();
+            let _first = args.uint();
+            if message.opcode == 0 {
+                let _surface = args.uint();
+            }
             let x = args.fixed();
             let y = args.fixed();
             self.pointer_pos = (x, y);
@@ -1019,5 +1026,79 @@ mod tests {
         // bar covers x=28..32); just past it stays the track colour.
         assert_eq!(at(30, 144), ACCENT);
         assert_eq!(at(200, 144), BTN_BG);
+    }
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+    use crate::frame::Button;
+    use crate::wayland::{Pane, SOCKET};
+
+    #[test]
+    fn tapping_install_spawns_the_installer() {
+        // Fake apt-get first on PATH: the install command is
+        // `apt-get update && apt-get install -y chromium`, run via /bin/sh.
+        let scratch = std::env::temp_dir().join(format!(
+            "aixodia-dialog-tap-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let fakebin = scratch.join("bin");
+        std::fs::create_dir_all(&fakebin).unwrap();
+        let record = scratch.join("apt-calls.txt");
+        let apt = fakebin.join("apt-get");
+        std::fs::write(
+            &apt,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", record.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let saved_path = std::env::var_os("PATH");
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                fakebin.display(),
+                saved_path.as_deref().unwrap_or_default().to_string_lossy()
+            ),
+        );
+
+        let pane = Pane::open(1280, 720).expect("pane opens");
+        let runtime = pane.dir().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir_for_thread = runtime.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(prompt_and_install(&dir_for_thread, SOCKET));
+        });
+        // Let the dialog connect, configure and paint its first frame.
+        std::thread::sleep(Duration::from_millis(900));
+        // Tap the middle of the INSTALL button (rect 24,232,280x44 in a
+        // 640x300 window at the desktop origin).
+        pane.move_pointer(164, 254);
+        pane.button(Button::Left, true);
+        std::thread::sleep(Duration::from_millis(150));
+        pane.button(Button::Left, false);
+
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("dialog thread finished");
+        if let Some(saved) = saved_path {
+            std::env::set_var("PATH", saved);
+        }
+        assert!(outcome, "the dialog reports a successful install");
+        let calls = std::fs::read_to_string(&record).expect("fake apt-get was invoked");
+        assert!(calls.contains("update"), "apt-get update ran: {calls}");
+        assert!(calls.contains("install"), "apt-get install ran: {calls}");
+        assert!(
+            runtime.join("browser-install.log").exists(),
+            "the install log was created"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
