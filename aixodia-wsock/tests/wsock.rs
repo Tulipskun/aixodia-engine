@@ -335,6 +335,33 @@ async fn read_frame_unmasks_client_frames() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn a_network_connection_requires_masked_frames_but_a_relay_does_not() {
+    // Default: an unmasked client frame is rejected (RFC 6455 §5.1).
+    let (mut client_end, server_end) = tokio::io::duplex(4096);
+    let mut strict = ServerConn::new(server_end);
+    write_frame(&mut client_end, OP_TEXT, b"hello")
+        .await
+        .expect("write unmasked");
+    let err = strict
+        .read_message()
+        .await
+        .expect_err("unmasked must be refused");
+    assert!(err.to_string().contains("unmasked"), "err = {err}");
+
+    // Relay: the peer is our own server-style writer, so unmasked is the
+    // only thing it ever sends — accepted when the caller opts out.
+    let (mut relay_end, server_end) = tokio::io::duplex(4096);
+    let mut relaxed = ServerConn::new(server_end);
+    relaxed.set_require_mask(false);
+    write_frame(&mut relay_end, OP_TEXT, b"hello")
+        .await
+        .expect("write unmasked");
+    let (op, payload) = relaxed.read_message().await.expect("relay frame reads");
+    assert_eq!(op, OP_TEXT);
+    assert_eq!(payload, b"hello");
+}
+
+#[tokio::test]
 async fn client_echoes_with_masked_frames_and_auth_header() {
     let url = spawn_server(|mut conn| {
         Box::pin(async move {

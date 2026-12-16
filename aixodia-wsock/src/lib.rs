@@ -296,6 +296,10 @@ pub struct ServerConn<S> {
     stream: S,
     /// How long a read waits for any frame. `None` waits forever.
     liveness: Option<Duration>,
+    /// RFC 6455 §5.1: client frames must arrive masked. On by default for a
+    /// network connection; an in-process relay whose "client" is our own
+    /// server-style writer (which correctly writes unmasked) turns it off.
+    require_mask: bool,
 }
 
 impl<S> ServerConn<S> {
@@ -303,7 +307,16 @@ impl<S> ServerConn<S> {
         Self {
             stream,
             liveness: None,
+            require_mask: true,
         }
+    }
+
+    /// Whether incoming frames must be masked. Default true (a network
+    /// client). Set false only for an in-process relay peer that is our own
+    /// writer: masking is a wire rule between a client and a server, and
+    /// inside one process the "client" frame is fabricated server-side.
+    pub fn set_require_mask(&mut self, require: bool) {
+        self.require_mask = require;
     }
 
     /// Makes `read_message` give up when no frame of any kind arrives within
@@ -334,11 +347,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ServerConn<S> {
     /// frame as [`Error::Closed`] so callers have one way to notice the end.
     pub async fn read_message(&mut self) -> Result<(u8, Vec<u8>)> {
         let liveness = self.liveness;
+        let require_mask = self.require_mask;
         let stream = &mut self.stream;
         let read = async move {
             let mut fragments: Option<(u8, Vec<u8>)> = None;
             loop {
-                let (fin, op, payload) = read_frame_full(stream, true).await?;
+                let (fin, op, payload) = read_frame_full(stream, require_mask).await?;
                 match op {
                     OP_PING | OP_PONG | OP_CLOSE => {
                         if !fin || payload.len() > 125 {
@@ -414,6 +428,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ServerConn<S> {
                 half: read,
                 writer: writer.clone(),
                 liveness: self.liveness,
+                require_mask: self.require_mask,
             },
             writer,
         )
@@ -425,23 +440,30 @@ pub struct MessageReader<R, W> {
     half: R,
     writer: MessageWriter<W>,
     liveness: Option<Duration>,
+    require_mask: bool,
 }
 
 impl<R, W> MessageReader<R, W> {
     pub fn set_liveness(&mut self, d: Duration) {
         self.liveness = Some(d);
     }
+
+    /// See `ServerConn::set_require_mask`.
+    pub fn set_require_mask(&mut self, require: bool) {
+        self.require_mask = require;
+    }
 }
 
 impl<R: AsyncRead + Unpin + Send, W: AsyncWrite + Unpin + Send> MessageReader<R, W> {
     pub async fn read_message(&mut self) -> Result<(u8, Vec<u8>)> {
         let liveness = self.liveness;
+        let require_mask = self.require_mask;
         let half = &mut self.half;
         let writer = &self.writer;
         let read = async move {
             let mut fragments: Option<(u8, Vec<u8>)> = None;
             loop {
-                let (fin, op, payload) = read_frame_full(half, true).await?;
+                let (fin, op, payload) = read_frame_full(half, require_mask).await?;
                 match op {
                     OP_PING | OP_PONG | OP_CLOSE => {
                         if !fin || payload.len() > 125 {

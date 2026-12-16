@@ -407,6 +407,20 @@ impl Server {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        self.attach_inner(stream, id, cols, rows, true).await
+    }
+
+    async fn attach_inner<S>(
+        self: &Arc<Self>,
+        stream: S,
+        id: String,
+        cols: i64,
+        rows: i64,
+        require_mask: bool,
+    ) -> Result<(), aixodia_wsock::Error>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (id, c, r) = wire_size(id, cols, rows);
         let (session, kick) = match self.acquire(&id, c, r) {
             Ok(pair) => pair,
@@ -417,7 +431,9 @@ impl Server {
         self.logf(format!("terminal {id}: attach {eff_cols}x{eff_rows}"));
 
         let (rx, sub_id, replay) = subscribe(&session, eff_rows);
-        let (mut reader, writer) = aixodia_wsock::ServerConn::new(stream).split();
+        let mut conn = aixodia_wsock::ServerConn::new(stream);
+        conn.set_require_mask(require_mask);
+        let (mut reader, writer) = conn.split();
         if !greet(&writer, &session, &id, eff_cols, eff_rows, &replay).await {
             session.detach(sub_id);
             return Ok(());
@@ -525,6 +541,12 @@ impl Server {
     }
 
     /// Serves an already-upgraded connection from the relay's transport.
+    ///
+    /// The relay peer is the room adapter's own server-style writer, which
+    /// correctly writes frames unmasked — masking is a rule for a network
+    /// client facing a server, not for a frame fabricated inside this
+    /// process. Requiring it here rejected every relayed keystroke and left
+    /// the terminal stuck on "Connecting…".
     pub async fn attach_stream<S>(
         self: &Arc<Self>,
         stream: S,
@@ -535,6 +557,6 @@ impl Server {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.attach(stream, id, cols, rows).await
+        self.attach_inner(stream, id, cols, rows, false).await
     }
 }
