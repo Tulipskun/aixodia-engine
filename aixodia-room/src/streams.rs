@@ -161,7 +161,13 @@ impl Streams {
                 };
                 let end = match result {
                     Ok(()) => out.send(Kind::End, Bytes::new()).await,
-                    Err(err) => out.send(Kind::Error, Bytes::from(err.to_string())).await,
+                    Err(err) => {
+                        // The error text goes to the phone as the stream
+                        // error; log it here too or the server log stays
+                        // silent while the client shows the failure.
+                        tracing::warn!(?channel, %err, "room stream failed");
+                        out.send(Kind::Error, Bytes::from(err.to_string())).await
+                    }
                 };
                 if let Err(err) = end {
                     tracing::debug!(%err, ?channel, "room stream closed");

@@ -131,7 +131,15 @@ pub(crate) async fn terminal(
             .attach_stream(term, opening.id, opening.cols, opening.rows)
             .await
     });
-    let (mut reader, writer) = ServerConn::new(relay).split();
+    // Both ends of this relay are our own server-style writers, which write
+    // frames unmasked by design; the reader on this end must accept them or
+    // every terminal frame is refused as "client frame arrived unmasked"
+    // (the error then travels back to the phone as the stream error text,
+    // with nothing logged here). Masking is a network-client rule; this
+    // duplex never leaves the process.
+    let mut relay_conn = ServerConn::new(relay);
+    relay_conn.set_require_mask(false);
+    let (mut reader, writer) = relay_conn.split();
     let to_shell = async {
         while let Some(message) = input.socket_message().await? {
             match message {
