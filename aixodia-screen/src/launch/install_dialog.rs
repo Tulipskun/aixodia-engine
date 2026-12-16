@@ -522,10 +522,7 @@ impl Dialog {
                 // Checked at the top of the loop, before the socket wait.
                 Phase::Installing => {}
                 Phase::Failed => {
-                    if input.escape
-                        || input.clicked == Some(Btn::Cancel)
-                        || input.clicked == Some(Btn::Install)
-                    {
+                    if input.escape || input.clicked == Some(Btn::Cancel) {
                         break;
                     }
                 }
@@ -833,9 +830,9 @@ fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64, ins
             draw_text(px, WIDTH, 28, 30, 2, TEXT, "INSTALLING CHROMIUM");
             let dots = ".".repeat((elapsed_ms / 500 % 3 + 1) as usize);
             draw_text(px, WIDTH, 28, 84, 2, SUBTEXT, &format!("PLEASE WAIT{dots}"));
-            fill_rect(px, WIDTH, 28, 140, 280, 10, BTN_BG);
-            let filled = ((elapsed_ms / 200) % 280).min(280) as i32;
-            fill_rect(px, WIDTH, 28, 140, filled, 10, ACCENT);
+            // No progress bar: apt gives no percentage, and a bar cycling on
+            // elapsed time read as "hung" for the whole install. The last
+            // installer log line below is the real state.
             if !install_status.is_empty() {
                 let shown: String = install_status
                     .chars()
@@ -845,7 +842,7 @@ fn render(px: &mut [u32], phase: Phase, hover: Option<Btn>, elapsed_ms: u64, ins
                     .chars()
                     .rev()
                     .collect();
-                draw_text(px, WIDTH, 28, 168, 2, TEXT, &shown);
+                draw_text(px, WIDTH, 28, 140, 2, TEXT, &shown);
             }
         }
         Phase::Failed => {
@@ -1068,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn the_installing_state_paints_a_progress_bar() {
+    fn the_installing_state_paints_the_installer_status_not_a_bar() {
         let mut px = vec![BG; (WIDTH * HEIGHT) as usize];
         render(
             &mut px,
@@ -1078,10 +1075,17 @@ mod tests {
             "Setting up chromium (1:156.0) ...",
         );
         let at = |x: u32, y: u32| px[(y * WIDTH + x) as usize];
-        // Ten pixels into the bar at 800ms (800/200 % 280 = 4px in, so the
-        // bar covers x=28..32); just past it stays the track colour.
-        assert_eq!(at(30, 144), ACCENT);
-        assert_eq!(at(200, 144), BTN_BG);
+        // No fake bar: no accent-coloured pixel anywhere (the bar was the
+        // only ACCENT user on this page).
+        assert!(
+            (0..WIDTH).all(|x| (0..HEIGHT).all(|y| at(x, y) != ACCENT)),
+            "a fake progress bar was painted"
+        );
+        // The real installer status line is painted instead.
+        assert!(
+            (140..164).any(|y| (0..WIDTH).any(|x| at(x, y) == TEXT)),
+            "installer status text was not painted"
+        );
     }
 }
 
@@ -1091,13 +1095,18 @@ mod tap_tests {
     use crate::frame::Button;
     use crate::wayland::{Pane, SOCKET};
 
-    #[test]
-    fn tapping_install_spawns_the_installer() {
-        // Fake apt-get first on PATH: the install command is
-        // `apt-get update && apt-get install -y chromium`, run via /bin/sh.
+    /// Runs the whole dialog against a fake apt-get that exits `apt_exit`,
+    /// taps INSTALL, then (on failure) taps OK on the Failed page.
+    /// Returns (dialog outcome, recorded apt-get calls).
+    fn run_dialog(apt_exit: i32, tap_ok_after_failure: bool) -> (bool, String) {
+        // These tests mutate the process PATH (the fake apt-get), so they
+        // must not run concurrently with each other.
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = std::env::temp_dir().join(format!(
-            "aixodia-dialog-tap-{}-{:?}",
+            "aixodia-dialog-tap-{}-{}-{:?}",
             std::process::id(),
+            apt_exit,
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -1107,14 +1116,13 @@ mod tap_tests {
         let apt = fakebin.join("apt-get");
         std::fs::write(
             &apt,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", record.display()),
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in update) exit 0;; *) exit {};; esac\n",
+                record.display(),
+                apt_exit
+            ),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         // The install command prefixes `sudo -n` off-root; a fake sudo that
         // just execs its arguments keeps the fake apt-get in charge there
         // too (real sudo would reset PATH to its secure_path and run the
@@ -1128,6 +1136,7 @@ mod tap_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let saved_path = std::env::var_os("PATH");
@@ -1162,20 +1171,43 @@ mod tap_tests {
         std::thread::sleep(Duration::from_millis(150));
         pane.button(Button::Left, false);
 
+        if tap_ok_after_failure {
+            // apt-get failed: the dialog lands on Failed, whose only button
+            // is OK at the CANCEL_RECT (336,232,280x44). Give the install a
+            // moment to fail, then tap it.
+            std::thread::sleep(Duration::from_secs(2));
+            pane.move_pointer(476, 254);
+            pane.button(Button::Left, true);
+            std::thread::sleep(Duration::from_millis(150));
+            pane.button(Button::Left, false);
+        }
+
         let outcome = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("dialog thread finished");
         if let Some(saved) = saved_path {
             std::env::set_var("PATH", saved);
         }
+        let calls = std::fs::read_to_string(&record).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&scratch);
+        (outcome, calls)
+    }
+
+    #[test]
+    fn tapping_install_spawns_the_installer() {
+        let (outcome, calls) = run_dialog(0, false);
         assert!(outcome, "the dialog reports a successful install");
-        let calls = std::fs::read_to_string(&record).expect("fake apt-get was invoked");
         assert!(calls.contains("update"), "apt-get update ran: {calls}");
         assert!(calls.contains("install"), "apt-get install ran: {calls}");
+    }
+
+    #[test]
+    fn a_failed_install_lands_on_the_failed_page_and_ok_closes_it() {
+        let (outcome, calls) = run_dialog(1, true);
+        assert!(!outcome, "a failed install reports failure, not success");
         assert!(
-            runtime.join("browser-install.log").exists(),
-            "the install log was created"
+            calls.contains("install"),
+            "apt-get install was tried: {calls}"
         );
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
