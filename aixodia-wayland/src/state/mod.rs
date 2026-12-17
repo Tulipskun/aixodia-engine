@@ -486,21 +486,21 @@ impl State {
     }
 
     pub(crate) fn remove_window_for_surface(&mut self, client: usize, surface: u32) {
+        if let Some((over_client, over_surface)) = self.pointer.over {
+            if over_client == client && over_surface == surface {
+                self.pointer.over = None;
+            }
+        }
+        if let Some((focus_client, focus_surface)) = self.keyboard_focus {
+            if focus_client == client && focus_surface == surface {
+                self.keyboard_focus = None;
+            }
+        }
         let before = self.windows.len();
         self.windows
             .retain(|window| !(window.client == client && window.surface == surface));
         if self.windows.len() != before {
             self.fix_window_indices();
-            if let Some((over_client, over_surface)) = self.pointer.over {
-                if over_client == client && over_surface == surface {
-                    self.pointer.over = None;
-                }
-            }
-            if let Some((focus_client, focus_surface)) = self.keyboard_focus {
-                if focus_client == client && focus_surface == surface {
-                    self.keyboard_focus = None;
-                }
-            }
             self.dirty = true;
             self.reconcile();
         }
@@ -541,6 +541,12 @@ impl State {
                     Some(Object::XdgSurface { surface, .. }) => *surface,
                     _ => continue,
                 };
+                if !matches!(
+                    self.clients[index].objects.get(&surface),
+                    Some(Object::Surface(_))
+                ) {
+                    continue;
+                }
                 // The client's declared window bounds ride on the xdg_surface
                 // object: they usually arrive before the first commit, when no
                 // window record exists to keep them.

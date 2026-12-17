@@ -1256,6 +1256,26 @@ mod tests {
     }
 
     #[test]
+    fn destroying_wl_surface_drops_window_without_recreating() {
+        let (mut compositor, theirs) = setup(800);
+        create_toplevel(&mut compositor, &theirs);
+        assert_eq!(compositor.state.windows.len(), 1);
+        request(&theirs, Writer::new(5, 0).finish());
+        settle(&mut compositor);
+        assert!(compositor.state.windows.is_empty());
+    }
+
+    #[test]
+    fn remove_window_for_surface_clears_focus_without_window() {
+        let (mut compositor, _) = setup(800);
+        compositor.state.pointer.over = Some((0, 5));
+        compositor.state.keyboard_focus = Some((0, 5));
+        compositor.state.remove_window_for_surface(0, 5);
+        assert_eq!(compositor.state.pointer.over, None);
+        assert_eq!(compositor.state.keyboard_focus, None);
+    }
+
+    #[test]
     fn taskbar_hides_unmapped_window_entries() {
         let (mut empty, _) = setup(800);
         empty.state.compose();
