@@ -302,13 +302,13 @@ impl State {
     pub(super) fn click_desktop_tile(&mut self, pressed: bool) -> std::io::Result<bool> {
         if pressed {
             let mapped: Vec<usize> = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, window)| window.mapped)
-            .map(|(i, _)| i)
-            .collect();
-        if let Some(task) = crate::desktop::bar_at(
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, window)| window.mapped)
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(task) = crate::desktop::bar_at(
                 self.pointer.x,
                 self.pointer.y,
                 self.width,
@@ -322,10 +322,10 @@ impl State {
                         }
                     }
                     crate::desktop::Task::Raise(bar_index) => {
-                    if let Some(&window) = mapped.get(bar_index) {
-                        self.raise_window(window)?;
+                        if let Some(&window) = mapped.get(bar_index) {
+                            self.raise_window(window)?;
+                        }
                     }
-                }
                 }
                 return Ok(true);
             }
