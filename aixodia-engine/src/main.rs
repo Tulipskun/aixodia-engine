@@ -7,7 +7,6 @@
 //! directory.
 
 mod auth;
-mod devices;
 mod gateway;
 mod gateway_config;
 mod handover;
@@ -249,8 +248,7 @@ async fn run(cancel: CancellationToken) -> anyhow::Result<()> {
         .router()
         .merge(screen::router(screen.clone()))
         .merge(terminal.router())
-        .merge(update_api::router())
-        .merge(devices::Devices::new(store.clone()).await?.router());
+        .merge(update_api::router());
     let room = aixodia_room::router(aixodia_room::Config::new(
         api.clone(),
         terminal.clone(),

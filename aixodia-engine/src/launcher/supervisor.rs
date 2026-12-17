@@ -181,8 +181,6 @@ pub(crate) fn supervise() -> i32 {
         "ACCESS_APP_AUD",
         "ALLOWED_ORIGINS",
         "ALLOWED_GITHUB_USERS",
-        "AIXODIA_MCP_UPSTREAM",
-        "AIXODIA_DEVICE_TUNNELS",
         "AIXODIA_TMUX",
         "GITHUB_CLIENT_ID",
         "GITHUB_CLIENT_SECRET",

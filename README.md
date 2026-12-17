@@ -193,7 +193,7 @@ There is one credential, and this machine decides it:
 
 `/healthz` and a socket dial carrying a handler-minted ticket are the only
 unauthenticated routes. Everything else — files, settings, logs,
-devices, terminal, screen, `/room` — answers only the owner. A browser that
+terminal, screen, `/room` — answers only the owner. A browser that
 asks for HTML without a credential gets a sign-in page that says which login
 to use; anything else gets
 `401 {"error":"unauthorized","code":"PAIR_REQUIRED"}`.
@@ -222,7 +222,7 @@ The app signs in with GitHub, asks GitHub who it is, reads
 It uses the saved URL for normal reconnects. If a Quick Tunnel URL rotates,
 discover the engine again from the app's sign-in flow.
 
-The machine's own state (settings, MCP upstream and device list,
+The machine's own state (settings,
 handover note) lives in `aixodia-local.db` in that same directory, and the
 log tail is read from `engine.log` beside it.
 
