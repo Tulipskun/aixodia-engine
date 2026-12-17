@@ -223,7 +223,16 @@ impl State {
             // "is this the only window?" of a list that does not have it yet answers
             // no — measured as a browser told 0,0 and left at its own 1018-pixel
             // width with the desktop showing down its right side.
-            let alone = self.windows.len() <= 1;
+            let target_surface = match self.clients[index].objects.get(&xdg_surface) {
+            Some(Object::XdgSurface { surface, .. }) => Some(*surface),
+            _ => None,
+        };
+        let alone = self
+            .windows
+            .iter()
+            .filter(|window| window.mapped || (window.client == index && Some(window.surface) == target_surface))
+            .count()
+            <= 1;
             // A window is given the desktop above the taskbar and not the whole
             // display: a bar under a window's last forty pixels is a bar nobody can
             // click, and it is drawn after the windows anyway.
@@ -428,6 +437,7 @@ impl State {
         let titles: Vec<&str> = self
             .windows
             .iter()
+            .filter(|window| window.mapped)
             .map(|window| window.title.as_str())
             .collect();
         crate::desktop::draw_bar(&mut self.frame, self.width, self.height, &titles, None);

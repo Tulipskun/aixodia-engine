@@ -1214,4 +1214,56 @@ mod tests {
         assert!(compositor.pump_ready().is_ok());
         assert_eq!(compositor.state.clients.len(), 1);
     }
+
+    fn create_toplevel(compositor: &mut Compositor, theirs: &UnixStream) {
+        request(theirs, Writer::new(1, 1).uint(2).finish());
+        settle(compositor);
+        for (name, iface, id) in [(1u32, "wl_compositor", 3u32), (6, "xdg_wm_base", 4)] {
+            request(
+                theirs,
+                Writer::new(2, 0)
+                    .uint(name)
+                    .string(Some(iface))
+                    .uint(4)
+                    .uint(id)
+                    .finish(),
+            );
+        }
+        request(theirs, Writer::new(3, 0).uint(5).finish());
+        request(theirs, Writer::new(4, 2).uint(6).uint(5).finish());
+        request(theirs, Writer::new(6, 1).uint(7).finish());
+        settle(compositor);
+    }
+
+    #[test]
+    fn destroying_xdg_toplevel_drops_the_window() {
+        let (mut compositor, theirs) = setup(800);
+        create_toplevel(&mut compositor, &theirs);
+        assert_eq!(compositor.state.windows.len(), 1);
+        request(&theirs, Writer::new(7, 0).finish());
+        settle(&mut compositor);
+        assert!(compositor.state.windows.is_empty());
+    }
+
+    #[test]
+    fn destroying_xdg_surface_drops_the_window() {
+        let (mut compositor, theirs) = setup(800);
+        create_toplevel(&mut compositor, &theirs);
+        assert_eq!(compositor.state.windows.len(), 1);
+        request(&theirs, Writer::new(6, 0).finish());
+        settle(&mut compositor);
+        assert!(compositor.state.windows.is_empty());
+    }
+
+    #[test]
+    fn taskbar_hides_unmapped_window_entries() {
+        let (mut empty, _) = setup(800);
+        empty.state.compose();
+        let (mut compositor, theirs) = setup(800);
+        create_toplevel(&mut compositor, &theirs);
+        assert_eq!(compositor.state.windows.len(), 1);
+        assert!(!compositor.state.windows[0].mapped);
+        compositor.state.compose();
+        assert_eq!(compositor.state.frame, empty.state.frame);
+    }
 }

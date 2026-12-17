@@ -470,17 +470,39 @@ impl State {
     pub(crate) fn fix_window_indices(&mut self) {
         for (client_index, client) in self.clients.iter_mut().enumerate() {
             for (id, object) in client.objects.iter_mut() {
-                let slot = match object {
-                    Object::Surface(surface) => &mut surface.window,
-                    Object::XdgSurface { window, .. } => window,
+                let (surface_id, slot) = match object {
+                    Object::Surface(surface) => (*id, &mut surface.window),
+                    Object::XdgSurface {
+                        surface, window, ..
+                    } => (*surface, window),
                     _ => continue,
                 };
-                let surface_id = *id;
                 *slot = self
                     .windows
                     .iter()
                     .position(|w| w.client == client_index && w.surface == surface_id);
             }
+        }
+    }
+
+    pub(crate) fn remove_window_for_surface(&mut self, client: usize, surface: u32) {
+        let before = self.windows.len();
+        self.windows
+            .retain(|window| !(window.client == client && window.surface == surface));
+        if self.windows.len() != before {
+            self.fix_window_indices();
+            if let Some((over_client, over_surface)) = self.pointer.over {
+                if over_client == client && over_surface == surface {
+                    self.pointer.over = None;
+                }
+            }
+            if let Some((focus_client, focus_surface)) = self.keyboard_focus {
+                if focus_client == client && focus_surface == surface {
+                    self.keyboard_focus = None;
+                }
+            }
+            self.dirty = true;
+            self.reconcile();
         }
     }
 

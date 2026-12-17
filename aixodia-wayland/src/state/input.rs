@@ -301,12 +301,19 @@ impl State {
     /// Returns whether the click belonged to the desktop rather than a window.
     pub(super) fn click_desktop_tile(&mut self, pressed: bool) -> std::io::Result<bool> {
         if pressed {
-            if let Some(task) = crate::desktop::bar_at(
+            let mapped: Vec<usize> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| window.mapped)
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(task) = crate::desktop::bar_at(
                 self.pointer.x,
                 self.pointer.y,
                 self.width,
                 self.height,
-                self.windows.len(),
+                mapped.len(),
             ) {
                 match task {
                     crate::desktop::Task::Open(app) => {
@@ -314,7 +321,11 @@ impl State {
                             let _ = launcher.send(app);
                         }
                     }
-                    crate::desktop::Task::Raise(window) => self.raise_window(window)?,
+                    crate::desktop::Task::Raise(bar_index) => {
+                    if let Some(&window) = mapped.get(bar_index) {
+                        self.raise_window(window)?;
+                    }
+                }
                 }
                 return Ok(true);
             }

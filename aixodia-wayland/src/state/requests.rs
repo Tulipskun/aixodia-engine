@@ -414,7 +414,11 @@ impl State {
                 }
             }
             (Interface::XdgSurface, 0) => {
-                self.clients[index].objects.remove(&object);
+                if let Some(Object::XdgSurface { surface, .. }) =
+                    self.clients[index].objects.remove(&object)
+                {
+                    self.remove_window_for_surface(index, surface);
+                }
             }
             _ => self.ignored(interface, opcode)?,
         }
@@ -551,7 +555,16 @@ impl State {
                 }
             }
             (Interface::XdgToplevel, 0) => {
-                self.clients[index].objects.remove(&object);
+                if let Some(Object::XdgToplevel { xdg_surface, .. }) =
+                    self.clients[index].objects.remove(&object)
+                {
+                    if let Some(Object::XdgSurface { surface, .. }) =
+                        self.clients[index].objects.get(&xdg_surface)
+                    {
+                        let surface = *surface;
+                        self.remove_window_for_surface(index, surface);
+                    }
+                }
             }
             _ => self.ignored(interface, opcode)?,
         }
@@ -808,9 +821,7 @@ impl State {
                 // Only THIS client's window for this surface: surface ids
                 // are per-connection, so matching another client's window
                 // removed theirs and shifted every index after it.
-                self.windows
-                    .retain(|window| !(window.client == index && window.surface == object));
-                self.fix_window_indices();
+                self.remove_window_for_surface(index, object);
                 self.popups.retain(|popup| popup.surface != object);
                 if let Some(grab) = self.pointer.grab {
                     let grabbed = self.popups.iter().any(|popup| popup.object == grab);
