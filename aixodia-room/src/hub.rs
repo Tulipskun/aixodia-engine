@@ -9,7 +9,7 @@
 //! given names.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, Notify, RwLock};
@@ -96,6 +96,18 @@ pub(crate) enum Admission {
     Occupied,
 }
 
+pub(crate) struct ReceiverTasks {
+    recv: tokio::task::JoinHandle<()>,
+    keepalive: tokio::task::JoinHandle<()>,
+}
+
+impl ReceiverTasks {
+    fn abort(self) {
+        self.recv.abort();
+        self.keepalive.abort();
+    }
+}
+
 pub(crate) struct Hub {
     /// Bound on first use and then reused while the session token it was
     /// sealed with is unchanged: the engine's NAT is port-preserving, so the
@@ -106,7 +118,7 @@ pub(crate) struct Hub {
     routes: Routes,
     /// The socket is read by one task for the whole process. Tying that task
     /// to the first session made it die with it and left the socket unread.
-    receiver_started: AtomicBool,
+    receiver_tasks: Mutex<Option<ReceiverTasks>>,
     generation: AtomicU64,
     occupant: Mutex<Option<Occupant>>,
 }
@@ -116,7 +128,7 @@ impl Hub {
         Self {
             direct: RwLock::new(None),
             routes: Arc::new(Mutex::new(None)),
-            receiver_started: AtomicBool::new(false),
+            receiver_tasks: Mutex::new(None),
             generation: AtomicU64::new(0),
             occupant: Mutex::new(None),
         }
@@ -144,6 +156,14 @@ impl Hub {
         let entry = slot.get_or_insert_with(|| (key, bound.clone()));
         if entry.0 != key {
             *entry = (key, bound);
+            if let Some(old) = self
+                .receiver_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                old.abort();
+            }
         }
         Some(entry.1.clone())
     }
@@ -189,13 +209,18 @@ impl Hub {
 
     /// Start the process-lifetime socket readers, once.
     pub(crate) fn start_receiver(&self, direct: &Direct, shutdown: CancellationToken) {
-        if self.receiver_started.swap(true, Ordering::SeqCst) {
+        let mut tasks = self
+            .receiver_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tasks.is_some() {
             return;
         }
-        direct
+        let recv = direct
             .socket
             .clone()
             .spawn_recv(self.routes.clone(), shutdown.clone());
-        direct.socket.clone().spawn_keepalive(shutdown);
+        let keepalive = direct.socket.clone().spawn_keepalive(shutdown);
+        *tasks = Some(ReceiverTasks { recv, keepalive });
     }
 }

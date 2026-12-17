@@ -69,6 +69,7 @@ const PRIME_RADIUS: u16 = 32;
 const HEADER_LEN: usize = 1 + 1 + 8 + 4 + 2 + 2;
 const CHUNK_MAX: usize = 1200;
 const FRAG_EXPIRY: Duration = Duration::from_secs(5);
+const MAX_ASSEMBLED: usize = 64 * 1024;
 
 /// Key for the UDP sealing, derived from the shared session token.
 ///
@@ -101,8 +102,12 @@ impl ReplayWindow {
             return true;
         }
         if counter > self.max {
-            let shift = (counter - self.max).min(63) as u32;
-            self.seen = (self.seen << shift) | 1;
+            let delta = counter - self.max;
+            if delta >= 64 {
+                self.seen = 1;
+            } else {
+                self.seen = (self.seen << delta) | 1;
+            }
             self.max = counter;
             return true;
         }
@@ -146,7 +151,6 @@ impl Reassembler {
         // fragment count is a request for memory, not a fact.
         const MAX_PARTIALS: usize = 64;
         const MAX_CHUNKS: u16 = 64;
-        const MAX_ASSEMBLED: usize = 64 * 1024;
         if count == 0 || count > MAX_CHUNKS || index >= count {
             return None;
         }
@@ -276,6 +280,15 @@ impl DirectUdp {
         if let Ok(mut last) = self.last_rx.lock() {
             *last = None;
         }
+        if let Ok(mut window) = self.recv_window.lock() {
+            *window = None;
+        }
+        if let Ok(mut reassembler) = self.reassembler.lock() {
+            *reassembler = Reassembler::default();
+        }
+        if let Ok(mut priming) = self.priming.lock() {
+            *priming = None;
+        }
         self.prime_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -294,6 +307,14 @@ impl DirectUdp {
     /// learned phone address. False when no peer is known yet or the
     /// socket refuses — the caller falls back to the WebSocket.
     pub(crate) async fn send_packet(&self, packet: &[u8]) -> bool {
+        if packet.len() > MAX_ASSEMBLED {
+            tracing::warn!(
+                len = packet.len(),
+                max = MAX_ASSEMBLED,
+                "room udp: packet exceeds MAX_ASSEMBLED"
+            );
+            return false;
+        }
         let Some(peer) = self.peer.lock().ok().and_then(|peer| *peer) else {
             return false;
         };
@@ -344,7 +365,13 @@ impl DirectUdp {
         let mut datagram = Vec::with_capacity(12 + sealed.len());
         datagram.extend_from_slice(&nonce);
         datagram.extend_from_slice(&sealed);
-        self.socket.send_to(&datagram, peer).await.is_ok()
+        match self.socket.send_to(&datagram, peer).await {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::error!(%err, %peer, "room udp: send_to failed");
+                false
+            }
+        }
     }
 
     fn open(&self, datagram: &[u8]) -> Option<(u8, u64, u32, u16, u16, Vec<u8>)> {
@@ -408,7 +435,11 @@ impl DirectUdp {
     /// into their channel links. Routes come from the live-session
     /// slot (set/cleared by serve()); with no live session, DATA is
     /// dropped but HELLO/PING still get answers.
-    pub(crate) fn spawn_recv(self, routes: Routes, shutdown: tokio_util::sync::CancellationToken) {
+    pub(crate) fn spawn_recv(
+        self,
+        routes: Routes,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             loop {
@@ -457,7 +488,11 @@ impl DirectUdp {
                                             .map(|active| active.channels[channel as usize].clone())
                                     });
                                     if let Some(sender) = sender {
-                                        let _ = sender.send(Event::Packet(seq, packet)).await;
+                                        if let Err(err) =
+                                            sender.try_send(Event::Packet(seq, packet))
+                                        {
+                                            tracing::warn!(%err, ?channel, seq, "room udp: dropping packet because channel is full or closed");
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -469,7 +504,7 @@ impl DirectUdp {
                     _ => {}
                 }
             }
-        });
+        })
     }
 
     /// Keep this socket's NAT mapping alive: a short fire-and-forget
@@ -480,7 +515,10 @@ impl DirectUdp {
     /// to that exact endpoint). The STUN response is ignored by the
     /// recv loop (undecryptable debug line); only the outbound packet
     /// matters -- it refreshes the endpoint-independent mapping.
-    pub(crate) fn spawn_keepalive(self, shutdown: tokio_util::sync::CancellationToken) {
+    pub(crate) fn spawn_keepalive(
+        self,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             loop {
@@ -500,7 +538,7 @@ impl DirectUdp {
                     .send_to(&request, ("stun.l.google.com", 19302))
                     .await;
             }
-        });
+        })
     }
 
     /// Probe the phone's advertised endpoint and a small neighbourhood
@@ -539,6 +577,11 @@ impl DirectUdp {
                 }
                 for target in neighbourhood(peer, PRIME_RADIUS) {
                     if !direct.seal_send(target, T_HELLO, b"probe", 0, 0, 1).await {
+                        let _ = direct.priming.lock().map(|mut slot| {
+                            if *slot == Some((peer, gen)) {
+                                *slot = None;
+                            }
+                        });
                         return;
                     }
                 }
@@ -695,5 +738,48 @@ mod tests {
             reassembler.push(10, 0, 0, b"X".to_vec(), now).is_none(),
             "zero count is invalid"
         );
+    }
+
+    #[test]
+    fn replay_window_gap_at_least_64_resets_without_false_reject() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(0));
+        assert!(window.accept(1));
+        assert!(window.accept(65));
+        assert!(!window.accept(65));
+        assert!(!window.accept(1));
+        assert!(window.accept(2));
+        assert!(window.accept(130));
+        assert!(window.accept(67));
+    }
+
+    #[tokio::test]
+    async fn send_packet_rejects_oversized_payload() {
+        let (udp, _) = DirectUdp::bind([7u8; 32]).await.expect("bind");
+        let peer: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        *udp.peer.lock().expect("peer") = Some(peer);
+        let payload = vec![0u8; MAX_ASSEMBLED + 1];
+        assert!(!udp.send_packet(&payload).await);
+    }
+
+    #[tokio::test]
+    async fn clear_peer_clears_window_reassembler_and_priming() {
+        let (udp, _) = DirectUdp::bind([9u8; 32]).await.expect("bind");
+        let peer: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        *udp.peer.lock().expect("peer") = Some(peer);
+        *udp.last_rx.lock().expect("last_rx") = Some(Instant::now());
+        *udp.recv_window.lock().expect("window") = Some(ReplayWindow::default());
+        let _ =
+            udp.reassembler
+                .lock()
+                .expect("reasm")
+                .push(42, 0, 2, b"part".to_vec(), Instant::now());
+        *udp.priming.lock().expect("priming") = Some((peer, 1));
+        udp.clear_peer();
+        assert!(udp.peer.lock().expect("peer").is_none());
+        assert!(udp.last_rx.lock().expect("last_rx").is_none());
+        assert!(udp.recv_window.lock().expect("window").is_none());
+        assert!(udp.reassembler.lock().expect("reasm").partials.is_empty());
+        assert!(udp.priming.lock().expect("priming").is_none());
     }
 }
