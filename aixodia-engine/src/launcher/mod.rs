@@ -114,7 +114,7 @@ fn write_atomic_600(path: &Path, content: &str) {
 // --- locating the engine (this binary) --------------------------------------
 
 fn current_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aixodia-engine"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aixodia"))
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -204,7 +204,7 @@ mod tests {
         // argv[0] spoofed to the engine name (exe still sleep) counts via the
         // argv[0] fallback — the one path a (deleted)-exe engine takes.
         let mut spoofed = std::process::Command::new("bash")
-            .args(["-c", "exec -a aixodia-engine sleep 10"])
+            .args(["-c", "exec -a aixodia sleep 10"])
             .spawn()
             .expect("sh");
         let spoofed_pid = spoofed.id() as i32;

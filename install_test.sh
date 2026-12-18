@@ -104,7 +104,7 @@ want=amd64
 case "$(uname -m)" in aarch64|arm64) want=arm64 ;; esac
 prefix=$(mktemp -d)
 PATH="$testbin" RECORD="$record" bash "$HERE/install" -y "$prefix" >/dev/null 2>&1
-if grep -q "aixodia-engine-linux-$want" "$record"; then
+if grep -q "aixodia-linux-$want" "$record"; then
   pass "engine download matches the host arch ($want)"
 else
   fail "engine url for $want: $(tr '\n' ' ' < "$record")"
@@ -134,7 +134,7 @@ done
 BIN=$'#!/bin/sh\nprintf "%s\\n" "$*" >> "$RECORD"'
 case "$url" in
   *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
-  *aixodia-engine-linux-*) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+  *aixodia-linux-*) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
   *) [ -n "$out" ] && printf 'x\n' > "$out" ;;
 esac
 FAKE
@@ -164,7 +164,7 @@ done
 BIN=$'#!/bin/sh\nif [ "$1" = start ]; then exit 1; fi\nexit 0'
 case "$url" in
   *.sha256) h=$(printf '%s\n' "$BIN" | sha256sum); printf '%s  aixodia\n' "${h%% *}" ;;
-  *aixodia-engine-linux-*) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
+  *aixodia-linux-*) [ -n "$out" ] && printf '%s\n' "$BIN" > "$out" ;;
   *) [ -n "$out" ] && printf 'x\n' > "$out" ;;
 esac
 FAKE

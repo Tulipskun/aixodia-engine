@@ -47,7 +47,7 @@ mounted filesystems are available subject to Linux permissions.
 curl -fsSL https://aixodia.pages.dev/install | bash
 ```
 
-Installs to `/usr/local/bin`: `aixodia-engine` and `aixodia`. Linux x86_64 and
+Installs to `/usr/local/bin`: `aixodia`. Linux x86_64 and
 arm64. `cloudflared` is also fetched when absent: the LAN engine does not need
 it, but `aixodia gateway` uses it for quick and named tunnels.
 
@@ -81,7 +81,7 @@ deliberately, and `AIXODIA_ALLOWED_USERS=alice,bob` to let others in. A missing
 `gh` is not fatal: the engine still starts, `/healthz` still answers, and only
 sign-in is closed.
 
-**The engine always runs detached.** `aixodia start` launches `aixodia-engine`
+**The engine always runs detached.** `aixodia start` launches `aixodia`
 with `setsid` in its own session with no controlling terminal, records its pid
 in `~/.aixodia/aixodia.pid` and appends its output to `~/.aixodia/engine.log`
 (rotated to `engine.log.1` once it passes 8 MB), then returns the prompt.
@@ -269,7 +269,7 @@ cargo test -p aixodia-engine launcher  # launcher commands in the binary
 
 The engine is Rust. Cargo sits at the repository root and each crate is a
 directory at the root: `aixodia-io`, `aixodia-room`, `aixodia-engine` and the
-rest. The `aixodia-engine` binary is built by
+rest. The `aixodia` binary is built by
 `.github/workflows/release.yml` and published to the rolling `engine-latest`
 release, which is what `install` downloads.
 

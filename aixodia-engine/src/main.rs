@@ -1,4 +1,4 @@
-//! aixodia-engine: the engine binary.
+//! aixodia: the engine binary.
 //!
 //! This binary serves the operator surface — the root-capable file manager,
 //! the screen compositor, the terminal and logs — on a LAN address,
@@ -175,7 +175,7 @@ async fn async_main() {
 
     if let Err(err) = run(cancel.clone()).await {
         tracing::error!("{err}");
-        eprintln!("aixodia-engine: {err}");
+        eprintln!("aixodia: {err}");
         std::process::exit(1);
     }
 
@@ -562,7 +562,7 @@ async fn update_once() -> i32 {
     }
 }
 
-/// `aixodia-engine publish`: checks this machine's pointer without restarting.
+/// `aixodia publish`: checks this machine's pointer without restarting.
 pub(crate) fn publish_once() -> i32 {
     let result = instance::machine_name()
         .map_err(|err| err.to_string())

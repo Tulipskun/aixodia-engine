@@ -92,12 +92,12 @@ jobs:
       - name: Build
         run: |
           cargo build --release --target ${{ matrix.target }} -p aixodia-engine
-          cp target/${{ matrix.target }}/release/aixodia-engine aixodia-engine-linux-${{ matrix.suffix }}
+          cp target/${{ matrix.target }}/release/aixodia aixodia-linux-${{ matrix.suffix }}
           # The pane is a compositor of our own, so the engine asks the host for
           # no X library at all. A build that quietly linked one would install
           # cleanly and then fail to load on a machine without it, which is how
           # this was discovered the first time.
-          if ldd aixodia-engine-linux-${{ matrix.suffix }} | grep -qE 'libX11|libXext|libXtst|libXfixes'; then
+          if ldd aixodia-linux-${{ matrix.suffix }} | grep -qE 'libX11|libXext|libXtst|libXfixes'; then
             echo "the engine still links X" >&2
             exit 1
           fi
@@ -109,7 +109,7 @@ jobs:
           # start on the user's machine — so it is checked here instead of being
           # discovered there.
           floor=2.35
-          for name in aixodia-engine-linux-${{ matrix.suffix }}; do
+          for name in aixodia-linux-${{ matrix.suffix }}; do
             worst=$(objdump -T "$name" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' |
                     sed 's/GLIBC_//' | sort -uV | tail -1)
             echo "$name asks for GLIBC_$worst"
@@ -122,7 +122,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: engine-${{ matrix.suffix }}
-          path: aixodia-engine-linux-${{ matrix.suffix }}
+          path: aixodia-linux-${{ matrix.suffix }}
           if-no-files-found: error
 
   publish:
@@ -145,20 +145,20 @@ jobs:
           # checksum first and skips the download entirely when the binary
           # already on the host hashes to the same value.
           for suffix in amd64 arm64; do
-            (cd dist && sha256sum "aixodia-engine-linux-$suffix" > "aixodia-engine-linux-$suffix.sha256")
+            (cd dist && sha256sum "aixodia-linux-$suffix" > "aixodia-linux-$suffix.sha256")
           done
           ls -l dist
           gh release view engine-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create engine-latest --repo "$GITHUB_REPOSITORY" \
               --title "engine-latest" --notes "Rolling build of main"
           gh release upload engine-latest \
-            dist/aixodia-engine-linux-amd64 dist/aixodia-engine-linux-arm64 \
-            dist/aixodia-engine-linux-amd64.sha256 dist/aixodia-engine-linux-arm64.sha256 \
+            dist/aixodia-linux-amd64 dist/aixodia-linux-arm64 \
+            dist/aixodia-linux-amd64.sha256 dist/aixodia-linux-arm64.sha256 \
             --repo "$GITHUB_REPOSITORY" --clobber
           # The installer fetches the plain name on the architecture it runs on,
           # so the amd64 build is also published under it. Staged inside dist/
           # rather than at the repository root, where `aixodia-engine` is the
           # crate's own directory: `cp` into it would have put the binary beside
           # the sources and handed `gh` a directory to upload.
-          cp dist/aixodia-engine-linux-amd64 dist/aixodia-engine
-          gh release upload engine-latest dist/aixodia-engine --repo "$GITHUB_REPOSITORY" --clobber
+          cp dist/aixodia-linux-amd64 dist/aixodia
+          gh release upload engine-latest dist/aixodia --repo "$GITHUB_REPOSITORY" --clobber

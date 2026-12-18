@@ -159,7 +159,7 @@ case "$os/$arch" in
   *) die "unsupported platform: $os/$arch (only Linux x86_64 and arm64 builds are published)" ;;
 esac
 
-ENGINE_URL="https://github.com/$REPO_SLUG/releases/download/engine-latest/aixodia-engine-$PLATFORM"
+ENGINE_URL="https://github.com/$REPO_SLUG/releases/download/engine-latest/aixodia-$PLATFORM"
 
 mkdir -p "$PREFIX"
 TMP="$(mktemp -d)"
@@ -173,7 +173,7 @@ trap 'rm -rf "$TMP"' EXIT
 # cycle through a grey gradient five times a second so the line visibly
 # breathes while bytes move:
 #
-#   Downloading aixodia-engine (22.62MB)...  40%
+#   Downloading aixodia (22.62MB)...  40%
 #
 # because an installer that sits silent through a 40 MB download reads as
 # hung. The size comes from a HEAD request first (best effort: no size, no

@@ -78,8 +78,7 @@ pub(crate) fn is_engine_pid(pid: i32) -> bool {
     }
     let matches_name = |name: &str| {
         let stem = name.strip_suffix(" (deleted)").unwrap_or(name);
-        stem.rsplit('/').next() == Some("aixodia-engine")
-            || stem.rsplit('/').next() == Some("aixodia")
+        stem.rsplit('/').next() == Some("aixodia")
     };
     if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
         if matches_name(&exe.to_string_lossy()) {

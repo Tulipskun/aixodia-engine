@@ -49,7 +49,7 @@ pub const RELEASE_URL: &str =
     "https://api.github.com/repos/Tulipskun/aixodia-engine/releases/tags/engine-latest";
 
 /// The binary that is swapped in place.
-pub const TARGET_PATH: &str = "/usr/local/bin/aixodia-engine";
+pub const TARGET_PATH: &str = "/usr/local/bin/aixodia";
 
 /// `User-Agent` sent to GitHub and to the asset host.
 pub const USER_AGENT: &str = "aixodia-engine/1.0";
@@ -115,8 +115,8 @@ struct GhRelease {
 /// `runtime.GOARCH` reports.
 pub fn asset_name() -> String {
     match std::env::consts::ARCH {
-        "aarch64" => "aixodia-engine-linux-arm64",
-        _ => "aixodia-engine-linux-amd64",
+        "aarch64" => "aixodia-linux-arm64",
+        _ => "aixodia-linux-amd64",
     }
     .to_string()
 }
@@ -783,7 +783,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let target = dir.path().join("aixodia-engine");
+        let target = dir.path().join("aixodia");
         write_executable(target.to_str().unwrap(), b"#!/bin/sh\necho old\n").unwrap();
 
         let rel = Release {
@@ -830,7 +830,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let target = dir.path().join("aixodia-engine");
+        let target = dir.path().join("aixodia");
         let old = b"#!/bin/sh\necho old\n";
         fs::write(&target, old).unwrap();
 
@@ -873,7 +873,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let target = dir.path().join("aixodia-engine");
+        let target = dir.path().join("aixodia");
         let old = b"#!/bin/sh\necho old\n";
         fs::write(&target, old).unwrap();
 
@@ -910,7 +910,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let target = dir.path().join("aixodia-engine");
+        let target = dir.path().join("aixodia");
         let old = b"#!/bin/sh\necho old\n";
         fs::write(&target, old).unwrap();
 
@@ -926,7 +926,7 @@ mod tests {
 
         assert_eq!(fs::read(&target).unwrap(), old);
         assert!(
-            !dir.path().join("aixodia-engine.new").exists(),
+            !dir.path().join("aixodia.new").exists(),
             "a partial download was left behind"
         );
     }
