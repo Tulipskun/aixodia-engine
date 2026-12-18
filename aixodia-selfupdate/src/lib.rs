@@ -469,7 +469,7 @@ pub fn target_path() -> String {
         let named_binary = exe
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "aixodia" | "aixodia-engine"));
+            .is_some_and(|name| name == "aixodia");
         if named_binary {
             if let Some(path) = exe.to_str() {
                 return path.to_string();
