@@ -30,3 +30,4 @@ pub use encoder::{diff_and_encode, TileUpdate};
 pub use frame::{Button, Frame, ScreenError};
 pub use server::{router, ScreenHub, Settings};
 pub use wayland::Pane;
+pub mod xvnc;

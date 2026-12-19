@@ -1,0 +1,488 @@
+//! Pure-Rust Xvnc (TigerVNC) + openbox backend with zero X11 library links.
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::frame::{Button, Frame, ScreenError};
+
+const RFB_VERSION: &[u8; 12] = b"RFB 003.008\n";
+const SECURITY_NONE: u8 = 1;
+const MSG_SET_PIXEL_FORMAT: u8 = 0;
+const MSG_SET_ENCODINGS: u8 = 2;
+const MSG_FB_UPDATE_REQUEST: u8 = 3;
+const MSG_KEY_EVENT: u8 = 4;
+const MSG_POINTER_EVENT: u8 = 5;
+const ENCODING_RAW: i32 = 0;
+
+pub(crate) fn encode_pixel_format_bgrx() -> [u8; 20] {
+    [
+        MSG_SET_PIXEL_FORMAT,
+        0,
+        0,
+        0,
+        32,
+        24,
+        0,
+        1,
+        0,
+        255,
+        0,
+        255,
+        0,
+        255,
+        16,
+        8,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+fn encode_set_encodings_raw() -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0] = MSG_SET_ENCODINGS;
+    b[2..4].copy_from_slice(&1u16.to_be_bytes());
+    b[4..8].copy_from_slice(&ENCODING_RAW.to_be_bytes());
+    b
+}
+
+fn encode_fb_update_request(inc: bool, x: u16, y: u16, w: u16, h: u16) -> [u8; 10] {
+    let mut b = [0u8; 10];
+    b[0] = MSG_FB_UPDATE_REQUEST;
+    b[1] = u8::from(inc);
+    b[2..4].copy_from_slice(&x.to_be_bytes());
+    b[4..6].copy_from_slice(&y.to_be_bytes());
+    b[6..8].copy_from_slice(&w.to_be_bytes());
+    b[8..10].copy_from_slice(&h.to_be_bytes());
+    b
+}
+
+pub(crate) fn encode_pointer_event(x: u16, y: u16, mask: u8) -> [u8; 6] {
+    let mut b = [0u8; 6];
+    b[0] = MSG_POINTER_EVENT;
+    b[1] = mask;
+    b[2..4].copy_from_slice(&x.to_be_bytes());
+    b[4..6].copy_from_slice(&y.to_be_bytes());
+    b
+}
+
+pub(crate) fn encode_key_event(keysym: u32, down: bool) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0] = MSG_KEY_EVENT;
+    b[1] = u8::from(down);
+    b[4..8].copy_from_slice(&keysym.to_be_bytes());
+    b
+}
+
+pub(crate) fn apply_raw_rect(
+    fb: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    rx: u16,
+    ry: u16,
+    rw: u16,
+    rh: u16,
+    data: &[u8],
+) {
+    let (rx, ry, rw, rh) = (rx as usize, ry as usize, rw as usize, rh as usize);
+    let (fb_w, fb_h) = (fb_w as usize, fb_h as usize);
+    for row in 0..rh {
+        let dy = ry + row;
+        if dy >= fb_h || rx >= fb_w {
+            break;
+        }
+        let copy_len = rw.min(fb_w - rx) * 4;
+        let src = row * rw * 4;
+        let dst = (dy * fb_w + rx) * 4;
+        if src + copy_len <= data.len() && dst + copy_len <= fb.len() {
+            fb[dst..dst + copy_len].copy_from_slice(&data[src..src + copy_len]);
+        }
+    }
+}
+
+fn button_mask(button: Button) -> u8 {
+    match button {
+        Button::Left => 1,
+        Button::Middle => 2,
+        Button::Right => 4,
+        Button::WheelUp => 8,
+        Button::WheelDown => 16,
+        Button::WheelLeft => 32,
+        Button::WheelRight => 64,
+    }
+}
+
+fn find_free_display() -> Option<u32> {
+    for n in 90..=199 {
+        let lock = format!("/tmp/.X{n}-lock");
+        let sock = format!("/tmp/.X11-unix/X{n}");
+        if !Path::new(&lock).exists() && !Path::new(&sock).exists() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn pick_free_port() -> io::Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+fn char_to_keysym(c: char) -> u32 {
+    let cp = c as u32;
+    match c {
+        '\n' | '\r' => 0xff0d,
+        '\t' => 0xff09,
+        _c if (0x20..=0x7e).contains(&cp) => cp,
+        _ => 0x0100_0000 | cp,
+    }
+}
+
+fn key_name_to_keysym(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let sym = match lower.as_str() {
+        "return" | "enter" => 0xff0d,
+        "escape" | "esc" => 0xff1b,
+        "backspace" => 0xff08,
+        "tab" => 0xff09,
+        "space" => 0x0020,
+        "delete" | "del" => 0xffff,
+        "home" => 0xff50,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "pageup" | "page_up" => 0xff55,
+        "pagedown" | "page_down" => 0xff56,
+        "end" => 0xff57,
+        "ctrl" | "control" => 0xffe3,
+        "shift" => 0xffe1,
+        "alt" => 0xffe9,
+        "super" | "meta" => 0xffeb,
+        _ if name.chars().count() == 1 => return name.chars().next().map(char_to_keysym),
+        _ => return None,
+    };
+    Some(sym)
+}
+
+fn rfb_handshake(stream: &mut TcpStream) -> io::Result<(u16, u16)> {
+    let mut ver = [0u8; 12];
+    stream.read_exact(&mut ver)?;
+    stream.write_all(RFB_VERSION)?;
+    let mut ntypes = [0u8; 1];
+    stream.read_exact(&mut ntypes)?;
+    if ntypes[0] == 0 {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf)?;
+        let mut msg = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        stream.read_exact(&mut msg)?;
+        return Err(io::Error::other(String::from_utf8_lossy(&msg).into_owned()));
+    }
+    let mut types = vec![0u8; ntypes[0] as usize];
+    stream.read_exact(&mut types)?;
+    if !types.contains(&SECURITY_NONE) {
+        return Err(io::Error::other("Xvnc did not offer SecurityType None"));
+    }
+    stream.write_all(&[SECURITY_NONE])?;
+    let mut sec_res = [0u8; 4];
+    stream.read_exact(&mut sec_res)?;
+    if u32::from_be_bytes(sec_res) != 0 {
+        return Err(io::Error::other("RFB security handshake rejected"));
+    }
+    stream.write_all(&[1])?;
+    let mut init = [0u8; 24];
+    stream.read_exact(&mut init)?;
+    let w = u16::from_be_bytes([init[0], init[1]]);
+    let h = u16::from_be_bytes([init[2], init[3]]);
+    let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
+    let mut name = vec![0u8; name_len];
+    stream.read_exact(&mut name)?;
+    stream.write_all(&encode_pixel_format_bgrx())?;
+    stream.write_all(&encode_set_encodings_raw())?;
+    stream.flush()?;
+    Ok((w, h))
+}
+
+pub struct Pane {
+    width: u32,
+    height: u32,
+    display: String,
+    writer: Mutex<TcpStream>,
+    framebuffer: Arc<Mutex<Vec<u8>>>,
+    pointer: Mutex<(i32, i32, u8)>,
+    xvnc: Child,
+    openbox: Option<Child>,
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        if let Some(mut ob) = self.openbox.take() {
+            let _ = ob.kill();
+            let _ = ob.wait();
+        }
+        let _ = self.xvnc.kill();
+        let _ = self.xvnc.wait();
+    }
+}
+
+impl Pane {
+    pub fn open(width: u32, height: u32) -> Result<Self, ScreenError> {
+        let display_num = find_free_display()
+            .ok_or_else(|| ScreenError::Open("no free X display in :90..:199".into()))?;
+        let port =
+            pick_free_port().map_err(|e| ScreenError::Open(format!("pick RFB port: {e}")))?;
+        let display = format!(":{display_num}");
+        let geom = format!("{width}x{height}");
+        let port_str = port.to_string();
+        let mut xvnc = Command::new("Xvnc")
+            .args([
+                &display,
+                "-geometry",
+                &geom,
+                "-depth",
+                "24",
+                "-rfbport",
+                &port_str,
+                "-localhost",
+                "-SecurityTypes",
+                "None",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| ScreenError::Open(format!("spawn Xvnc: {e}")))?;
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match TcpStream::connect(&addr) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = xvnc.kill();
+                    let _ = xvnc.wait();
+                    return Err(ScreenError::Open(format!("connect Xvnc {addr}: {e}")));
+                }
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let (srv_w, srv_h) = rfb_handshake(&mut stream).map_err(|e| {
+            let _ = xvnc.kill();
+            let _ = xvnc.wait();
+            ScreenError::Open(format!("RFB handshake: {e}"))
+        })?;
+        let (w, h) = (srv_w as u32, srv_h as u32);
+        let fb = Arc::new(Mutex::new(vec![0u8; (w * h * 4) as usize]));
+        let mut reader = stream.try_clone().map_err(|e| {
+            let _ = xvnc.kill();
+            let _ = xvnc.wait();
+            ScreenError::Open(format!("clone RFB stream: {e}"))
+        })?;
+        let mut req_writer = stream.try_clone().map_err(|e| {
+            let _ = xvnc.kill();
+            let _ = xvnc.wait();
+            ScreenError::Open(format!("clone RFB writer: {e}"))
+        })?;
+        let fb_bg = Arc::clone(&fb);
+        thread::spawn(move || {
+            let _ = req_writer.write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h));
+            let _ = req_writer.flush();
+            let mut msg = [0u8; 1];
+            while reader.read_exact(&mut msg).is_ok() {
+                if msg[0] != 0 {
+                    break;
+                }
+                let mut hdr = [0u8; 3];
+                if reader.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let nrects = u16::from_be_bytes([hdr[1], hdr[2]]);
+                for _ in 0..nrects {
+                    let mut rhdr = [0u8; 12];
+                    if reader.read_exact(&mut rhdr).is_err() {
+                        return;
+                    }
+                    let rx = u16::from_be_bytes([rhdr[0], rhdr[1]]);
+                    let ry = u16::from_be_bytes([rhdr[2], rhdr[3]]);
+                    let rw = u16::from_be_bytes([rhdr[4], rhdr[5]]);
+                    let rh = u16::from_be_bytes([rhdr[6], rhdr[7]]);
+                    let enc = i32::from_be_bytes([rhdr[8], rhdr[9], rhdr[10], rhdr[11]]);
+                    if enc == ENCODING_RAW {
+                        let mut data = vec![0u8; rw as usize * rh as usize * 4];
+                        if reader.read_exact(&mut data).is_err() {
+                            return;
+                        }
+                        if let Ok(mut buf) = fb_bg.lock() {
+                            apply_raw_rect(&mut buf, w, h, rx, ry, rw, rh, &data);
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                if req_writer
+                    .write_all(&encode_fb_update_request(true, 0, 0, srv_w, srv_h))
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = req_writer.flush();
+            }
+        });
+        let openbox = Command::new("openbox")
+            .env("DISPLAY", &display)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+        Ok(Self {
+            width: w,
+            height: h,
+            display,
+            writer: Mutex::new(stream),
+            framebuffer: fb,
+            pointer: Mutex::new((0, 0, 0)),
+            xvnc,
+            openbox,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn display_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    pub fn frame(&self) -> Result<Frame, ScreenError> {
+        let pixels = self
+            .framebuffer
+            .lock()
+            .map_err(|_| ScreenError::Gone)?
+            .clone();
+        Ok(Frame {
+            width: self.width,
+            height: self.height,
+            pixels,
+        })
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    pub fn move_pointer(&self, x: i32, y: i32) {
+        let cx = x.clamp(0, self.width.saturating_sub(1) as i32);
+        let cy = y.clamp(0, self.height.saturating_sub(1) as i32);
+        let mask = if let Ok(mut p) = self.pointer.lock() {
+            p.0 = cx;
+            p.1 = cy;
+            p.2
+        } else {
+            0
+        };
+        self.send(&encode_pointer_event(cx as u16, cy as u16, mask));
+    }
+
+    pub fn pointer_position(&self) -> Option<(i32, i32)> {
+        self.pointer.lock().ok().map(|p| (p.0, p.1))
+    }
+
+    pub fn button(&self, button: Button, pressed: bool) {
+        let bit = button_mask(button);
+        let (cx, cy, mask) = if let Ok(mut p) = self.pointer.lock() {
+            if pressed {
+                p.2 |= bit;
+            } else {
+                p.2 &= !bit;
+            }
+            (p.0, p.1, p.2)
+        } else {
+            return;
+        };
+        self.send(&encode_pointer_event(cx as u16, cy as u16, mask));
+    }
+
+    pub fn keysym(&self, keysym: u32, pressed: bool) {
+        self.send(&encode_key_event(keysym, pressed));
+    }
+
+    pub fn key(&self, name: &str, mods: &[String]) {
+        let mod_syms: Vec<u32> = mods.iter().filter_map(|m| key_name_to_keysym(m)).collect();
+        for &m in &mod_syms {
+            self.keysym(m, true);
+        }
+        if let Some(sym) = key_name_to_keysym(name) {
+            self.keysym(sym, true);
+            self.keysym(sym, false);
+        }
+        for &m in mod_syms.iter().rev() {
+            self.keysym(m, false);
+        }
+    }
+
+    pub fn type_text(&self, text: &str) {
+        for ch in text.chars() {
+            let sym = char_to_keysym(ch);
+            self.keysym(sym, true);
+            self.keysym(sym, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_encode_pixel_format_bgrx() {
+        let m = encode_pixel_format_bgrx();
+        assert_eq!(m.len(), 20);
+        assert_eq!(m[0], 0);
+        assert_eq!(m[4], 32);
+        assert_eq!(m[5], 24);
+        assert_eq!(m[6], 0);
+        assert_eq!(m[7], 1);
+        assert_eq!(&m[14..17], &[16, 8, 0]);
+    }
+
+    #[test]
+    fn test_encode_pointer_event() {
+        let m = encode_pointer_event(320, 240, 1 | 4);
+        assert_eq!(m.len(), 6);
+        assert_eq!(m, [5, 5, 0x01, 0x40, 0x00, 0xf0]);
+    }
+
+    #[test]
+    fn test_encode_key_event() {
+        let m = encode_key_event(0x0100_0e01, true);
+        assert_eq!(m.len(), 8);
+        assert_eq!(m, [4, 1, 0, 0, 0x01, 0x00, 0x0e, 0x01]);
+    }
+
+    #[test]
+    fn test_apply_raw_rect() {
+        let mut fb = vec![0u8; 4 * 4 * 4];
+        let rect = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        apply_raw_rect(&mut fb, 4, 4, 1, 1, 2, 2, &rect);
+        assert_eq!(&fb[(1 * 4 + 1) * 4..(1 * 4 + 3) * 4], &rect[0..8]);
+        assert_eq!(&fb[(2 * 4 + 1) * 4..(2 * 4 + 3) * 4], &rect[8..16]);
+        assert_eq!(&fb[0..4], &[0, 0, 0, 0]);
+    }
+}

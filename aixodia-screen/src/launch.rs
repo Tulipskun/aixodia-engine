@@ -441,3 +441,42 @@ mod tests {
         assert!(!lock_is_stale("nonsense", "box", |_| false));
     }
 }
+
+/// Launch a browser on an X11 display (e.g. `:90` served by Xvnc).
+pub(crate) fn launch_browser_x11(display: &str, runtime_dir: &Path) {
+    let mut cmd = if let Some(bin) = find_bin(&["chromium", "chromium-browser", "google-chrome"]) {
+        let mut c = std::process::Command::new(bin);
+        c.args([
+            "--ozone-platform=x11",
+            "--no-first-run",
+            "--disable-dev-shm-usage",
+            "--no-sandbox",
+        ]);
+        c
+    } else if let Some(bin) = find_bin(&["firefox", "firefox-esr"]) {
+        let mut c = std::process::Command::new(bin);
+        c.env("MOZ_ENABLE_WAYLAND", "0");
+        c
+    } else {
+        return;
+    };
+    let _ = cmd
+        .env("DISPLAY", display)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("GDK_BACKEND", "x11")
+        .env("QT_QPA_PLATFORM", "xcb")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn find_bin<'a>(names: &[&'a str]) -> Option<&'a str> {
+    let path = std::env::var_os("PATH")?;
+    for &name in names {
+        if std::env::split_paths(&path).any(|d| d.join(name).is_file()) {
+            return Some(name);
+        }
+    }
+    None
+}
