@@ -443,96 +443,236 @@ mod tests {
 }
 
 /// Launch a browser on an X11 display (e.g. `:90` served by Xvnc).
-pub(crate) fn launch_browser_x11(display: &str, runtime_dir: &Path) {
-    let dpy = display;
-    let _ = std::fs::create_dir_all(runtime_dir);
-    let (mut cmd, bin_name) =
-        if let Some(bin) = find_bin(&["chromium", "chromium-browser", "google-chrome"]) {
-            let mut c = std::process::Command::new(bin);
-            c.args([
-                "--ozone-platform=x11",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--hide-crash-restore-bubble",
-                "--deny-permission-prompts",
-                "--disable-dev-shm-usage",
-                "--no-sandbox",
-                "--new-window",
-                "--start-maximized",
-                "about:blank",
-            ]);
-            (c, bin)
-        } else if let Some(bin) = find_bin(&["firefox", "firefox-esr"]) {
-            let mut c = std::process::Command::new(bin);
-            c.env("MOZ_ENABLE_WAYLAND", "0");
-            (c, bin)
-        } else {
-            tracing::warn!(
-                display = %dpy,
-                "no browser binary found for X11 display"
-            );
-            return;
-        };
-    let log_path = runtime_dir.join("browser.log");
-    let (stdout, stderr) = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        Ok(file) => {
-            let err = file
-                .try_clone()
-                .map(std::process::Stdio::from)
-                .unwrap_or_else(|_| std::process::Stdio::null());
-            (std::process::Stdio::from(file), err)
-        }
-        Err(e) => {
-            tracing::warn!(path = %log_path.display(), error = %e, "failed to open browser.log");
-            (std::process::Stdio::null(), std::process::Stdio::null())
-        }
-    };
-    let _ = std::fs::set_permissions(
-        runtime_dir,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    );
-    let profile_dir = runtime_dir.join("profile");
-    let _ = std::fs::create_dir_all(&profile_dir);
-    let _ = std::fs::set_permissions(
-        &profile_dir,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    );
-    cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
-    if let Some(bus) = session_bus() {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
-    }
-    match cmd
-        .env("DISPLAY", display)
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET")
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("GDK_BACKEND", "x11")
-        .env("QT_QPA_PLATFORM", "xcb")
-        .stdin(std::process::Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .spawn()
-    {
-        Ok(child) => {
-            tracing::info!(bin = bin_name, pid = child.id(), display = %dpy, log = %log_path.display(), "launched X11 browser")
-        }
-        Err(e) => {
-            tracing::warn!(bin = bin_name, display = %dpy, error = %e, "failed to spawn X11 browser")
-        }
-    }
-}
 
-fn find_bin<'a>(names: &[&'a str]) -> Option<&'a str> {
-    let path = std::env::var_os("PATH")?;
-    for &name in names {
-        if std::env::split_paths(&path).any(|d| d.join(name).is_file()) {
-            return Some(name);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub bin: &'static str,
+}
+const APP_ALLOWLIST: &[AppEntry] = &[
+    AppEntry {
+        id: "chromium",
+        name: "Chromium",
+        category: "browser",
+        bin: "chromium",
+    },
+    AppEntry {
+        id: "chromium-browser",
+        name: "Chromium Browser",
+        category: "browser",
+        bin: "chromium-browser",
+    },
+    AppEntry {
+        id: "google-chrome",
+        name: "Google Chrome",
+        category: "browser",
+        bin: "google-chrome",
+    },
+    AppEntry {
+        id: "firefox",
+        name: "Firefox",
+        category: "browser",
+        bin: "firefox",
+    },
+    AppEntry {
+        id: "firefox-esr",
+        name: "Firefox ESR",
+        category: "browser",
+        bin: "firefox-esr",
+    },
+    AppEntry {
+        id: "brave-browser",
+        name: "Brave Browser",
+        category: "browser",
+        bin: "brave-browser",
+    },
+    AppEntry {
+        id: "foot",
+        name: "Foot",
+        category: "terminal",
+        bin: "foot",
+    },
+    AppEntry {
+        id: "alacritty",
+        name: "Alacritty",
+        category: "terminal",
+        bin: "alacritty",
+    },
+    AppEntry {
+        id: "kitty",
+        name: "Kitty",
+        category: "terminal",
+        bin: "kitty",
+    },
+    AppEntry {
+        id: "xterm",
+        name: "XTerm",
+        category: "terminal",
+        bin: "xterm",
+    },
+    AppEntry {
+        id: "xfce4-terminal",
+        name: "XFCE Terminal",
+        category: "terminal",
+        bin: "xfce4-terminal",
+    },
+    AppEntry {
+        id: "gnome-terminal",
+        name: "GNOME Terminal",
+        category: "terminal",
+        bin: "gnome-terminal",
+    },
+    AppEntry {
+        id: "thunar",
+        name: "Thunar",
+        category: "files",
+        bin: "thunar",
+    },
+    AppEntry {
+        id: "pcmanfm",
+        name: "PCManFM",
+        category: "files",
+        bin: "pcmanfm",
+    },
+    AppEntry {
+        id: "nautilus",
+        name: "Nautilus",
+        category: "files",
+        bin: "nautilus",
+    },
+    AppEntry {
+        id: "dolphin",
+        name: "Dolphin",
+        category: "files",
+        bin: "dolphin",
+    },
+    AppEntry {
+        id: "mousepad",
+        name: "Mousepad",
+        category: "editor",
+        bin: "mousepad",
+    },
+    AppEntry {
+        id: "gedit",
+        name: "gedit",
+        category: "editor",
+        bin: "gedit",
+    },
+    AppEntry {
+        id: "kate",
+        name: "Kate",
+        category: "editor",
+        bin: "kate",
+    },
+    AppEntry {
+        id: "code",
+        name: "VS Code",
+        category: "editor",
+        bin: "code",
+    },
+    AppEntry {
+        id: "gimp",
+        name: "GIMP",
+        category: "editor",
+        bin: "gimp",
+    },
+];
+fn bin_in_path(bin: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let c = dir.join(bin);
+        if c.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(m) = c.metadata() {
+                    if m.permissions().mode() & 0o111 != 0 {
+                        return Some(c);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            return Some(c);
         }
     }
     None
+}
+pub fn installed_apps() -> Vec<AppEntry> {
+    APP_ALLOWLIST
+        .iter()
+        .copied()
+        .filter(|e| bin_in_path(e.bin).is_some())
+        .collect()
+}
+pub fn launch_app(id: &str, runtime_dir: &Path, socket: &str) -> Result<(), String> {
+    let entry = installed_apps()
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| "app not found".to_string())?;
+    let bin = bin_in_path(entry.bin).ok_or_else(|| "app not found".to_string())?;
+    let log_path = runtime_dir.join(format!("app-{}.log", entry.id));
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("cannot open app log {}: {e}", log_path.display()))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("cannot clone app log handle: {e}"))?;
+    let mut cmd = Command::new(bin);
+    cmd.env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("WAYLAND_DISPLAY", socket)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("GDK_BACKEND", "wayland")
+        .env("QT_QPA_PLATFORM", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    match entry.id {
+        "chromium" | "chromium-browser" | "google-chrome" | "brave-browser" => {
+            cmd.args([
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--ozone-platform=wayland",
+                "--enable-features=UseOzonePlatform",
+            ]);
+        }
+        "firefox" | "firefox-esr" => {
+            cmd.arg("--no-remote");
+        }
+        "code" => {
+            cmd.arg("--ozone-platform=wayland");
+        }
+        _ => {}
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch {}: {e}", entry.id))
+}
+#[cfg(test)]
+mod app_launcher_tests {
+    use super::*;
+    #[test]
+    fn installed_apps_only_returns_allowlisted_entries() {
+        for app in installed_apps() {
+            assert!(APP_ALLOWLIST
+                .iter()
+                .any(|a| a.id == app.id && a.bin == app.bin));
+        }
+    }
+    #[test]
+    fn launch_app_rejects_unknown_id() {
+        let err = launch_app(
+            "not-an-allowlisted-app;id",
+            &std::env::temp_dir(),
+            "wayland-0",
+        )
+        .unwrap_err();
+        assert_eq!(err, "app not found");
+    }
 }

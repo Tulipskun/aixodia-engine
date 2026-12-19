@@ -246,7 +246,7 @@ pub(crate) struct ScreenInput {
 }
 
 impl ScreenInput {
-    pub(crate) fn new(pane: crate::pane::Backend) -> Self {
+    pub(crate) fn new(pane: Arc<crate::wayland::Pane>) -> Self {
         Self {
             events: Events::new(pane),
             button_owners: HashMap::new(),
@@ -302,7 +302,7 @@ pub struct ScreenHub {
     pub(crate) token: String,
     pub(crate) tickets: aixodia_wsock::Tickets,
     pub(crate) settings: Mutex<Settings>,
-    pub(crate) screen: Mutex<Option<crate::pane::Backend>>,
+    pub(crate) screen: Mutex<Option<Arc<crate::wayland::Pane>>>,
     /// A separate connection, used only for input.
     ///
     /// Never held while a frame is being read, which is the whole point: an
@@ -446,11 +446,7 @@ impl ScreenHub {
         };
         // A client started by the engine finds the compositor through these two
         // variables, and nobody else's display through them.
-        if let Some(dir) = pane.wayland_dir() {
-            std::env::set_var("XDG_RUNTIME_DIR", dir);
-        } else if let Some(display) = pane.x11_display() {
-            std::env::set_var("DISPLAY", display);
-        }
+        std::env::set_var("XDG_RUNTIME_DIR", pane.dir());
         std::env::set_var("WAYLAND_DISPLAY", crate::wayland::SOCKET);
         let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
         if input.is_none() {

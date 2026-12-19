@@ -9,11 +9,8 @@ pub fn router(hub: Arc<ScreenHub>) -> Router {
         .route("/api/screen", get(socket))
         .route("/api/screen/info", get(info))
         .route("/api/screen/ticket", axum::routing::post(ticket))
-        .route("/api/screen/deps", get(deps))
-        .route(
-            "/api/screen/deps/install",
-            axum::routing::post(deps_install),
-        )
+        .route("/api/screen/apps", get(apps))
+        .route("/api/screen/apps/launch", axum::routing::post(apps_launch))
         .with_state(hub)
 }
 
@@ -133,30 +130,64 @@ pub(crate) fn query_param<T: std::str::FromStr>(query: &str, name: &str) -> Opti
         .and_then(|(_, value)| value.parse().ok())
 }
 
-async fn deps(
+async fn apps(
     State(hub): State<Arc<ScreenHub>>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     if !aixodia_wsock::bearer_ok(&headers, &hub.token) {
         return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
     }
-    let has_xvnc = crate::xvnc::available();
-    let has_openbox = crate::xvnc::available_wm();
-    let missing = crate::xvnc::missing_bins();
-    let backend = if crate::pane::use_xvnc() {
-        "xvnc"
-    } else {
-        "wayland"
-    };
-    axum::Json(serde_json::json!({ "backend": backend, "hasXvnc": has_xvnc, "hasOpenbox": has_openbox, "missing": missing })).into_response()
+    let list: Vec<_> = crate::launch::installed_apps()
+        .into_iter()
+        .map(|a| serde_json::json!({ "id": a.id, "name": a.name, "category": a.category }))
+        .collect();
+    axum::Json(serde_json::json!({ "apps": list })).into_response()
 }
 
-async fn deps_install(
+#[derive(serde::Deserialize)]
+struct LaunchAppRequest {
+    id: String,
+}
+
+async fn apps_launch(
     State(hub): State<Arc<ScreenHub>>,
     headers: axum::http::HeaderMap,
+    body: Result<axum::Json<LaunchAppRequest>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
     if !aixodia_wsock::bearer_ok(&headers, &hub.token) {
         return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
     }
-    match tokio::task::spawn_blocking(crate::xvnc::install_missing).await { Ok(Ok(_)) => axum::Json(serde_json::json!({ "ok": true, "hasXvnc": crate::xvnc::available(), "hasOpenbox": crate::xvnc::available_wm(), "missing": crate::xvnc::missing_bins() })).into_response(), Ok(Err(err)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "ok": false, "error": err }))).into_response(), Err(join_err) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "ok": false, "error": format!("install task failed: {join_err}") }))).into_response() }
+    let id = match body {
+        Ok(axum::Json(req)) if !req.id.trim().is_empty() => req.id.trim().to_string(),
+        _ => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "ok": false, "error": "missing app id" })),
+            )
+                .into_response()
+        }
+    };
+    let runtime_dir = match hub.screen.lock().unwrap().as_ref() {
+        Some(pane) => pane.dir().to_path_buf(),
+        None => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "ok": false, "error": "screen not started" })),
+            )
+                .into_response()
+        }
+    };
+    match crate::launch::launch_app(&id, &runtime_dir, crate::wayland::SOCKET) {
+        Ok(()) => axum::Json(serde_json::json!({ "ok": true, "id": id })).into_response(),
+        Err(err) if err == "app not found" => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }

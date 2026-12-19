@@ -271,8 +271,8 @@ mod tests {
     fn a_new_size_request_keeps_input_in_the_open_panes_pixels() {
         let hub = ScreenHub::new("test-token");
         let pane = Arc::new(crate::wayland::Pane::open(640, 480).unwrap());
-        *hub.screen.lock().unwrap() = Some(pane::Backend::Wayland(Arc::clone(&pane)));
-        *hub.input.lock().unwrap() = Some(ScreenInput::new(pane::Backend::Wayland(pane)));
+        *hub.screen.lock().unwrap() = Some(Arc::clone(&pane));
+        *hub.input.lock().unwrap() = Some(ScreenInput::new(pane));
 
         hub.apply(
             0,
