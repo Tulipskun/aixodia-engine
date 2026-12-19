@@ -114,6 +114,10 @@ fn shared_xvnc(width: u32, height: u32) -> Result<Arc<xvnc::Pane>, String> {
     let pane = Arc::new(xvnc::Pane::open(width, height).map_err(|e| e.to_string())?);
     let runtime_dir = std::env::temp_dir().join(format!("aixodia-x11-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&runtime_dir);
+    let _ = std::fs::set_permissions(
+        &runtime_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    );
     launch::launch_browser_x11(pane.display(), &runtime_dir);
     *guard = Some(Arc::clone(&pane));
     Ok(pane)

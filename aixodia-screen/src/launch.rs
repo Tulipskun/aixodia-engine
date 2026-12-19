@@ -458,6 +458,7 @@ pub(crate) fn launch_browser_x11(display: &str, runtime_dir: &Path) {
                 "--deny-permission-prompts",
                 "--disable-dev-shm-usage",
                 "--no-sandbox",
+                "--new-window",
                 "--start-maximized",
                 "about:blank",
             ]);
@@ -491,8 +492,24 @@ pub(crate) fn launch_browser_x11(display: &str, runtime_dir: &Path) {
             (std::process::Stdio::null(), std::process::Stdio::null())
         }
     };
+    let _ = std::fs::set_permissions(
+        runtime_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    );
+    let profile_dir = runtime_dir.join("profile");
+    let _ = std::fs::create_dir_all(&profile_dir);
+    let _ = std::fs::set_permissions(
+        &profile_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    );
+    cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
+    if let Some(bus) = session_bus() {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
+    }
     match cmd
         .env("DISPLAY", display)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("GDK_BACKEND", "x11")
         .env("QT_QPA_PLATFORM", "xcb")

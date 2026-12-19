@@ -728,6 +728,9 @@ impl Pane {
                 None
             }
         };
+        if openbox.is_some() {
+            thread::sleep(Duration::from_millis(150));
+        }
         Ok(Self {
             width: w,
             height: h,
