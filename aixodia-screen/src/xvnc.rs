@@ -299,6 +299,14 @@ fn spawn_fb_reader(
     });
 }
 
+/// Returns true when the `Xvnc` binary is available on `PATH`.
+pub fn available() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join("Xvnc").is_file())
+}
+
 impl Pane {
     pub fn open(width: u32, height: u32) -> Result<Self, ScreenError> {
         let display_num = find_free_display()

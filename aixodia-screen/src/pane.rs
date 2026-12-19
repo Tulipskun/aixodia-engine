@@ -1,113 +1,186 @@
-//! The pane: one compositor, and where a finger's events go.
-//!
-//! Two doors lead to the same screen — the app's socket and the RFB server a VNC
-//! viewer dials — and both must show the same picture and move the same pointer.
-//! So both ask for the pane through here and get back the one compositor the
-//! process has: two viewers of two compositors would be two machines wearing one
-//! name.
-//!
-//! The compositor is ours. An X display somebody else owns was the other option
-//! and is gone: it needed Xvfb, xterm, six shared libraries linked into the
-//! engine, and a host that could install all of it before the pane would open.
-
-use std::sync::Arc;
-
-use crate::cursor;
 use crate::frame::{Button, Frame, ScreenError};
-use crate::wayland::{self, Pane};
-
-/// What the pane is showing, and the events that move it.
+use crate::{cursor, launch, wayland, xvnc};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+#[derive(Clone)]
+pub enum Backend {
+    Wayland(Arc<wayland::Pane>),
+    Xvnc(Arc<xvnc::Pane>),
+}
+impl Backend {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Wayland(_) => "wayland",
+            Self::Xvnc(_) => "xvnc",
+        }
+    }
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Wayland(p) => p.width(),
+            Self::Xvnc(p) => p.width(),
+        }
+    }
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Wayland(p) => p.height(),
+            Self::Xvnc(p) => p.height(),
+        }
+    }
+    pub fn display_size(&self) -> (u32, u32) {
+        match self {
+            Self::Wayland(p) => p.display_size(),
+            Self::Xvnc(p) => p.display_size(),
+        }
+    }
+    pub fn using_shm(&self) -> bool {
+        match self {
+            Self::Wayland(p) => p.using_shm(),
+            Self::Xvnc(_) => false,
+        }
+    }
+    pub fn cursor_shape(&self) -> Option<cursor::Now> {
+        match self {
+            Self::Wayland(p) => p.cursor_shape(),
+            Self::Xvnc(_) => None,
+        }
+    }
+    pub fn pointer_position(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::Wayland(p) => p.pointer_position(),
+            Self::Xvnc(p) => p.pointer_position(),
+        }
+    }
+    pub fn frame(&self) -> Result<Frame, ScreenError> {
+        match self {
+            Self::Wayland(p) => p.frame(),
+            Self::Xvnc(p) => p.frame(),
+        }
+    }
+    pub fn move_pointer(&self, x: i32, y: i32) {
+        match self {
+            Self::Wayland(p) => p.move_pointer(x, y),
+            Self::Xvnc(p) => p.move_pointer(x, y),
+        }
+    }
+    pub fn button(&self, button: Button, pressed: bool) {
+        match self {
+            Self::Wayland(p) => p.button(button, pressed),
+            Self::Xvnc(p) => p.button(button, pressed),
+        }
+    }
+    pub fn keysym(&self, keysym: u32, pressed: bool) {
+        match self {
+            Self::Wayland(p) => p.keysym(keysym, pressed),
+            Self::Xvnc(p) => p.keysym(keysym, pressed),
+        }
+    }
+    pub fn key(&self, name: &str, mods: &[String]) {
+        match self {
+            Self::Wayland(p) => p.key(name, mods),
+            Self::Xvnc(p) => p.key(name, mods),
+        }
+    }
+    pub fn type_text(&self, text: &str) {
+        match self {
+            Self::Wayland(p) => p.type_text(text),
+            Self::Xvnc(p) => p.type_text(text),
+        }
+    }
+    pub fn wayland_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Wayland(p) => Some(p.dir()),
+            Self::Xvnc(_) => None,
+        }
+    }
+    pub fn x11_display(&self) -> Option<&str> {
+        match self {
+            Self::Wayland(_) => None,
+            Self::Xvnc(p) => Some(p.display()),
+        }
+    }
+}
+pub fn use_xvnc() -> bool {
+    let forced_wayland =
+        std::env::var("AIXODIA_SCREEN_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"));
+    !forced_wayland && xvnc::available()
+}
+fn shared_xvnc(width: u32, height: u32) -> Result<Arc<xvnc::Pane>, String> {
+    static SHARED: OnceLock<Mutex<Option<Arc<xvnc::Pane>>>> = OnceLock::new();
+    let slot = SHARED.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pane) = guard.as_ref() {
+        return Ok(Arc::clone(pane));
+    }
+    let pane = Arc::new(xvnc::Pane::open(width, height).map_err(|e| e.to_string())?);
+    let runtime_dir = std::env::temp_dir().join(format!("aixodia-x11-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&runtime_dir);
+    launch::launch_browser_x11(pane.display(), &runtime_dir);
+    *guard = Some(Arc::clone(&pane));
+    Ok(pane)
+}
+fn open_backend(width: u32, height: u32) -> Result<Backend, String> {
+    if use_xvnc() {
+        tracing::info!(backend = "xvnc", width, height, "selecting screen backend");
+        Ok(Backend::Xvnc(shared_xvnc(width, height)?))
+    } else {
+        tracing::info!(
+            backend = "wayland",
+            width,
+            height,
+            "selecting screen backend"
+        );
+        Ok(Backend::Wayland(
+            wayland::shared(width, height).map_err(|e| e.to_string())?,
+        ))
+    }
+}
 pub struct Panes {
-    pub source: Arc<Pane>,
+    pub source: Backend,
     pub events: Events,
 }
-
-/// Events for the display `source` came from.
-///
-/// A wrapper rather than the `Pane` itself, because the picture and the input are
-/// asked for by code that wants only one of them, and because the input handle
-/// must be able to outlive a closed picture.
 pub struct Events {
-    pane: Arc<Pane>,
+    pane: Backend,
 }
-
 impl Events {
-    /// Events for a pane somebody else opened, so the picture and the input can
-    /// be held by different parts of the engine.
-    pub fn new(pane: Arc<Pane>) -> Self {
+    pub fn new(pane: Backend) -> Self {
         Self { pane }
     }
-
-    pub fn display_size(&self) -> (u32, u32) {
-        self.pane.display_size()
-    }
-
-    /// Where the machine's pointer is, in display pixels.
-    pub fn pointer_position(&self) -> Option<(i32, i32)> {
-        self.pane.pointer_position()
-    }
-
-    /// The shape the machine is drawing for the pointer, or nothing when the
-    /// client under it has not set one.
-    pub fn cursor_shape(&self) -> Option<cursor::Now> {
-        self.pane.cursor_shape()
-    }
-
     pub fn move_pointer(&self, x: i32, y: i32) {
         self.pane.move_pointer(x, y);
     }
-
     pub fn button(&self, button: Button, pressed: bool) {
         self.pane.button(button, pressed);
     }
-
-    pub fn key(&self, name: &str, mods: &[String]) {
-        self.pane.key(name, mods);
-    }
-
     pub fn keysym(&self, keysym: u32, pressed: bool) {
         self.pane.keysym(keysym, pressed);
     }
-
-    pub fn type_text(&mut self, text: &str) {
+    pub fn key(&self, name: &str, mods: &[String]) {
+        self.pane.key(name, mods);
+    }
+    pub fn type_text(&self, text: &str) {
         self.pane.type_text(text);
     }
+    pub fn display_size(&self) -> (u32, u32) {
+        self.pane.display_size()
+    }
+    pub fn pointer_position(&self) -> Option<(i32, i32)> {
+        self.pane.pointer_position()
+    }
+    pub fn cursor_shape(&self) -> Option<cursor::Now> {
+        self.pane.cursor_shape()
+    }
 }
-
-/// Opens the pane, or hands back the one already open.
-///
-/// A size of 0×0 means the default: a caller that only wants to touch the screen
-/// it already has (the RFB server, before it has read a viewer's preferences)
-/// must not be able to resize it.
 pub fn open(width: u32, height: u32) -> Result<Panes, String> {
-    let (width, height) = if width == 0 || height == 0 {
-        (DEFAULT_WIDTH, DEFAULT_HEIGHT)
-    } else {
-        (width, height)
+    let source = open_backend(width, height)?;
+    let events = Events {
+        pane: source.clone(),
     };
-    let pane = wayland::shared(width, height).map_err(|e| e.to_string())?;
-    Ok(Panes {
-        source: Arc::clone(&pane),
-        events: Events { pane },
-    })
+    Ok(Panes { source, events })
 }
-
-/// Opens the events handle on the pane already open, without opening a picture.
 pub fn open_events(width: u32, height: u32) -> Result<Events, String> {
-    let (width, height) = if width == 0 || height == 0 {
-        (DEFAULT_WIDTH, DEFAULT_HEIGHT)
-    } else {
-        (width, height)
-    };
-    let pane = wayland::shared(width, height).map_err(|e| e.to_string())?;
+    let pane = open_backend(width, height)?;
     Ok(Events { pane })
 }
-
-/// The size a pane gets when its caller did not ask for one.
-const DEFAULT_WIDTH: u32 = 1280;
-const DEFAULT_HEIGHT: u32 = 720;
-
-/// A frame, for callers that hold the pane and not the wrapper.
-pub fn frame(pane: &Arc<Pane>) -> Result<Frame, ScreenError> {
+pub fn frame(pane: &Backend) -> Result<Frame, ScreenError> {
     pane.frame()
 }

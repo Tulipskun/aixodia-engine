@@ -426,7 +426,7 @@ impl Viewer {
     fn send_frame(
         &mut self,
         stream: &mut TcpStream,
-        screen: &Arc<crate::wayland::Pane>,
+        screen: &crate::pane::Backend,
         input: &Events,
         config: &Config,
     ) -> std::io::Result<()> {

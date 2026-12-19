@@ -31,7 +31,6 @@ use crate::cursor;
 use crate::encoder::{self, EncodeSettings, H264Encoder};
 use crate::frame::Button;
 use crate::pane::{self, Events};
-use crate::wayland;
 
 /// How the picture is produced and the preferred size for a new pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
