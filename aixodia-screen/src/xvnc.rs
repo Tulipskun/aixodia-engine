@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -299,12 +299,148 @@ fn spawn_fb_reader(
     });
 }
 
-/// Returns true when the `Xvnc` binary is available on `PATH`.
-pub fn available() -> bool {
+fn on_path(bin: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| dir.join("Xvnc").is_file())
+    std::env::split_paths(&path).any(|dir| dir.join(bin).is_file())
+}
+
+/// Returns true when the `Xvnc` binary is available on `PATH`.
+pub fn available() -> bool {
+    on_path("Xvnc")
+}
+
+/// Returns true when the `openbox` window manager binary is available on `PATH`.
+pub fn available_wm() -> bool {
+    on_path("openbox")
+}
+
+/// Returns `(program, args)` to install missing `Xvnc` / `openbox` packages.
+pub(crate) fn install_command(
+    pm: &str,
+    need_xvnc: bool,
+    need_openbox: bool,
+) -> Option<(&'static str, Vec<&'static str>)> {
+    if !need_xvnc && !need_openbox {
+        return None;
+    }
+    let (mut args, xvnc_pkg): (Vec<&str>, &str) = match pm {
+        "apt-get" => (
+            vec!["install", "-y", "--no-install-recommends"],
+            "tigervnc-standalone-server",
+        ),
+        "dnf" => (vec!["install", "-y"], "tigervnc-server"),
+        "pacman" => (vec!["-Sy", "--noconfirm", "--needed"], "tigervnc"),
+        "apk" => (vec!["add", "--no-cache"], "tigervnc"),
+        _ => return None,
+    };
+    if need_xvnc {
+        args.push(xvnc_pkg);
+    }
+    if need_openbox {
+        args.push("openbox");
+    }
+    let prog = match pm {
+        "apt-get" => "apt-get",
+        "dnf" => "dnf",
+        "pacman" => "pacman",
+        "apk" => "apk",
+        _ => return None,
+    };
+    Some((prog, args))
+}
+
+fn run_pkg_cmd(use_sudo: bool, prog: &str, args: &[&str], noninteractive: bool) -> bool {
+    let mut cmd = if use_sudo {
+        let mut c = Command::new("sudo");
+        c.arg("-n").arg(prog);
+        c
+    } else {
+        Command::new(prog)
+    };
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if noninteractive {
+        cmd.env("DEBIAN_FRONTEND", "noninteractive");
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            tracing::warn!(prog, ?args, code = ?out.status.code(), stderr = String::from_utf8_lossy(&out.stderr).trim(), "package install command failed");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(prog, ?args, error = %e, "failed to spawn package install command");
+            false
+        }
+    }
+}
+
+/// Attempts to auto-install `Xvnc` and `openbox` once per process when missing.
+pub fn ensure_installed() -> bool {
+    if available() && available_wm() {
+        return true;
+    }
+    if std::env::var("AIXODIA_SCREEN_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("wayland")) {
+        return false;
+    }
+    static ATTEMPTED: OnceLock<()> = OnceLock::new();
+    ATTEMPTED.get_or_init(|| {
+        let (need_xvnc, need_openbox) = (!available(), !available_wm());
+        if !need_xvnc && !need_openbox {
+            return;
+        }
+        let use_sudo = if unsafe { libc::geteuid() } == 0 {
+            false
+        } else if on_path("sudo") {
+            true
+        } else {
+            tracing::warn!(
+                need_xvnc,
+                need_openbox,
+                "cannot auto-install Xvnc/openbox: not root and sudo not found"
+            );
+            return;
+        };
+        let Some(pm) = ["apt-get", "dnf", "pacman", "apk"]
+            .into_iter()
+            .find(|p| on_path(p))
+        else {
+            tracing::warn!(
+                need_xvnc,
+                need_openbox,
+                "cannot auto-install Xvnc/openbox: no supported package manager found"
+            );
+            return;
+        };
+        let Some((prog, args)) = install_command(pm, need_xvnc, need_openbox) else {
+            return;
+        };
+        tracing::info!(
+            pm,
+            need_xvnc,
+            need_openbox,
+            use_sudo,
+            "auto-installing missing screen backend packages"
+        );
+        let noninteractive = pm == "apt-get";
+        if noninteractive && !run_pkg_cmd(use_sudo, "apt-get", &["update"], true) {
+            tracing::warn!("apt-get update failed before installing Xvnc/openbox");
+            return;
+        }
+        if run_pkg_cmd(use_sudo, prog, &args, noninteractive) {
+            tracing::info!(pm, "auto-install of Xvnc/openbox succeeded");
+        } else {
+            tracing::warn!(
+                pm,
+                "auto-install of Xvnc/openbox failed; falling back if unavailable"
+            );
+        }
+    });
+    available()
 }
 
 impl Pane {
@@ -528,5 +664,71 @@ mod tests {
         assert_eq!(&fb[(1 * 4 + 1) * 4..(1 * 4 + 3) * 4], &rect[0..8]);
         assert_eq!(&fb[(2 * 4 + 1) * 4..(2 * 4 + 3) * 4], &rect[8..16]);
         assert_eq!(&fb[0..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_install_command_apt_get() {
+        assert_eq!(
+            install_command("apt-get", true, true),
+            Some((
+                "apt-get",
+                vec![
+                    "install",
+                    "-y",
+                    "--no-install-recommends",
+                    "tigervnc-standalone-server",
+                    "openbox"
+                ]
+            ))
+        );
+        assert_eq!(
+            install_command("apt-get", true, false),
+            Some((
+                "apt-get",
+                vec![
+                    "install",
+                    "-y",
+                    "--no-install-recommends",
+                    "tigervnc-standalone-server"
+                ]
+            ))
+        );
+        assert_eq!(
+            install_command("apt-get", false, true),
+            Some((
+                "apt-get",
+                vec!["install", "-y", "--no-install-recommends", "openbox"]
+            ))
+        );
+    }
+    #[test]
+    fn test_install_command_dnf() {
+        assert_eq!(
+            install_command("dnf", true, true),
+            Some(("dnf", vec!["install", "-y", "tigervnc-server", "openbox"]))
+        );
+    }
+    #[test]
+    fn test_install_command_pacman() {
+        assert_eq!(
+            install_command("pacman", true, true),
+            Some((
+                "pacman",
+                vec!["-Sy", "--noconfirm", "--needed", "tigervnc", "openbox"]
+            ))
+        );
+    }
+    #[test]
+    fn test_install_command_apk() {
+        assert_eq!(
+            install_command("apk", true, true),
+            Some(("apk", vec!["add", "--no-cache", "tigervnc", "openbox"]))
+        );
+    }
+    #[test]
+    fn test_install_command_unknown_and_empty() {
+        assert_eq!(install_command("zypper", true, true), None);
+        assert_eq!(install_command("brew", true, false), None);
+        assert_eq!(install_command("apt-get", false, false), None);
     }
 }

@@ -119,6 +119,11 @@ fn shared_xvnc(width: u32, height: u32) -> Result<Arc<xvnc::Pane>, String> {
     Ok(pane)
 }
 fn open_backend(width: u32, height: u32) -> Result<Backend, String> {
+    let forced_wayland =
+        std::env::var("AIXODIA_SCREEN_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"));
+    if !forced_wayland {
+        xvnc::ensure_installed();
+    }
     if use_xvnc() {
         tracing::info!(backend = "xvnc", width, height, "selecting screen backend");
         Ok(Backend::Xvnc(shared_xvnc(width, height)?))
