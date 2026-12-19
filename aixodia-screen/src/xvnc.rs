@@ -18,6 +18,7 @@ const MSG_FB_UPDATE_REQUEST: u8 = 3;
 const MSG_KEY_EVENT: u8 = 4;
 const MSG_POINTER_EVENT: u8 = 5;
 const ENCODING_RAW: i32 = 0;
+const ENCODING_CURSOR: i32 = -239;
 
 pub(crate) fn encode_pixel_format_bgrx() -> [u8; 20] {
     [
@@ -44,12 +45,19 @@ pub(crate) fn encode_pixel_format_bgrx() -> [u8; 20] {
     ]
 }
 
-fn encode_set_encodings_raw() -> [u8; 8] {
-    let mut b = [0u8; 8];
+fn encode_set_encodings() -> [u8; 12] {
+    let mut b = [0u8; 12];
     b[0] = MSG_SET_ENCODINGS;
-    b[2..4].copy_from_slice(&1u16.to_be_bytes());
+    b[2..4].copy_from_slice(&2u16.to_be_bytes());
     b[4..8].copy_from_slice(&ENCODING_RAW.to_be_bytes());
+    b[8..12].copy_from_slice(&ENCODING_CURSOR.to_be_bytes());
     b
+}
+
+fn cursor_rect_byte_len(w: u16, h: u16) -> usize {
+    let w = w as usize;
+    let h = h as usize;
+    w * h * 4 + w.div_ceil(8) * h
 }
 
 fn encode_fb_update_request(inc: bool, x: u16, y: u16, w: u16, h: u16) -> [u8; 10] {
@@ -206,7 +214,7 @@ fn rfb_handshake(stream: &mut TcpStream) -> io::Result<(u16, u16)> {
     let mut name = vec![0u8; name_len];
     stream.read_exact(&mut name)?;
     stream.write_all(&encode_pixel_format_bgrx())?;
-    stream.write_all(&encode_set_encodings_raw())?;
+    stream.write_all(&encode_set_encodings())?;
     stream.flush()?;
     Ok((w, h))
 }
@@ -283,6 +291,14 @@ fn spawn_fb_reader(
                             },
                             &data,
                         );
+                    }
+                } else if enc == ENCODING_CURSOR {
+                    let skip = cursor_rect_byte_len(rw, rh);
+                    if skip > 0 {
+                        let mut discard = vec![0u8; skip];
+                        if reader.read_exact(&mut discard).is_err() {
+                            return;
+                        }
                     }
                 } else {
                     return;
@@ -730,5 +746,32 @@ mod tests {
         assert_eq!(install_command("zypper", true, true), None);
         assert_eq!(install_command("brew", true, false), None);
         assert_eq!(install_command("apt-get", false, false), None);
+    }
+
+    #[test]
+    fn test_encode_set_encodings_requests_raw_and_cursor() {
+        let pkt = encode_set_encodings();
+        assert_eq!(pkt.len(), 12);
+        assert_eq!(pkt[0], MSG_SET_ENCODINGS);
+        assert_eq!(pkt[1], 0);
+        assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 2);
+        assert_eq!(
+            i32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]),
+            ENCODING_RAW
+        );
+        assert_eq!(
+            i32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]),
+            ENCODING_CURSOR
+        );
+    }
+
+    #[test]
+    fn test_cursor_rect_byte_len() {
+        assert_eq!(cursor_rect_byte_len(0, 0), 0);
+        assert_eq!(cursor_rect_byte_len(1, 1), 5);
+        assert_eq!(cursor_rect_byte_len(8, 8), 264);
+        assert_eq!(cursor_rect_byte_len(9, 10), 380);
+        assert_eq!(cursor_rect_byte_len(16, 16), 1056);
+        assert_eq!(cursor_rect_byte_len(24, 24), 2376);
     }
 }
