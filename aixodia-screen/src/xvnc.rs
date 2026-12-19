@@ -303,6 +303,25 @@ fn set_root_background(display: &str) {
     }
 }
 
+fn send_fb_update_request(
+    writer: &Arc<Mutex<TcpStream>>,
+    incremental: bool,
+    w: u16,
+    h: u16,
+) -> bool {
+    let Ok(mut stream) = writer.lock() else {
+        return false;
+    };
+    if let Err(err) = stream
+        .write_all(&encode_fb_update_request(incremental, 0, 0, w, h))
+        .and_then(|()| stream.flush())
+    {
+        tracing::warn!(%err, "vnc: write failed");
+        return false;
+    }
+    true
+}
+
 fn spawn_fb_reader(
     mut reader: TcpStream,
     req_writer: Arc<Mutex<TcpStream>>,
@@ -313,17 +332,8 @@ fn spawn_fb_reader(
     srv_h: u16,
 ) {
     thread::spawn(move || {
-        {
-            let Ok(mut w) = req_writer.lock() else {
-                return;
-            };
-            if let Err(err) = w
-                .write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h))
-                .and_then(|()| w.flush())
-            {
-                tracing::warn!(%err, "vnc: write failed");
-                return;
-            }
+        if !send_fb_update_request(&req_writer, false, srv_w, srv_h) {
+            return;
         }
         let mut msg = [0u8; 1];
         let mut scratch: Vec<u8> = Vec::new();
@@ -400,17 +410,8 @@ fn spawn_fb_reader(
                     }
                 }
             }
-            {
-                let Ok(mut w) = req_writer.lock() else {
-                    break;
-                };
-                if let Err(err) = w
-                    .write_all(&encode_fb_update_request(true, 0, 0, srv_w, srv_h))
-                    .and_then(|()| w.flush())
-                {
-                    tracing::warn!(%err, "vnc: write failed");
-                    break;
-                }
+            if !send_fb_update_request(&req_writer, true, srv_w, srv_h) {
+                break;
             }
         }
     });
@@ -656,6 +657,31 @@ pub fn ensure_installed() -> Result<bool, String> {
     }).clone()
 }
 
+fn spawn_xvnc(display: &str, width: u32, height: u32, port: u16) -> Result<Child, ScreenError> {
+    let geom = format!("{width}x{height}");
+    let port_str = port.to_string();
+    Command::new("Xvnc")
+        .args([
+            display,
+            "-geometry",
+            &geom,
+            "-depth",
+            "24",
+            "-rfbport",
+            &port_str,
+            "-localhost",
+            "-SecurityTypes",
+            "None",
+            "-nolisten",
+            "tcp",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| ScreenError::Open(format!("spawn Xvnc: {e}")))
+}
+
 impl Pane {
     pub fn open(width: u32, height: u32) -> Result<Self, ScreenError> {
         let display_num = find_free_display()
@@ -663,28 +689,7 @@ impl Pane {
         let port =
             pick_free_port().map_err(|e| ScreenError::Open(format!("pick RFB port: {e}")))?;
         let display = format!(":{display_num}");
-        let geom = format!("{width}x{height}");
-        let port_str = port.to_string();
-        let mut xvnc = Command::new("Xvnc")
-            .args([
-                &display,
-                "-geometry",
-                &geom,
-                "-depth",
-                "24",
-                "-rfbport",
-                &port_str,
-                "-localhost",
-                "-SecurityTypes",
-                "None",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| ScreenError::Open(format!("spawn Xvnc: {e}")))?;
+        let mut xvnc = spawn_xvnc(&display, width, height, port)?;
         let addr = format!("127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
