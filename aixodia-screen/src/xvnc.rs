@@ -254,6 +254,9 @@ fn spawn_fb_reader(
         let _ = req_writer.write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h));
         let _ = req_writer.flush();
         let mut msg = [0u8; 1];
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut batch: Vec<u8> = Vec::new();
+        let mut pending: Vec<(RawRect, usize, usize)> = Vec::new();
         while reader.read_exact(&mut msg).is_ok() {
             if msg[0] != 0 {
                 break;
@@ -263,6 +266,8 @@ fn spawn_fb_reader(
                 break;
             }
             let nrects = u16::from_be_bytes([hdr[1], hdr[2]]);
+            batch.clear();
+            pending.clear();
             for _ in 0..nrects {
                 let mut rhdr = [0u8; 12];
                 if reader.read_exact(&mut rhdr).is_err() {
@@ -274,34 +279,50 @@ fn spawn_fb_reader(
                 let rh = u16::from_be_bytes([rhdr[6], rhdr[7]]);
                 let enc = i32::from_be_bytes([rhdr[8], rhdr[9], rhdr[10], rhdr[11]]);
                 if enc == ENCODING_RAW {
-                    let mut data = vec![0u8; rw as usize * rh as usize * 4];
-                    if reader.read_exact(&mut data).is_err() {
+                    let need = (rw as usize).saturating_mul(rh as usize).saturating_mul(4);
+                    if need == 0 {
+                        tracing::debug!(rx, ry, rw, rh, "xvnc: dropping empty raw rect");
+                        continue;
+                    }
+                    if scratch.len() < need {
+                        scratch.resize(need, 0);
+                    }
+                    if reader.read_exact(&mut scratch[..need]).is_err() {
+                        tracing::debug!(rx, ry, rw, rh, need, "xvnc: failed reading raw rect");
                         return;
                     }
-                    if let Ok(mut buf) = fb_bg.lock() {
-                        apply_raw_rect(
-                            &mut buf,
-                            w,
-                            h,
-                            RawRect {
-                                x: rx,
-                                y: ry,
-                                w: rw,
-                                h: rh,
-                            },
-                            &data,
-                        );
-                    }
+                    let off = batch.len();
+                    batch.extend_from_slice(&scratch[..need]);
+                    pending.push((
+                        RawRect {
+                            x: rx,
+                            y: ry,
+                            w: rw,
+                            h: rh,
+                        },
+                        off,
+                        need,
+                    ));
                 } else if enc == ENCODING_CURSOR {
                     let skip = cursor_rect_byte_len(rw, rh);
                     if skip > 0 {
-                        let mut discard = vec![0u8; skip];
-                        if reader.read_exact(&mut discard).is_err() {
+                        if scratch.len() < skip {
+                            scratch.resize(skip, 0);
+                        }
+                        if reader.read_exact(&mut scratch[..skip]).is_err() {
                             return;
                         }
                     }
                 } else {
+                    tracing::debug!(rx, ry, rw, rh, enc, "xvnc: unsupported encoding");
                     return;
+                }
+            }
+            if !pending.is_empty() {
+                if let Ok(mut buf) = fb_bg.lock() {
+                    for (rect, off, len) in pending.drain(..) {
+                        apply_raw_rect(&mut buf, w, h, rect, &batch[off..off + len]);
+                    }
                 }
             }
             if req_writer

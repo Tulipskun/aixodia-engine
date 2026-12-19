@@ -44,7 +44,20 @@ pub fn failure(reason: &str) -> Value {
 /// the version a reader can compare: it is the same value the state file
 /// records, which is what `aixodia update` compares too.
 async fn handler() -> Response {
-    match selfupdate::need_update().await {
+    let check = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        selfupdate::need_update(),
+    )
+    .await;
+    let Ok(result) = check else {
+        tracing::warn!("update: the release page timed out");
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(failure("update check timed out")),
+        )
+            .into_response();
+    };
+    match result {
         Ok((false, release)) => {
             (StatusCode::OK, Json(current(&release.updated_at))).into_response()
         }
