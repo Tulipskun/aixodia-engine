@@ -80,17 +80,20 @@ pub(crate) fn encode_key_event(keysym: u32, down: bool) -> [u8; 8] {
     b
 }
 
-pub(crate) fn apply_raw_rect(
-    fb: &mut [u8],
-    fb_w: u32,
-    fb_h: u32,
-    rx: u16,
-    ry: u16,
-    rw: u16,
-    rh: u16,
-    data: &[u8],
-) {
-    let (rx, ry, rw, rh) = (rx as usize, ry as usize, rw as usize, rh as usize);
+pub(crate) struct RawRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+pub(crate) fn apply_raw_rect(fb: &mut [u8], fb_w: u32, fb_h: u32, rect: RawRect, data: &[u8]) {
+    let (rx, ry, rw, rh) = (
+        rect.x as usize,
+        rect.y as usize,
+        rect.w as usize,
+        rect.h as usize,
+    );
     let (fb_w, fb_h) = (fb_w as usize, fb_h as usize);
     for row in 0..rh {
         let dy = ry + row;
@@ -230,6 +233,72 @@ impl Drop for Pane {
     }
 }
 
+fn spawn_fb_reader(
+    mut reader: TcpStream,
+    mut req_writer: TcpStream,
+    fb_bg: Arc<Mutex<Vec<u8>>>,
+    w: u32,
+    h: u32,
+    srv_w: u16,
+    srv_h: u16,
+) {
+    thread::spawn(move || {
+        let _ = req_writer.write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h));
+        let _ = req_writer.flush();
+        let mut msg = [0u8; 1];
+        while reader.read_exact(&mut msg).is_ok() {
+            if msg[0] != 0 {
+                break;
+            }
+            let mut hdr = [0u8; 3];
+            if reader.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let nrects = u16::from_be_bytes([hdr[1], hdr[2]]);
+            for _ in 0..nrects {
+                let mut rhdr = [0u8; 12];
+                if reader.read_exact(&mut rhdr).is_err() {
+                    return;
+                }
+                let rx = u16::from_be_bytes([rhdr[0], rhdr[1]]);
+                let ry = u16::from_be_bytes([rhdr[2], rhdr[3]]);
+                let rw = u16::from_be_bytes([rhdr[4], rhdr[5]]);
+                let rh = u16::from_be_bytes([rhdr[6], rhdr[7]]);
+                let enc = i32::from_be_bytes([rhdr[8], rhdr[9], rhdr[10], rhdr[11]]);
+                if enc == ENCODING_RAW {
+                    let mut data = vec![0u8; rw as usize * rh as usize * 4];
+                    if reader.read_exact(&mut data).is_err() {
+                        return;
+                    }
+                    if let Ok(mut buf) = fb_bg.lock() {
+                        apply_raw_rect(
+                            &mut buf,
+                            w,
+                            h,
+                            RawRect {
+                                x: rx,
+                                y: ry,
+                                w: rw,
+                                h: rh,
+                            },
+                            &data,
+                        );
+                    }
+                } else {
+                    return;
+                }
+            }
+            if req_writer
+                .write_all(&encode_fb_update_request(true, 0, 0, srv_w, srv_h))
+                .is_err()
+            {
+                break;
+            }
+            let _ = req_writer.flush();
+        }
+    });
+}
+
 impl Pane {
     pub fn open(width: u32, height: u32) -> Result<Self, ScreenError> {
         let display_num = find_free_display()
@@ -280,61 +349,17 @@ impl Pane {
         })?;
         let (w, h) = (srv_w as u32, srv_h as u32);
         let fb = Arc::new(Mutex::new(vec![0u8; (w * h * 4) as usize]));
-        let mut reader = stream.try_clone().map_err(|e| {
+        let reader = stream.try_clone().map_err(|e| {
             let _ = xvnc.kill();
             let _ = xvnc.wait();
             ScreenError::Open(format!("clone RFB stream: {e}"))
         })?;
-        let mut req_writer = stream.try_clone().map_err(|e| {
+        let req_writer = stream.try_clone().map_err(|e| {
             let _ = xvnc.kill();
             let _ = xvnc.wait();
             ScreenError::Open(format!("clone RFB writer: {e}"))
         })?;
-        let fb_bg = Arc::clone(&fb);
-        thread::spawn(move || {
-            let _ = req_writer.write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h));
-            let _ = req_writer.flush();
-            let mut msg = [0u8; 1];
-            while reader.read_exact(&mut msg).is_ok() {
-                if msg[0] != 0 {
-                    break;
-                }
-                let mut hdr = [0u8; 3];
-                if reader.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                let nrects = u16::from_be_bytes([hdr[1], hdr[2]]);
-                for _ in 0..nrects {
-                    let mut rhdr = [0u8; 12];
-                    if reader.read_exact(&mut rhdr).is_err() {
-                        return;
-                    }
-                    let rx = u16::from_be_bytes([rhdr[0], rhdr[1]]);
-                    let ry = u16::from_be_bytes([rhdr[2], rhdr[3]]);
-                    let rw = u16::from_be_bytes([rhdr[4], rhdr[5]]);
-                    let rh = u16::from_be_bytes([rhdr[6], rhdr[7]]);
-                    let enc = i32::from_be_bytes([rhdr[8], rhdr[9], rhdr[10], rhdr[11]]);
-                    if enc == ENCODING_RAW {
-                        let mut data = vec![0u8; rw as usize * rh as usize * 4];
-                        if reader.read_exact(&mut data).is_err() {
-                            return;
-                        }
-                        if let Ok(mut buf) = fb_bg.lock() {
-                            apply_raw_rect(&mut buf, w, h, rx, ry, rw, rh, &data);
-                        }
-                    } else {
-                        return;
-                    }
-                }
-                if req_writer
-                    .write_all(&encode_fb_update_request(true, 0, 0, srv_w, srv_h))
-                    .is_err()
-                {
-                    break;
-                }
-                let _ = req_writer.flush();
-            }
-        });
+        spawn_fb_reader(reader, req_writer, Arc::clone(&fb), w, h, srv_w, srv_h);
         let openbox = Command::new("openbox")
             .env("DISPLAY", &display)
             .stdin(Stdio::null())
@@ -480,7 +505,18 @@ mod tests {
     fn test_apply_raw_rect() {
         let mut fb = vec![0u8; 4 * 4 * 4];
         let rect = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
-        apply_raw_rect(&mut fb, 4, 4, 1, 1, 2, 2, &rect);
+        apply_raw_rect(
+            &mut fb,
+            4,
+            4,
+            RawRect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            },
+            &rect,
+        );
         assert_eq!(&fb[(1 * 4 + 1) * 4..(1 * 4 + 3) * 4], &rect[0..8]);
         assert_eq!(&fb[(2 * 4 + 1) * 4..(2 * 4 + 3) * 4], &rect[8..16]);
         assert_eq!(&fb[0..4], &[0, 0, 0, 0]);
