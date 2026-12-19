@@ -479,6 +479,63 @@ fn run_pkg_cmd(
 /// Checks whether `Xvnc` and `openbox` are available and optionally installs them
 /// once per process when explicitly opted in (`AIXODIA_SCREEN_INSTALL=1`) or confirmed
 /// interactively in a terminal.
+pub fn missing_bins() -> Vec<&'static str> {
+    missing_bins_from(available(), available_wm())
+}
+
+fn missing_bins_from(has_xvnc: bool, has_openbox: bool) -> Vec<&'static str> {
+    let mut m = Vec::new();
+    if !has_xvnc {
+        m.push("Xvnc");
+    }
+    if !has_openbox {
+        m.push("openbox");
+    }
+    m
+}
+
+pub fn install_missing() -> Result<bool, String> {
+    let (nx, no) = (!available(), !available_wm());
+    if !nx && !no {
+        return Ok(true);
+    }
+    let Some(pm) = ["apt-get", "dnf", "pacman", "apk"]
+        .into_iter()
+        .find(|p| on_path(p))
+    else {
+        let msg = "cannot install Xvnc/openbox: no supported package manager found".to_string();
+        tracing::warn!(nx, no, "{msg}");
+        return Err(msg);
+    };
+    let use_sudo = if unsafe { libc::geteuid() } == 0 {
+        false
+    } else if on_path("sudo") {
+        true
+    } else {
+        let msg = "cannot install Xvnc/openbox: permission denied (not root and sudo not found)"
+            .to_string();
+        tracing::warn!(nx, no, "{msg}");
+        return Err(msg);
+    };
+    let Some((prog, args)) = install_command(pm, nx, no) else {
+        return Ok(available());
+    };
+    tracing::info!(
+        pm,
+        nx,
+        no,
+        use_sudo,
+        "installing missing screen backend packages"
+    );
+    let ni = pm == "apt-get";
+    if ni {
+        run_pkg_cmd(use_sudo, "apt-get", &["update"], true)?;
+    }
+    run_pkg_cmd(use_sudo, prog, &args, ni)?;
+    tracing::info!(pm, "install of Xvnc/openbox succeeded");
+    Ok(available())
+}
+
 pub fn ensure_installed() -> Result<bool, String> {
     if available() && available_wm() {
         return Ok(true);
@@ -854,6 +911,14 @@ mod tests {
         assert!(!is_yes_response("no"));
         assert!(!is_yes_response(""));
         assert!(!is_yes_response("maybe"));
+    }
+
+    #[test]
+    fn missing_bins_reports_only_absent_binaries() {
+        assert_eq!(missing_bins_from(true, true), Vec::<&str>::new());
+        assert_eq!(missing_bins_from(false, true), vec!["Xvnc"]);
+        assert_eq!(missing_bins_from(true, false), vec!["openbox"]);
+        assert_eq!(missing_bins_from(false, false), vec!["Xvnc", "openbox"]);
     }
 
     #[test]

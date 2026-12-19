@@ -9,6 +9,11 @@ pub fn router(hub: Arc<ScreenHub>) -> Router {
         .route("/api/screen", get(socket))
         .route("/api/screen/info", get(info))
         .route("/api/screen/ticket", axum::routing::post(ticket))
+        .route("/api/screen/deps", get(deps))
+        .route(
+            "/api/screen/deps/install",
+            axum::routing::post(deps_install),
+        )
         .with_state(hub)
 }
 
@@ -126,4 +131,32 @@ pub(crate) fn query_param<T: std::str::FromStr>(query: &str, name: &str) -> Opti
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| *key == name)
         .and_then(|(_, value)| value.parse().ok())
+}
+
+async fn deps(
+    State(hub): State<Arc<ScreenHub>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if !aixodia_wsock::bearer_ok(&headers, &hub.token) {
+        return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
+    }
+    let has_xvnc = crate::xvnc::available();
+    let has_openbox = crate::xvnc::available_wm();
+    let missing = crate::xvnc::missing_bins();
+    let backend = if crate::pane::use_xvnc() {
+        "xvnc"
+    } else {
+        "wayland"
+    };
+    axum::Json(serde_json::json!({ "backend": backend, "hasXvnc": has_xvnc, "hasOpenbox": has_openbox, "missing": missing })).into_response()
+}
+
+async fn deps_install(
+    State(hub): State<Arc<ScreenHub>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if !aixodia_wsock::bearer_ok(&headers, &hub.token) {
+        return (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
+    }
+    match tokio::task::spawn_blocking(crate::xvnc::install_missing).await { Ok(Ok(_)) => axum::Json(serde_json::json!({ "ok": true, "hasXvnc": crate::xvnc::available(), "hasOpenbox": crate::xvnc::available_wm(), "missing": crate::xvnc::missing_bins() })).into_response(), Ok(Err(err)) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "ok": false, "error": err }))).into_response(), Err(join_err) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "ok": false, "error": format!("install task failed: {join_err}") }))).into_response() }
 }
