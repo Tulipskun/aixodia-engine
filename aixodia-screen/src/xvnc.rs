@@ -258,8 +258,42 @@ fn spawn_fb_reader(
         let mut batch: Vec<u8> = Vec::new();
         let mut pending: Vec<(RawRect, usize, usize)> = Vec::new();
         while reader.read_exact(&mut msg).is_ok() {
-            if msg[0] != 0 {
-                break;
+            match msg[0] {
+                0 => {}
+                1 => {
+                    let mut hdr = [0u8; 5];
+                    if reader.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let count = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                    let mut skip = vec![0u8; count * 6];
+                    if !skip.is_empty() && reader.read_exact(&mut skip).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                2 => continue,
+                3 => {
+                    let mut hdr = [0u8; 7];
+                    if reader.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let mut remaining =
+                        u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]) as usize;
+                    let mut buf = vec![0u8; remaining.min(64 * 1024)];
+                    while remaining > 0 {
+                        let chunk = remaining.min(buf.len());
+                        if reader.read_exact(&mut buf[..chunk]).is_err() {
+                            return;
+                        }
+                        remaining -= chunk;
+                    }
+                    continue;
+                }
+                other => {
+                    tracing::warn!(msg_type = other, "xvnc: unknown RFB server message");
+                    break;
+                }
             }
             let mut hdr = [0u8; 3];
             if reader.read_exact(&mut hdr).is_err() {
@@ -625,7 +659,11 @@ impl Pane {
             ScreenError::Open(format!("RFB handshake: {e}"))
         })?;
         let (w, h) = (srv_w as u32, srv_h as u32);
-        let fb = Arc::new(Mutex::new(vec![0u8; (w * h * 4) as usize]));
+        let mut init_fb = vec![0u8; (w * h * 4) as usize];
+        for px in init_fb.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x1B, 0x15, 0x12, 0xFF]);
+        }
+        let fb = Arc::new(Mutex::new(init_fb));
         let reader = stream.try_clone().map_err(|e| {
             let _ = xvnc.kill();
             let _ = xvnc.wait();
@@ -637,13 +675,46 @@ impl Pane {
             ScreenError::Open(format!("clone RFB writer: {e}"))
         })?;
         spawn_fb_reader(reader, req_writer, Arc::clone(&fb), w, h, srv_w, srv_h);
-        let openbox = Command::new("openbox")
+        let dpy = &display;
+        match Command::new("xsetroot")
+            .args(["-solid", "#12151B"])
             .env("DISPLAY", &display)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .ok();
+        {
+            Ok(mut c) => {
+                let _ = c.wait();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tracing::debug!(
+                display = %dpy,
+                "xsetroot not found in PATH"
+            ),
+            Err(e) => {
+                tracing::warn!(display = %dpy, error = %e, "failed to run xsetroot")
+            }
+        }
+        let openbox = match Command::new("openbox")
+            .env("DISPLAY", &display)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                tracing::info!(
+                    pid = child.id(),
+                    display = %dpy,
+                    "launched openbox"
+                );
+                Some(child)
+            }
+            Err(e) => {
+                tracing::warn!(display = %dpy, error = %e, "failed to spawn openbox");
+                None
+            }
+        };
         Ok(Self {
             width: w,
             height: h,

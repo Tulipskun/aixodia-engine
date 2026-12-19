@@ -444,31 +444,70 @@ mod tests {
 
 /// Launch a browser on an X11 display (e.g. `:90` served by Xvnc).
 pub(crate) fn launch_browser_x11(display: &str, runtime_dir: &Path) {
-    let mut cmd = if let Some(bin) = find_bin(&["chromium", "chromium-browser", "google-chrome"]) {
-        let mut c = std::process::Command::new(bin);
-        c.args([
-            "--ozone-platform=x11",
-            "--no-first-run",
-            "--disable-dev-shm-usage",
-            "--no-sandbox",
-        ]);
-        c
-    } else if let Some(bin) = find_bin(&["firefox", "firefox-esr"]) {
-        let mut c = std::process::Command::new(bin);
-        c.env("MOZ_ENABLE_WAYLAND", "0");
-        c
-    } else {
-        return;
+    let dpy = display;
+    let _ = std::fs::create_dir_all(runtime_dir);
+    let (mut cmd, bin_name) =
+        if let Some(bin) = find_bin(&["chromium", "chromium-browser", "google-chrome"]) {
+            let mut c = std::process::Command::new(bin);
+            c.args([
+                "--ozone-platform=x11",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--hide-crash-restore-bubble",
+                "--deny-permission-prompts",
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                "--start-maximized",
+                "about:blank",
+            ]);
+            (c, bin)
+        } else if let Some(bin) = find_bin(&["firefox", "firefox-esr"]) {
+            let mut c = std::process::Command::new(bin);
+            c.env("MOZ_ENABLE_WAYLAND", "0");
+            (c, bin)
+        } else {
+            tracing::warn!(
+                display = %dpy,
+                "no browser binary found for X11 display"
+            );
+            return;
+        };
+    let log_path = runtime_dir.join("browser.log");
+    let (stdout, stderr) = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => {
+            let err = file
+                .try_clone()
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null());
+            (std::process::Stdio::from(file), err)
+        }
+        Err(e) => {
+            tracing::warn!(path = %log_path.display(), error = %e, "failed to open browser.log");
+            (std::process::Stdio::null(), std::process::Stdio::null())
+        }
     };
-    let _ = cmd
+    match cmd
         .env("DISPLAY", display)
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("GDK_BACKEND", "x11")
         .env("QT_QPA_PLATFORM", "xcb")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+    {
+        Ok(child) => {
+            tracing::info!(bin = bin_name, pid = child.id(), display = %dpy, log = %log_path.display(), "launched X11 browser")
+        }
+        Err(e) => {
+            tracing::warn!(bin = bin_name, display = %dpy, error = %e, "failed to spawn X11 browser")
+        }
+    }
 }
 
 fn find_bin<'a>(names: &[&'a str]) -> Option<&'a str> {
