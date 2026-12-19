@@ -223,7 +223,7 @@ pub struct Pane {
     width: u32,
     height: u32,
     display: String,
-    writer: Mutex<TcpStream>,
+    writer: Arc<Mutex<TcpStream>>,
     framebuffer: Arc<Mutex<Vec<u8>>>,
     pointer: Mutex<(i32, i32, u8)>,
     xvnc: Child,
@@ -305,7 +305,7 @@ fn set_root_background(display: &str) {
 
 fn spawn_fb_reader(
     mut reader: TcpStream,
-    mut req_writer: TcpStream,
+    req_writer: Arc<Mutex<TcpStream>>,
     fb_bg: Arc<Mutex<Vec<u8>>>,
     w: u32,
     h: u32,
@@ -313,8 +313,18 @@ fn spawn_fb_reader(
     srv_h: u16,
 ) {
     thread::spawn(move || {
-        let _ = req_writer.write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h));
-        let _ = req_writer.flush();
+        {
+            let Ok(mut w) = req_writer.lock() else {
+                return;
+            };
+            if let Err(err) = w
+                .write_all(&encode_fb_update_request(false, 0, 0, srv_w, srv_h))
+                .and_then(|()| w.flush())
+            {
+                tracing::warn!(%err, "vnc: write failed");
+                return;
+            }
+        }
         let mut msg = [0u8; 1];
         let mut scratch: Vec<u8> = Vec::new();
         let mut batch: Vec<u8> = Vec::new();
@@ -390,13 +400,18 @@ fn spawn_fb_reader(
                     }
                 }
             }
-            if req_writer
-                .write_all(&encode_fb_update_request(true, 0, 0, srv_w, srv_h))
-                .is_err()
             {
-                break;
+                let Ok(mut w) = req_writer.lock() else {
+                    break;
+                };
+                if let Err(err) = w
+                    .write_all(&encode_fb_update_request(true, 0, 0, srv_w, srv_h))
+                    .and_then(|()| w.flush())
+                {
+                    tracing::warn!(%err, "vnc: write failed");
+                    break;
+                }
             }
-            let _ = req_writer.flush();
         }
     });
 }
@@ -700,12 +715,20 @@ impl Pane {
             let _ = xvnc.wait();
             ScreenError::Open(format!("clone RFB stream: {e}"))
         })?;
-        let req_writer = stream.try_clone().map_err(|e| {
+        let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|e| {
             let _ = xvnc.kill();
             let _ = xvnc.wait();
             ScreenError::Open(format!("clone RFB writer: {e}"))
-        })?;
-        spawn_fb_reader(reader, req_writer, Arc::clone(&fb), w, h, srv_w, srv_h);
+        })?));
+        spawn_fb_reader(
+            reader,
+            Arc::clone(&writer),
+            Arc::clone(&fb),
+            w,
+            h,
+            srv_w,
+            srv_h,
+        );
         set_root_background(&display);
         let dpy = &display;
         let openbox = match Command::new("openbox")
@@ -735,7 +758,7 @@ impl Pane {
             width: w,
             height: h,
             display,
-            writer: Mutex::new(stream),
+            writer,
             framebuffer: fb,
             pointer: Mutex::new((0, 0, 0)),
             xvnc,
@@ -771,8 +794,9 @@ impl Pane {
 
     fn send(&self, bytes: &[u8]) {
         if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
+            if let Err(err) = w.write_all(bytes).and_then(|()| w.flush()) {
+                tracing::warn!(%err, "vnc: write failed");
+            }
         }
     }
 
