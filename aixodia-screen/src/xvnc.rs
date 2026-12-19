@@ -1,6 +1,6 @@
 //! Pure-Rust Xvnc (TigerVNC) + openbox backend with zero X11 library links.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -367,96 +367,135 @@ pub(crate) fn install_command(
     Some((prog, args))
 }
 
-fn run_pkg_cmd(use_sudo: bool, prog: &str, args: &[&str], noninteractive: bool) -> bool {
+fn install_allowed_value(val: Option<&str>) -> bool {
+    val == Some("1")
+}
+
+fn install_allowed() -> bool {
+    install_allowed_value(std::env::var("AIXODIA_SCREEN_INSTALL").ok().as_deref())
+}
+
+fn is_yes_response(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn stderr_tail(stderr: &[u8], max_lines: usize) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+fn prompt_confirm_install(pm: &str) -> Result<bool, String> {
+    print!("Install Xvnc and openbox via {pm}? [y/N]: ");
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("failed to flush install prompt: {e}"))?;
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| format!("failed to read install confirmation: {e}"))?;
+    Ok(is_yes_response(&input))
+}
+
+fn run_pkg_cmd(
+    use_sudo: bool,
+    prog: &str,
+    args: &[&str],
+    noninteractive: bool,
+) -> Result<(), String> {
     let mut cmd = if use_sudo {
         let mut c = Command::new("sudo");
-        c.arg("-n").arg(prog);
+        c.arg(prog);
         c
     } else {
         Command::new(prog)
     };
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if noninteractive {
         cmd.env("DEBIAN_FRONTEND", "noninteractive");
     }
-    match cmd.output() {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            tracing::warn!(prog, ?args, code = ?out.status.code(), stderr = String::from_utf8_lossy(&out.stderr).trim(), "package install command failed");
-            false
-        }
-        Err(e) => {
-            tracing::warn!(prog, ?args, error = %e, "failed to spawn package install command");
-            false
-        }
+    let cmd_label = if use_sudo {
+        format!("sudo {prog} {}", args.join(" "))
+    } else {
+        format!("{prog} {}", args.join(" "))
+    };
+    let output = cmd.output().map_err(|e| {
+        let msg = if e.kind() == io::ErrorKind::PermissionDenied {
+            format!("failed to spawn `{cmd_label}`: permission denied ({e})")
+        } else {
+            format!("failed to spawn `{cmd_label}`: {e}")
+        };
+        tracing::warn!(cmd = %cmd_label, error = %e, "failed to spawn package install command");
+        msg
+    })?;
+    if output.status.success() {
+        return Ok(());
     }
+    let tail = stderr_tail(&output.stderr, 5);
+    let code = output
+        .status
+        .code()
+        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+    let detail = if tail.is_empty() {
+        "no stderr output".to_string()
+    } else {
+        tail
+    };
+    tracing::warn!(cmd = %cmd_label, exit_code = %code, stderr = %detail, "package manager command failed");
+    Err(format!(
+        "package manager command `{cmd_label}` failed (exit {code}): {detail}"
+    ))
 }
 
-/// Attempts to auto-install `Xvnc` and `openbox` once per process when missing.
-pub fn ensure_installed() -> bool {
+/// Checks whether `Xvnc` and `openbox` are available and optionally installs them
+/// once per process when explicitly opted in (`AIXODIA_SCREEN_INSTALL=1`) or confirmed
+/// interactively in a terminal.
+pub fn ensure_installed() -> Result<bool, String> {
     if available() && available_wm() {
-        return true;
+        return Ok(true);
     }
     if std::env::var("AIXODIA_SCREEN_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("wayland")) {
-        return false;
+        return Ok(false);
     }
-    static ATTEMPTED: OnceLock<()> = OnceLock::new();
+    static ATTEMPTED: OnceLock<Result<bool, String>> = OnceLock::new();
     ATTEMPTED.get_or_init(|| {
         let (need_xvnc, need_openbox) = (!available(), !available_wm());
-        if !need_xvnc && !need_openbox {
-            return;
+        if !need_xvnc && !need_openbox { return Ok(true); }
+        let env_allowed = install_allowed();
+        if !env_allowed && !io::stdin().is_terminal() {
+            tracing::info!("Xvnc/openbox missing; set AIXODIA_SCREEN_INSTALL=1 or run interactively to install, using wayland backend");
+            return Ok(false);
         }
-        let use_sudo = if unsafe { libc::geteuid() } == 0 {
-            false
-        } else if on_path("sudo") {
-            true
-        } else {
-            tracing::warn!(
-                need_xvnc,
-                need_openbox,
-                "cannot auto-install Xvnc/openbox: not root and sudo not found"
-            );
-            return;
+        let Some(pm) = ["apt-get", "dnf", "pacman", "apk"].into_iter().find(|p| on_path(p)) else {
+            let msg = "cannot install Xvnc/openbox: no supported package manager found".to_string();
+            tracing::warn!(need_xvnc, need_openbox, "{msg}");
+            return Err(msg);
         };
-        let Some(pm) = ["apt-get", "dnf", "pacman", "apk"]
-            .into_iter()
-            .find(|p| on_path(p))
-        else {
-            tracing::warn!(
-                need_xvnc,
-                need_openbox,
-                "cannot auto-install Xvnc/openbox: no supported package manager found"
-            );
-            return;
+        if !env_allowed && !prompt_confirm_install(pm)? {
+            tracing::info!(pm, "user declined Xvnc/openbox install; using wayland backend");
+            return Ok(false);
+        }
+        let use_sudo = if unsafe { libc::geteuid() } == 0 { false } else if on_path("sudo") { true } else {
+            let msg = "cannot install Xvnc/openbox: permission denied (not root and sudo not found)".to_string();
+            tracing::warn!(need_xvnc, need_openbox, "{msg}");
+            return Err(msg);
         };
-        let Some((prog, args)) = install_command(pm, need_xvnc, need_openbox) else {
-            return;
-        };
-        tracing::info!(
-            pm,
-            need_xvnc,
-            need_openbox,
-            use_sudo,
-            "auto-installing missing screen backend packages"
-        );
+        let Some((prog, args)) = install_command(pm, need_xvnc, need_openbox) else { return Ok(available()); };
+        tracing::info!(pm, need_xvnc, need_openbox, use_sudo, "installing missing screen backend packages");
         let noninteractive = pm == "apt-get";
-        if noninteractive && !run_pkg_cmd(use_sudo, "apt-get", &["update"], true) {
-            tracing::warn!("apt-get update failed before installing Xvnc/openbox");
-            return;
-        }
-        if run_pkg_cmd(use_sudo, prog, &args, noninteractive) {
-            tracing::info!(pm, "auto-install of Xvnc/openbox succeeded");
-        } else {
-            tracing::warn!(
-                pm,
-                "auto-install of Xvnc/openbox failed; falling back if unavailable"
-            );
-        }
-    });
-    available()
+        if noninteractive { run_pkg_cmd(use_sudo, "apt-get", &["update"], true)?; }
+        run_pkg_cmd(use_sudo, prog, &args, noninteractive)?;
+        tracing::info!(pm, "install of Xvnc/openbox succeeded");
+        Ok(available())
+    }).clone()
 }
 
 impl Pane {
@@ -773,5 +812,33 @@ mod tests {
         assert_eq!(cursor_rect_byte_len(9, 10), 380);
         assert_eq!(cursor_rect_byte_len(16, 16), 1056);
         assert_eq!(cursor_rect_byte_len(24, 24), 2376);
+    }
+
+    #[test]
+    fn install_allowed_checks_env_flag() {
+        assert!(install_allowed_value(Some("1")));
+        assert!(!install_allowed_value(Some("0")));
+        assert!(!install_allowed_value(Some("true")));
+        assert!(!install_allowed_value(Some("")));
+        assert!(!install_allowed_value(None));
+    }
+
+    #[test]
+    fn is_yes_response_parses_y_and_yes_only() {
+        assert!(is_yes_response("y"));
+        assert!(is_yes_response("Y"));
+        assert!(is_yes_response("yes\n"));
+        assert!(is_yes_response(" YES "));
+        assert!(!is_yes_response("n"));
+        assert!(!is_yes_response("no"));
+        assert!(!is_yes_response(""));
+        assert!(!is_yes_response("maybe"));
+    }
+
+    #[test]
+    fn stderr_tail_keeps_last_n_lines() {
+        let data = b"line1\nline2\nline3\nline4\n";
+        assert_eq!(stderr_tail(data, 2), "line3\nline4");
+        assert_eq!(stderr_tail(b"   \n  ", 5), "");
     }
 }
